@@ -1,0 +1,16 @@
+# SDK functions replaced by direct C HLE stubs (--hle -> hle_<sanitized_symbol>(Cpu *c)).
+# Only symbols defined as non-static `void hle_*(Cpu *c)` in runtime/hle/ (exported by acnh_rt.rpl)
+# belong here! Note: nnutilZlib_* and nn::crypto::AesImpl<16> are intercepted dynamically at NSO
+# relocation time via hle_register() in runtime/hle/libc_hle.c.
+
+memcpy
+memmove
+memset
+memcmp
+bcmp
+strlen
+strcmp
+strncmp
+memchr
+longjmp
+_longjmp

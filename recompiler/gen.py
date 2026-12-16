@@ -1,0 +1,8773 @@
+"""Generate portable C (PPC32-BE / Wii U Espresso & hosts) for an NSO module, with split-RPL support.
+
+Usage:
+  gen.py <name> <nso> <base> <outdir>
+         [--hle hle_symbols_wiiu.txt]
+         [--rpl-split N] [--max-funcs-per-rpl M]
+         [--only-addrs FILE]
+         [--chunk N] [--chunk-bytes N] [--big-fn N] [--limit N]
+"""
+import argparse
+import bisect
+import io
+import json
+import math
+import os
+import re
+import struct
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import unicorn as uc
+from unicorn import arm64_const as A
+
+from analyze import eh_frame_functions, eh_frame_ranges
+from lifter import COND_NAMES, Insn, Lifter, Unsupported, bits, decode_bit_masks, extend_expr, hx, ones, sext, shift_expr
+from nso import Nso, R_AARCH64_RELATIVE
+from simd_c import vfp_expand_imm
+
+SCRATCH_MEM = 0x7300000000
+JT_WINDOW = 48
+
+HOOKS = {
+    0x01001620,  # hook_app_static_heap_size (loader.c)
+    0x01001630,  # hook_ui_heap_size (loader.c)
+    0x01001640,  # hook_save_heap_size (loader.c)
+    0x01005740,  # hook_res_mgr_static_size (loader.c)
+    0x01690fc0,  # hook_mydesign_copy_1x (loader.c)
+    0x02983e10,  # hook_exp_heap_try_create (loader.c)
+    0x01058f00,  # hook_matrix34_set_inverse (loader.c - hot 3D math HLE)
+    0x029a8a10,  # hook_matrix44_set_inverse (loader.c - hot 3D math HLE)
+    0x01047660,  # hook_frustum_is_in_sphere (loader.c - hot 3D culling HLE)
+    0x029daa30,  # hook_agl_set_uniform (loader.c - hot UBO writer HLE)
+}
+
+# Main & SDK addresses intercepted by hle_override() in runtime/core/loader.c, dispatch.c, and runtime/hle/game_hot_hle.c.
+# NEVER emit direct intra-RPL `f_<addr>(c)` calls to these targets, and NEVER emit them in acnh_hot_0.rpl!
+GAME_HOT_HLE_ADDRS = {
+    # Tier-1 native gameplay HLEs (runtime/hle/game_hot_hle.c)
+    0x015680b0, 0x01713e20, 0x0171d710, 0x0171dcd0, 0x01728800, 0x0172a300,
+    0x01ab8d30, 0x02665ea0, 0x02963b30, 0x02965680, 0x029659b0, 0x02a01070,
+    0x02ad9310, 0x02f469c0, 0x02f46d20, 0x02f56a10, 0x02f577f0,
+    0x02f57b20, 0x02f57ed0, 0x02f57fe0,
+    # Tier-2 native gameplay HLEs (runtime/include/game_hot_hle_t2.h)
+    0x0266a2c0, 0x017b0230, 0x01058f00, 0x029a8a10, 0x02aa5890,
+    0x02aa3890, 0x02aa8e10, 0x02aa3570, 0x02a3a3f0, 0x029a9a80, 0x029a9960,
+    # Tier-3 native gameplay HLEs (runtime/include/game_hot_hle_t3.h)
+    0x0152d260, 0x0166cf30, 0x0171d660, 0x0171dd40,
+    0x0175cdb0, 0x01761420, 0x0292edc0, 0x02959320, 0x0295a1d0, 0x02960c30,
+    0x02abd050, 0x02ad78f0, 0x02ad8170,
+    # Tier-4 high-ROI compute-heavy native gameplay & worker HLEs (runtime/include/game_hot_hle_t4.h)
+    0x0173ca90, 0x0173f7b0, 0x0201e810, 0x02a39990, 0x02aa3e80, 0x02aa6f60,
+    0x02b41700, 0x02d5cf30, 0x05149d30,
+    # Tier-5 heavy SIMD/compute native gameplay HLEs (runtime/include/game_hot_hle_t5.h)
+    0x01202000, 0x0171abb0, 0x028d8760, 0x02963080, 0x02aa4a40, 0x02aa72f0,
+    # Tier-6 Wave 10 heavy .pbc/Phive/AnimCurve/Audio native gameplay HLEs (runtime/include/game_hot_hle_t6.h)
+    0x01162ab0, 0x0118b5e0, 0x0118b570, 0x02f5fe70, 0x019f0c80, 0x01173690,
+    0x0294fa50, 0x0204c9e0,
+    # Tier-7 Wave 11 pure-3D field/VFX/Ptcl/cull native gameplay HLEs (runtime/include/game_hot_hle_t7.h)
+    0x01493dc0, 0x02b52790, 0x028d7d70, 0x020bf820, 0x015685d0, 0x017610f0,
+    0x02b52cd0, 0x02af9640,
+}
+
+# Pure replacement HLEs that NEVER call dispatch_lookup() on their own guest PC.
+# Safe to omit from acnh_hot_0.rpl emission (wrapper/alias HLEs stay emitted in hot_0 so dispatch_lookup finds them!).
+# NOTE: 0x0178e580 now routes directly to hle_game_0178e580 (dispatch_lookup only under ACNH_PERF_HOOKS_STANDALONE).
+EXCLUDE_FROM_HOT_EMIT = GAME_HOT_HLE_ADDRS | {
+    0x01047660,  # hle_frustum_is_in_sphere (pure C replacement)
+    0x029a25a0,  # hle_sead_cs_lock (pure C replacement)
+    0x029a25b0,  # hle_sead_cs_try_lock (pure C replacement)
+    0x029a25c0,  # hle_sead_cs_unlock (pure C replacement)
+    # Wave 18 A2: Verified pure-replacement Tier-6/8..12 + sead sync HLEs (0 dispatch_lookup callers!)
+    0x0294fb80,  # Tier-6 Model/Anim pure HLE
+    # Tier-8 pure HLEs (12)
+    0x0172c120, 0x0295a910, 0x0295bf10, 0x0294ef60, 0x02ad9910, 0x0295d330,
+    0x010d3d80, 0x0176c7a0, 0x02f57270, 0x02f57750, 0x01172b00, 0x01172740,
+    # Tier-9 pure HLEs (10; 0x0178e580 kept emitted for acnh_perf_hooks.c dispatch_lookup!)
+    0x02b54cb0, 0x02aa8250, 0x029a6f70, 0x029a6c70, 0x0179d920,
+    0x01163250, 0x01da4020, 0x01ef8150, 0x03201100, 0x028d9d00,
+    # Tier-10 pure HLEs (8)
+    0x01028cb0, 0x01032970, 0x029b6550, 0x029b7460, 0x0297a220, 0x0297a1d0,
+    0x02a26100, 0x02f06900,
+    # Tier-11 pure HLEs (9)
+    0x029a5230, 0x02ad76c0, 0x029a7800, 0x028d92f0, 0x014de3a0,
+    0x019f0730, 0x019f2ad0, 0x031ff0e0, 0x0152fef0,
+    # Tier-11 Worker pure HLEs (6)
+    0x015395f0, 0x01539320, 0x01539a10, 0x01530690, 0x01a13eb0, 0x01619570,
+    # Tier-12 Model/Anim pure HLEs (6; 0x02ad78f0 already in GAME_HOT_HLE_ADDRS)
+    0x02b31460, 0x02b30310, 0x02b30720, 0x02b30b60, 0x02b30fc0, 0x02ab7f90,
+    # Tier-12 NVN Bridge pure HLEs (6)
+    0x029d03f0, 0x029d9dc0, 0x029ca700, 0x01661000, 0x0166d670, 0x029a6380,
+    # Tier-12 Sys/UI/Worker/Leaf pure HLEs (14; 0x010d3d80 in Tier-8, 0x020bf820 in GAME_HOT_HLE_ADDRS)
+    0x02da7150, 0x029b6e40, 0x029b6c90, 0x01049f90, 0x01af3440, 0x01b1c560,
+    0x02d9f220, 0x01527fe0, 0x031ff260, 0x02a09530, 0x020bf660, 0x010700f0,
+    0x019f11a0, 0x01050910,
+    # sead::Event & sead::MessageQueue sync pure HLEs (8)
+    0x029a27d0, 0x029a27e0, 0x029a2810, 0x029a2820,
+    0x029a28e0, 0x029a2900, 0x029a2950, 0x029a29a0,
+    # Wave 18 verified pure-replacement HLEs (16; 0 dispatch_lookup callers; 0x01768dc0 wrapper stays emitted!)
+    0x0290afe0, 0x01049cd0, 0x01af34d0, 0x01037a50, 0x0101e660, 0x02fb7d70,
+    0x02fb7de0, 0x02f56d70, 0x0318a380, 0x030a3dd0, 0x030b2120, 0x01162dc0,
+    0x0176d7e0, 0x02adc4e0, 0x01667700, 0x025c0760,
+    # Wave 20 L2 Reclaim: 10 Wave 19 pure-replacement HLEs + 0x0178e580 (+60.7 KiB Core 1 L2 reclaimed!)
+    0x028f5c30, 0x0104a1d0, 0x028d7a50, 0x031ff560, 0x031fedf0, 0x0290ad70,
+    0x02959cc0, 0x03200b70, 0x02dd43b0, 0x02adba50, 0x0178e580,
+    # Wave 21 L2 Reclaim: 12 verified pure-replacement HLEs (0 dispatch_lookup callers in runtime/)
+    0x02adea80, 0x0292f060, 0x02929e10, 0x0311cc80, 0x02f57ac0,
+    0x02b91690, 0x02b91780, 0x02b92ad0, 0x02bd5320, 0x02da7ac0,
+    0x02da7390, 0x02ab8640,
+    # Wave 26 L2 Reclaim: 45 verified pure-replacement Tier-23 HLEs (t23_gsys, t23_p1, t23_phive, t23_world)
+    0x02ab78e0, 0x02ab7990, 0x02ab7c60, 0x02aef0e0, 0x02af1670, 0x02af2670,
+    0x02b4e5c0,
+    0x01030fe0, 0x010317f0, 0x01044020, 0x017bde90, 0x017cbe60, 0x018e0fd0,
+    0x01ca4290, 0x01da9420, 0x01e8be40,
+    0x02f25930, 0x02f41180, 0x02f518b0, 0x02f5ec70, 0x02f5edb0, 0x02f5f360,
+    0x02f5f500, 0x02f831a0, 0x03097320,
+    0x011549b0, 0x01158680, 0x01684780, 0x01719a00, 0x01739d70, 0x0173c520,
+    0x0173fae0, 0x0176ad10, 0x01794d70, 0x01794dc0, 0x026475e0, 0x0264ad00,
+    0x0264ec50, 0x0264f4e0, 0x026500d0, 0x02653ec0, 0x02655ce0, 0x026566b0,
+    0x02c57340, 0x02c57390,
+    # Wave 27 L2 Reclaim + Route Fix: t22_render_smp (4) + t24_p1_hot (12) + t25_phive_grp (13) + t20_hot (0x02b59150) + MurmurHash3 (2)
+    0x02a27fe0, 0x02a282f0, 0x02b4ced0, 0x02b4e9a0,
+    0x0115f290, 0x029daa30, 0x01fe8ab0, 0x0152b260, 0x01c1e2e0, 0x017bdaa0,
+    0x01c79240, 0x01be9480, 0x0101c360, 0x0149a6e0, 0x0148f1a0, 0x011a5770,
+    0x03085a30, 0x02a10870, 0x02f51670, 0x02f59220, 0x02f4a330, 0x02f2f640,
+    0x02f2bb50, 0x02f2f4d0, 0x02f2bb40, 0x02f46fa0, 0x02f57a20, 0x0102e470,
+    0x017d8270,
+    0x02b59150, 0x01025220, 0x01025230,
+    # Wave 27C L2 Reclaim + Route Fix: t26_island_hot (26 PCs: 20 primary + 6 thunks) + t20_cloth2 new (3 PCs)
+    0x02c3b850, 0x02c49140, 0x0152c9e0, 0x01660e60, 0x02afa1c0, 0x02b25fb0,
+    0x0101adc0, 0x02c75760, 0x01885950, 0x01895560, 0x01897150, 0x0189b800,
+    0x018a3350, 0x018be3b0, 0x018c5f30, 0x01793d00, 0x0176c880, 0x017c24a0,
+    0x02f94330, 0x01071570, 0x01c8e460, 0x02b001d0, 0x01176b10, 0x02b50b30,
+    0x02abd170, 0x0115eb20,
+    0x030a94a0, 0x03125c50, 0x03126070,
+    # Wave 28 Tier-27: Cold-RPL Monsters & Top Pure Leaves (24 PCs)
+    0x02abd160, 0x02990780, 0x0298b400, 0x029da180,
+    0x01f59280, 0x02c4cda0, 0x0173cbd0, 0x01f2c420,
+    0x0118f700, 0x03084330, 0x030b59a0, 0x030a31b0,
+    0x01794d20, 0x01055e20, 0x011743b0, 0x011758e0,
+    0x01175d70, 0x01176200, 0x01176680, 0x02f5e6d0,
+    0x02b4c7c0, 0x02b4e5b0, 0x0149aab0, 0x02ae7b10,
+    # Wave 28 Eng 3: Atomic FieldUnit bitset HLEs (2 PCs, unlocks Phase-1 Villager Core-2 SMP)
+    0x014ddf40, 0x014de080,
+    # Wave 29 Tier-28: World/Island Hotspots & Scene Orchestrator (12 PCs)
+    0x01fe5dc0, 0x02ae7b00, 0x010317d0, 0x01044c70,
+    0x01f41b80, 0x01047660, 0x0149a930, 0x011889b0,
+    0x01175600, 0x01172c60, 0x01760550, 0x01748120,
+    # Wave 29 Eng 3: P1 017f95b0/014dca10 + grp Camera/Player/HumanBase/Wind/ActorHandle (12 PCs)
+    0x0103fef0, 0x017f95b0, 0x014dca10, 0x01114dd0,
+    0x01114910, 0x01102e50, 0x01116d90, 0x010b2b50,
+    0x017be620, 0x01da96d0, 0x01da9cc0, 0x01da95d0,
+    # Wave 30 Tier-29: gsys::ModelScene::drawView chain + Player action chain + World/Shadow (14 PCs)
+    0x02af14d0, 0x02affd70, 0x02b193c0, 0x02b1d9e0,
+    0x02b1ea30, 0x02b1afb0, 0x02b25fe0, 0x010d6e30,
+    0x01045ad0, 0x01da7ef0, 0x01dabc30, 0x01e13cc0,
+    0x017493b0, 0x02b23f30,
+    # Wave 30 Eng 1: Player P3 (01da9f40/017be9c0/01dbd580/017d25e0/017d2520) + P1 leaves (13 unique PCs; 01045ad0 & 010d6e30 above)
+    0x017cf9a0, 0x017d45f0, 0x017eadf0, 0x01046c90,
+    0x017bee00, 0x017be9c0, 0x01e5a570, 0x01da9f40,
+    0x017d25e0, 0x01dbd580, 0x017d2520, 0x020806d0,
+    0x020785b0,
+    # Wave 2B Tier-30: Baseline Walking + Dialogue UI Draw GAP HLEs (18 PCs)
+    0x02a27e80, 0x01fe5d70, 0x02c805d0, 0x02dd44c0,
+    0x02dd4560, 0x02da4db0, 0x02b58190, 0x0293c550,
+    0x0292d2b0, 0x0290f010, 0x0290f130, 0x029369e0,
+    0x0294bee0, 0x0294baf0, 0x0294bd90, 0x02b57f30,
+    0x0293bc60, 0x0292fb20,
+    # Wave C: 68 new 0-ULP HLEs (t30:11, t28:30, t32:8, t23:19) — excluded from hot_0 to shrink L2 footprint!
+    0x02a27dd0, 0x02a2b790, 0x02b73f80, 0x02b73ff0, 0x02b78c00,
+    0x02d9f660, 0x02da4cd0, 0x02da6600, 0x02da66e0, 0x02da6790, 0x02dd3b00,
+    0x010b2540, 0x010cf220, 0x0148c520, 0x015652f0, 0x0156feb0,
+    0x017f6710, 0x01851d00, 0x01b12d30, 0x01f1dae0, 0x01f1db10,
+    0x01ff1bf0, 0x021014c0, 0x02665d20, 0x02a2ac80, 0x02a2b0c0,
+    0x02ad0c80, 0x02ad0cd0, 0x02ad0d50, 0x02ad0db0, 0x02ad0e10,
+    0x02ad0e70, 0x02ad0ed0, 0x02aef8a0, 0x02aef8d0, 0x02aef8e0,
+    0x02aef950, 0x02aef960, 0x02aefd90, 0x02af11d0, 0x02af1350,
+    0x010466a0, 0x017d1f10, 0x017d2810, 0x017d2ac0, 0x017d2cf0,
+    0x017d35e0, 0x01da97a0, 0x02ab6ad0,
+    0x02afef70, 0x02aff100, 0x02aff120, 0x02aff240, 0x02aff320,
+    0x02aff540, 0x02aff650, 0x02aff870, 0x02aff9b0, 0x02affa20,
+    0x02affb30, 0x02affbc0, 0x02affcb0, 0x02affd10, 0x02affdd0,
+    0x02affe40, 0x02affec0, 0x02afff80, 0x02afffa0,
+    # Wave H Eng 7 L2 Reclaim: 642 audited dead pure-replacement pre-Wave H main HLEs (0 dispatch_lookup / 0 HOOKS / 0 perf-wrappers)
+    0x01001bf0, 0x0100a730, 0x010192e0, 0x0101ace0, 0x0101ae40, 0x0101aec0, 0x0101c3a0, 0x0101c510,
+    0x0101c520, 0x0101c640, 0x0101c780, 0x0101c9d0, 0x0101cb70, 0x0101cbd0, 0x0101ce00, 0x0101d3d0,
+    0x0101d4f0, 0x010262b0, 0x01029090, 0x0102e370, 0x0102e380, 0x0103eb60, 0x0103fe00, 0x01040f00,
+    0x01043e50, 0x01044be0, 0x01045300, 0x010455a0, 0x01046dc0, 0x01046e10, 0x01046f20, 0x01047040,
+    0x01047060, 0x01047080, 0x010470a0, 0x01048580, 0x0104ac30, 0x0104b9d0, 0x01050110, 0x010582a0,
+    0x01069670, 0x0106bc10, 0x0106e160, 0x010716b0, 0x0107d2a0, 0x0107ebb0, 0x0107ed60, 0x010827a0,
+    0x01088870, 0x0108b6e0, 0x010c2a10, 0x01110dd0, 0x01112840, 0x01115ab0, 0x01155b90, 0x011570e0,
+    0x01157270, 0x011573e0, 0x011577a0, 0x01158620, 0x011587d0, 0x0115cf80, 0x0115e120, 0x0115e200,
+    0x0115eb10, 0x011752c0, 0x011771f0, 0x01177e50, 0x01186a30, 0x01186a40, 0x01186a50, 0x01186b00,
+    0x01186c30, 0x01186c40, 0x01186c50, 0x01186d10, 0x0118b470, 0x0118ba40, 0x01197130, 0x011978b0,
+    0x011981a0, 0x011a9970, 0x01201170, 0x01462f80, 0x01463130, 0x01463450, 0x01463740, 0x014638a0,
+    0x01493070, 0x014931f0, 0x014933e0, 0x014937b0, 0x0149f6e0, 0x014bd270, 0x014be250, 0x014db950,
+    0x014db9d0, 0x014de220, 0x0152aad0, 0x0152b280, 0x0152b3e0, 0x0152e910, 0x0152e960, 0x015397c0,
+    0x01539890, 0x015425f0, 0x015652a0, 0x01565530, 0x0156b470, 0x01585630, 0x01585800, 0x01585970,
+    0x015866e0, 0x01586800, 0x01586bd0, 0x01587610, 0x01587980, 0x01598cb0, 0x01599e10, 0x0159a250,
+    0x015abc60, 0x015e4130, 0x015e4b80, 0x015e6020, 0x015e6ec0, 0x015ed170, 0x015fcab0, 0x015fcae0,
+    0x015fce60, 0x015fcf10, 0x0160b100, 0x01618720, 0x01619280, 0x01619320, 0x01619530, 0x0163e9a0,
+    0x016415f0, 0x0164ea20, 0x01653e60, 0x01747fc0, 0x01759810, 0x017599f0, 0x017a0f10, 0x017bc0b0,
+    0x017bccf0, 0x017bd740, 0x017bfcd0, 0x017c05d0, 0x017c1d20, 0x017c83d0, 0x017c95d0, 0x017caf10,
+    0x017cc070, 0x017cc9e0, 0x017cf3f0, 0x017cfc10, 0x017d04a0, 0x017d1030, 0x017d14f0, 0x017d3620,
+    0x017d36d0, 0x017d3f60, 0x017d4000, 0x017d4130, 0x017d42a0, 0x017d57f0, 0x017d5830, 0x017d5970,
+    0x017d59b0, 0x017d59f0, 0x017d6d40, 0x017d6eb0, 0x017d7200, 0x017d8e10, 0x017e2ab0, 0x017e30f0,
+    0x017e5770, 0x017e58c0, 0x017e5910, 0x017efd40, 0x017f1220, 0x017f4180, 0x017f91c0, 0x018047d0,
+    0x018051e0, 0x018055b0, 0x01805630, 0x01805fc0, 0x01806040, 0x01885a70, 0x01891210, 0x01892410,
+    0x018988d0, 0x01899e70, 0x018a7d40, 0x018b12a0, 0x018b33c0, 0x018b8600, 0x018ba980, 0x018c0410,
+    0x018c3200, 0x018d9070, 0x018db900, 0x018dba80, 0x01a9c290, 0x01a9dba0, 0x01a9e240, 0x01a9e2b0,
+    0x01a9e320, 0x01a9f140, 0x01aae7f0, 0x01b12d20, 0x01b26270, 0x01bc82d0, 0x01bec1f0, 0x01bec4b0,
+    0x01bec630, 0x01bf66a0, 0x01c5f350, 0x01c64a00, 0x01c65080, 0x01c87710, 0x01c8a750, 0x01c8a760,
+    0x01c8a880, 0x01c8b1f0, 0x01c8ccd0, 0x01c8cd10, 0x01c8d770, 0x01c8e1a0, 0x01c8e3b0, 0x01c8e620,
+    0x01ca3460, 0x01ca3760, 0x01ca3820, 0x01d18dd0, 0x01d1fcf0, 0x01d29710, 0x01da3fc0, 0x01da4210,
+    0x01da7b20, 0x01da93c0, 0x01dacd40, 0x01dad780, 0x01dbab20, 0x01dc63c0, 0x01dc63d0, 0x01dd28f0,
+    0x01dd5bf0, 0x01e2ce20, 0x01e66710, 0x01e66950, 0x01e66b40, 0x01e66b60, 0x01e6f860, 0x01e6fb50,
+    0x01e6fbf0, 0x01e70ea0, 0x01e8b500, 0x01e8b600, 0x01e8bcb0, 0x01f58d00, 0x01fe8230, 0x01fed850,
+    0x02001360, 0x020017d0, 0x0204f540, 0x020713c0, 0x0207ea20, 0x0207f8b0, 0x0207f900, 0x02145260,
+    0x02155650, 0x02308160, 0x025ccdb0, 0x025cd370, 0x025f6260, 0x0264a440, 0x0264ac00, 0x0264d810,
+    0x0264d8e0, 0x0264d8f0, 0x0264d900, 0x0264ec90, 0x0264f350, 0x02650550, 0x02653e80, 0x02655410,
+    0x02655a90, 0x02655c00, 0x02656700, 0x02656710, 0x02656d80, 0x02656de0, 0x0265ea90, 0x02660ff0,
+    0x02661520, 0x02661530, 0x026629f0, 0x02662e60, 0x02663570, 0x02664e40, 0x02664f90, 0x02668b60,
+    0x02668d20, 0x02668ee0, 0x02669020, 0x02669200, 0x02669240, 0x026692a0, 0x026693b0, 0x0266ed00,
+    0x0267d630, 0x0267d840, 0x0267db60, 0x0267f2b0, 0x0267f340, 0x0267f3f0, 0x02680a90, 0x028fa270,
+    0x028fa490, 0x028faff0, 0x028fb070, 0x02902330, 0x029023e0, 0x029028d0, 0x02902b10, 0x02902c90,
+    0x02902e20, 0x029030b0, 0x02903340, 0x029037b0, 0x02904810, 0x029048e0, 0x02904d00, 0x029084f0,
+    0x02908b20, 0x02908c00, 0x02909250, 0x029096c0, 0x02909e90, 0x0290a7d0, 0x0290b690, 0x0290b720,
+    0x0290b7b0, 0x0290c0f0, 0x02910ad0, 0x02911eb0, 0x029165e0, 0x029165f0, 0x02916eb0, 0x02916ec0,
+    0x0291b2b0, 0x0291c2e0, 0x0291c360, 0x029235f0, 0x029288f0, 0x0292a1c0, 0x0292a500, 0x0292acb0,
+    0x0292b810, 0x0292bf40, 0x0292c060, 0x0292c210, 0x0292c3c0, 0x0292ca00, 0x0292cd70, 0x0292d010,
+    0x0292d0f0, 0x0292df90, 0x0292e210, 0x0292f4c0, 0x02930240, 0x02930350, 0x02930430, 0x02935010,
+    0x02935620, 0x02935c10, 0x02935d90, 0x02936b20, 0x0293b610, 0x0293b810, 0x0293d030, 0x0293d070,
+    0x0293e610, 0x0293e7a0, 0x0294b020, 0x0294b310, 0x0294b6e0, 0x0294ba20, 0x02955540, 0x02955670,
+    0x0295fb70, 0x02977c50, 0x02977d00, 0x02977e30, 0x02978330, 0x02979420, 0x0297cc70, 0x029a2a80,
+    0x029a2a90, 0x029a30d0, 0x029a3520, 0x029a35d0, 0x029aa0e0, 0x029c3350, 0x029c33f0, 0x029c3a70,
+    0x029c4910, 0x029cdee0, 0x029d9eb0, 0x029da6e0, 0x029dab90, 0x02a250d0, 0x02a27d40, 0x02a28650,
+    0x02a286d0, 0x02a28730, 0x02a29050, 0x02a29b80, 0x02a29d10, 0x02a2a7f0, 0x02a2b710, 0x02a2eda0,
+    0x02a69780, 0x02a6c9c0, 0x02a6cb50, 0x02a88870, 0x02a8f6c0, 0x02a93a20, 0x02aa17a0, 0x02ab4980,
+    0x02ab6b50, 0x02ab6e20, 0x02ab77a0, 0x02ab81e0, 0x02ab84e0, 0x02abca30, 0x02abd760, 0x02abdb20,
+    0x02aca390, 0x02acd1c0, 0x02ad0630, 0x02ad0b70, 0x02ad7880, 0x02adbfb0, 0x02adc100, 0x02adc220,
+    0x02adedf0, 0x02ae39e0, 0x02ae3d90, 0x02aefb70, 0x02aefda0, 0x02af0340, 0x02af05a0, 0x02af0ac0,
+    0x02af1220, 0x02af13a0, 0x02af1420, 0x02af2190, 0x02af2bb0, 0x02af3540, 0x02afa720, 0x02b09500,
+    0x02b1ce20, 0x02b1d5f0, 0x02b1e8f0, 0x02b20340, 0x02b20fe0, 0x02b21260, 0x02b25110, 0x02b25290,
+    0x02b255c0, 0x02b25a10, 0x02b2b6f0, 0x02b2bd00, 0x02b2c2b0, 0x02b2c630, 0x02b2c9c0, 0x02b2cd70,
+    0x02b2d160, 0x02b2d5a0, 0x02b2da20, 0x02b2deb0, 0x02b2e370, 0x02b2e6f0, 0x02b2ea80, 0x02b2ee00,
+    0x02b2f190, 0x02b2f5d0, 0x02b2fa50, 0x02b2fe90, 0x02b31b90, 0x02b31f90, 0x02b33af0, 0x02b34f80,
+    0x02b35100, 0x02b35140, 0x02b351c0, 0x02b35ab0, 0x02b35ac0, 0x02b3c7b0, 0x02b3f3d0, 0x02b48ea0,
+    0x02b4f1a0, 0x02b58000, 0x02b581b0, 0x02b58da0, 0x02b59f70, 0x02b5d440, 0x02b61fe0, 0x02b62820,
+    0x02b62880, 0x02b69d50, 0x02b6b600, 0x02b87da0, 0x02b8f130, 0x02c575b0, 0x02c57610, 0x02c58630,
+    0x02c586e0, 0x02c58790, 0x02c58910, 0x02c6fea0, 0x02c703a0, 0x02c703b0, 0x02c703c0, 0x02c703d0,
+    0x02c703e0, 0x02c703f0, 0x02c98df0, 0x02c99170, 0x02cb0660, 0x02cb0710, 0x02cb0850, 0x02cd51a0,
+    0x02cd51e0, 0x02cd5680, 0x02cf1590, 0x02cf1600, 0x02cf1740, 0x02cf1860, 0x02da4000, 0x02da50f0,
+    0x02da5170, 0x02da51f0, 0x02da5620, 0x02da5680, 0x02da5710, 0x02da5780, 0x02da6870, 0x02da6970,
+    0x02da6a10, 0x02da6b50, 0x02da6c70, 0x02da7030, 0x02da7430, 0x02da7440, 0x02da75a0, 0x02f00280,
+    0x02f06750, 0x02f068d0, 0x02f24270, 0x02f255c0, 0x02f27c80, 0x02f27d20, 0x02f29820, 0x02f29b60,
+    0x02f29c70, 0x02f29d90, 0x02f29fb0, 0x02f2ada0, 0x02f44270, 0x02f449b0, 0x02f46bc0, 0x02f46ec0,
+    0x02f48500, 0x02f485d0, 0x02f485e0, 0x02f48880, 0x02f48a10, 0x02f48b50, 0x02f48d30, 0x02f48ed0,
+    0x02f49150, 0x02f49c30, 0x02f49e80, 0x02f4a1a0, 0x02f4e4f0, 0x02f4e690, 0x02f4eaa0, 0x02f4f400,
+    0x02f4f840, 0x02f4fa60, 0x02f4fbe0, 0x02f51df0, 0x02f51f80, 0x02f53060, 0x02f533e0, 0x02f537b0,
+    0x02f539c0, 0x02f53bf0, 0x02f55e20, 0x02f55f40, 0x02f565d0, 0x02f56640, 0x02f56a30, 0x02f56fa0,
+    0x02f58110, 0x02f588e0, 0x02f58c60, 0x02f59530, 0x02f59710, 0x02f59d10, 0x02f59d40, 0x02f5fa00,
+    0x02f614b0, 0x02f61700, 0x02f69bf0, 0x02f69ee0, 0x02f86e40, 0x0305cf70, 0x0305d5e0, 0x03097330,
+    0x03098c50, 0x03098ce0, 0x03099110, 0x03099510, 0x03099940, 0x030a2d30, 0x030a3da0, 0x030b20f0,
+    0x030c35e0, 0x030c37a0, 0x0311f850, 0x03124910, 0x03126500, 0x03139f40, 0x031877e0, 0x0318a350,
+    0x031fe930, 0x03201820,
+    # Wave H: 241 audited pure-replacement HLEs (0 dispatch_lookup callers; excludes PLT 0x0320e5c0/e0)
+    0x0101aee0, 0x0101c6a0, 0x0102a940, 0x01044c50, 0x01047130, 0x010d1e00, 0x010e4d50, 0x010f69a0,
+    0x01157120, 0x01157260, 0x0115e690, 0x011749c0, 0x01176df0, 0x0118d860, 0x0118d8f0, 0x011f3d40,
+    0x0147c1d0, 0x0149d960, 0x0149fb00, 0x0149fcd0, 0x0149fe30, 0x0149ff60, 0x014a1d90, 0x014a1f70,
+    0x014be1c0, 0x0151e0a0, 0x01529de0, 0x01529e50, 0x01529fc0, 0x0152aac0, 0x0152b340, 0x0152b4c0,
+    0x015300a0, 0x015301d0, 0x01542650, 0x01542660, 0x0154f1b0, 0x0154f1f0, 0x0154f200, 0x0154f280,
+    0x0154f3b0, 0x01550560, 0x015505b0, 0x01565070, 0x015726b0, 0x01586a90, 0x01587120, 0x01587340,
+    0x01587b60, 0x015883f0, 0x01588d40, 0x01588db0, 0x01589920, 0x015e6eb0, 0x01665440, 0x016654f0,
+    0x01667160, 0x0166c2a0, 0x01711980, 0x01723de0, 0x0173bc60, 0x01765eb0, 0x0178dce0, 0x0179fab0,
+    0x017c6a90, 0x017c6ab0, 0x01884e20, 0x01885de0, 0x01893d00, 0x01893f90, 0x0189af60, 0x018b1910,
+    0x018bb130, 0x01a1e8c0, 0x01b25900, 0x01b262a0, 0x01b2c9d0, 0x01bdb290, 0x01c1e2c0, 0x01c2d1e0,
+    0x01c86650, 0x01c87090, 0x01c87ce0, 0x01c87ea0, 0x01c88310, 0x01ca3500, 0x01cb5370, 0x01cc2ae0,
+    0x01d23660, 0x01d26b70, 0x01dd7040, 0x01dd7d50, 0x01dfd2f0, 0x01dfdf20, 0x01e5a550, 0x01e70300,
+    0x01e712f0, 0x01e887f0, 0x01e99b10, 0x01ee9640, 0x02082c90, 0x02082cd0, 0x02089140, 0x0249bd80,
+    0x024c2740, 0x024c28b0, 0x025bda30, 0x0265f8d0, 0x02685ec0, 0x028fa070, 0x0290ac80, 0x0290acd0,
+    0x0290d4d0, 0x02920500, 0x0292a1a0, 0x0292ac90, 0x02930000, 0x02931f70, 0x0294b010, 0x02957cd0,
+    0x0295f8a0, 0x0295fa40, 0x02965b80, 0x029679b0, 0x02967a20, 0x02967c40, 0x02967c60, 0x02967c90,
+    0x029907a0, 0x029a34f0, 0x029a4eb0, 0x029a6d50, 0x029a9e20, 0x029b9890, 0x029ca8a0, 0x029e7ed0,
+    0x029e81c0, 0x029f9720, 0x029f98b0, 0x02a08200, 0x02a09740, 0x02a25050, 0x02a25090, 0x02a26ce0,
+    0x02a27210, 0x02a272f0, 0x02a43d50, 0x02a9c560, 0x02a9c600, 0x02ac1100, 0x02ad0410, 0x02ad9020,
+    0x02adaa40, 0x02aeb550, 0x02af2580, 0x02af9410, 0x02afa4a0, 0x02b00000, 0x02b004d0, 0x02b00500,
+    0x02b08c20, 0x02b08c70, 0x02b18c40, 0x02b18c90, 0x02b190d0, 0x02b191c0, 0x02b191f0, 0x02b19ce0,
+    0x02b1cd80, 0x02b1d4e0, 0x02b1d520, 0x02b1d590, 0x02b1e920, 0x02b1e980, 0x02b1ef60, 0x02b21b10,
+    0x02b21bd0, 0x02b21c40, 0x02b24990, 0x02b447c0, 0x02b47990, 0x02b481f0, 0x02b49c30, 0x02b51fe0,
+    0x02b52450, 0x02b52f80, 0x02b53020, 0x02b56ee0, 0x02b58870, 0x02b5fdf0, 0x02b61410, 0x02b62470,
+    0x02b63320, 0x02b64b30, 0x02b64e00, 0x02b67fd0, 0x02b74000, 0x02b79630, 0x02c40b30, 0x02c5cb60,
+    0x02c5cbc0, 0x02c5cc20, 0x02c5cc80, 0x02c5cce0, 0x02c5cd40, 0x02c5cdb0, 0x02c5ce30, 0x02c5ceb0,
+    0x02c5cf30, 0x02c5cfb0, 0x02c5d030, 0x02c5d090, 0x02c5d0f0, 0x02c6fad0, 0x02c75710, 0x02c75800,
+    0x02c765c0, 0x02c76600, 0x02c76e20, 0x02cac6a0, 0x02cd6480, 0x02da6c80, 0x02dcb290, 0x02dcb3d0,
+    0x02dd44a0, 0x02ef2e40, 0x02efde80, 0x02efe540, 0x02efe6c0, 0x02f067b0, 0x02f23cd0, 0x02f23f80,
+    0x02f24910, 0x02f27850, 0x02f27c00, 0x02f2ac70, 0x02f34220, 0x02f43e20, 0x02f44020, 0x031fe280,
+    0x031fe290,
+    # Wave I: 100 audited pure-replacement HLEs (Eng1 t31:4, Eng3 t39:1+t40:22, Eng4 t28:1, Eng5 t43:50+t34:22)
+    0x010316f0, 0x01031710, 0x010322f0, 0x01032310, 0x01034ad0, 0x01034f20, 0x0103fa40, 0x0103fcc0,
+    0x0105ce40, 0x01062e50, 0x01150650, 0x0179f720, 0x017d1e60, 0x017d1e80, 0x01a9d000, 0x01a9f670,
+    0x01b8b1a0, 0x01bc5af0, 0x01bc5b00, 0x01bc82f0, 0x01bc85b0, 0x01bc8610, 0x01bc8790, 0x01c1e950,
+    0x01c5f400, 0x01c8ccb0, 0x01cc1b00, 0x01da3fb0, 0x01db6da0, 0x01db8cd0, 0x01dbcd60, 0x01dbcfd0,
+    0x01e664a0, 0x01e665e0, 0x01e66810, 0x01e669b0, 0x01e669c0, 0x01e669e0, 0x01e6f120, 0x01e76cd0,
+    0x01e76d70, 0x01f4a810, 0x01f589b0, 0x01f589e0, 0x02011170, 0x020112d0, 0x02013290, 0x02013410,
+    0x028f0120, 0x028f0430, 0x029cca10, 0x02a24400, 0x02a25480, 0x02a27a90, 0x02a27b50, 0x02a2b8c0,
+    0x02a2ecd0, 0x02a2ed20, 0x02a52940, 0x02a53680, 0x02a62a80, 0x02a69790, 0x02a7cd60, 0x02a7cd90,
+    0x02aaa670, 0x02acd1a0, 0x02acd1b0, 0x02ae0880, 0x02b1e830, 0x02b20570, 0x02f23620, 0x02f236a0,
+    0x02f24480, 0x02f24560, 0x02f246a0, 0x02f25630, 0x02f26620, 0x02f26690, 0x02f2a7e0, 0x02f2b530,
+    0x02f2de00, 0x02f2de30, 0x02f2de90, 0x02f32f50, 0x02f34b80, 0x02f35f90, 0x02f37800, 0x02f37c50,
+    0x02f37ed0, 0x02f38490, 0x02f38730, 0x02f38760, 0x02f38770, 0x02f38780, 0x02f38790, 0x02f38880,
+    0x02f3e380, 0x02f3ecc0, 0x02f40d80, 0x02f40ea0,
+    # Wave J: 88 new pure-replacement HLEs (Eng1:7, Eng2:3, Eng3:12, Eng4:32, Eng5:34; excludes wrapper hooks 0x0201d1c0/0x0201a7f0)
+    0x01043de0, 0x01070170, 0x010aab90, 0x01102450, 0x01134440, 0x0115bbf0, 0x01163370, 0x01174070,
+    0x01174fd0, 0x01178690, 0x01179950, 0x01182290, 0x01198cd0, 0x0152ba70, 0x0152c0e0, 0x01573350,
+    0x01575070, 0x015aa2b0, 0x0161cbf0, 0x0163d140, 0x0163e940, 0x0165d910, 0x01662e90, 0x0173c5c0,
+    0x0179cf30, 0x017c2d00, 0x017cbcc0, 0x017d0b00, 0x017d7330, 0x017f2c00, 0x01880cb0, 0x01a9c3a0,
+    0x01aa9310, 0x01aaf8b0, 0x01af3200, 0x01af8650, 0x01b02870, 0x01b2a650, 0x01b2b400, 0x01b2bd60,
+    0x01b2fa00, 0x01c62cb0, 0x01c647b0, 0x0201c830, 0x0201ef00, 0x0201f350, 0x0201f4c0, 0x0202f8c0,
+    0x0202f9a0, 0x026598a0, 0x0265c4b0, 0x02663040, 0x028efe90, 0x0292e900, 0x02951f30, 0x0295a070,
+    0x0295a100, 0x0295cd80, 0x0295d380, 0x0295d3e0, 0x029a3970, 0x029a3da0, 0x029a4300, 0x029a4530,
+    0x029ca240, 0x029ca4a0, 0x029ca9b0, 0x029cb4e0, 0x029cc690, 0x029d10f0, 0x029e70d0, 0x02ad1a50,
+    0x02adcbf0, 0x02ade860, 0x02adf390, 0x02adf3e0, 0x02ae4680, 0x02ae82f0, 0x02ae8410, 0x02af9a90,
+    0x02b09700, 0x02b24a80, 0x02b24c40, 0x02b42080, 0x02b520d0, 0x02bf8880, 0x02d5ded0, 0x02f64410,
+    # Wave K: 176 audited 0-ULP pure-replacement HLEs (t45:63, t46:64, t47:50 minus 1 shared/already-excluded)
+    0x0101caa0, 0x01064a20, 0x010b2d70, 0x010b2ed0, 0x010c6870, 0x010c6980, 0x010c7c00, 0x0113c440,
+    0x01174c90, 0x01178050, 0x01178cd0, 0x01179310, 0x0117abf0, 0x01181dd0, 0x01186960, 0x011869e0,
+    0x011875b0, 0x01197f00, 0x01197f10, 0x01197f20, 0x01493960, 0x0149e6a0, 0x014ac500, 0x0152b3a0,
+    0x0152bc00, 0x0152c950, 0x0152c960, 0x0152c970, 0x0152c9b0, 0x01618b30, 0x0161a080, 0x0161a3b0,
+    0x0163d660, 0x01759730, 0x017be3e0, 0x017c0c50, 0x017cfaf0, 0x017d0be0, 0x017d1150, 0x017d1710,
+    0x017f42f0, 0x017f60c0, 0x018857a0, 0x01885b50, 0x01886ec0, 0x01886ee0, 0x0189a7c0, 0x0189aa50,
+    0x0189ac50, 0x018d8c70, 0x01954e00, 0x01954e10, 0x01954e20, 0x01a13760, 0x01a13820, 0x01c62200,
+    0x01c62830, 0x01c634f0, 0x01c63ed0, 0x01da5a90, 0x01da7b10, 0x01da82e0, 0x01daaad0, 0x01daabe0,
+    0x01daadf0, 0x01dab080, 0x01dab4d0, 0x01db2b40, 0x01db3210, 0x01db35d0, 0x01db37b0, 0x01db89c0,
+    0x01dbab30, 0x01dbce10, 0x01dbd0f0, 0x01dc80a0, 0x01e16570, 0x01e1ac10, 0x01e5a560, 0x01e6f350,
+    0x01e70590, 0x01e7a090, 0x01e8b200, 0x01e9b2e0, 0x02154c20, 0x02155470, 0x02665500, 0x0267ead0,
+    0x026801e0, 0x02681430, 0x028fa0e0, 0x028fa2f0, 0x028fa620, 0x028fa680, 0x028fa790, 0x028fb0e0,
+    0x028fee10, 0x028fee70, 0x029021d0, 0x02902200, 0x02909490, 0x02909d70, 0x02909e00, 0x02916e80,
+    0x029236a0, 0x02924130, 0x029242e0, 0x02924da0, 0x0292e990, 0x0292fe30, 0x029306c0, 0x02930710,
+    0x029324a0, 0x029503d0, 0x02953b80, 0x02960600, 0x02963cf0, 0x02965ca0, 0x029904f0, 0x029a60e0,
+    0x029b5df0, 0x029b6290, 0x029b62c0, 0x029b6340, 0x029b6380, 0x029c8860, 0x029c8870, 0x029cae80,
+    0x029cc9c0, 0x029cddb0, 0x029d8af0, 0x029d8ba0, 0x029d8c60, 0x029d92b0, 0x02a09130, 0x02a29a70,
+    0x02ab6310, 0x02ab6da0, 0x02abf9b0, 0x02ac4220, 0x02adcf60, 0x02aeefe0, 0x02af2f70, 0x02b08c60,
+    0x02b0a630, 0x02b52030, 0x02b53b70, 0x02b55a10, 0x02b89090, 0x02b89fe0, 0x02b8c910, 0x02b8f090,
+    0x02b90c00, 0x02b9c7d0, 0x02b9fe30, 0x02ba17b0, 0x02ba1a20, 0x02ba1a70, 0x02ba1af0, 0x02bb0900,
+    0x02bb2040, 0x02c4a900, 0x02c4b3e0, 0x02c56a80, 0x02c9ed60, 0x02cb0900, 0x02d97520, 0x02f2a500,
+    0x02f2a620, 0x02f2a780, 0x02f2a850, 0x02f2a8a0, 0x02f353d0, 0x02f3d0c0, 0x02f520d0, 0x031ed6c0,
+    # Wave L: 66 new audited 0-ULP pure-replacement HLEs (Eng3:8, Eng4:26, Eng5 t48:18, Eng6 t49:14; 0x029d7540 wrapped by loader.c, 0x02f5ec70 already in t23_phive)
+    0x01046e30, 0x010881e0, 0x010b2730, 0x011343d0, 0x01155b60, 0x011578a0, 0x01157ab0, 0x01174680,
+    0x01176fd0, 0x01177410, 0x01177630, 0x01177850, 0x01177a50, 0x01177c50, 0x01187240, 0x0149e8b0,
+    0x0149ed60, 0x0149ef40, 0x0149f040, 0x014d9d60, 0x014d9e20, 0x015683a0, 0x016636f0, 0x0166c710,
+    0x01794f70, 0x017bcec0, 0x017bf0e0, 0x017c0fe0, 0x017c5740, 0x017f1570, 0x017f64a0, 0x017f80c0,
+    0x01880740, 0x01b27880, 0x01be97b0, 0x01c655c0, 0x01ca4370, 0x01dc0800, 0x01e167e0, 0x01fef6b0,
+    0x02650090, 0x026623f0, 0x02662d70, 0x02665e50, 0x02665e60, 0x02665e80, 0x026681b0, 0x029b8e90,
+    0x029baa20, 0x029cb730, 0x029cc2d0, 0x029fa3d0, 0x02a08b00, 0x02a28bd0, 0x02a2cf90, 0x02a697f0,
+    0x02a6a8a0, 0x02ac3670, 0x02adcdf0, 0x02addf10, 0x02ae76c0, 0x02afa160, 0x02b673a0, 0x02c3eaf0,
+    0x02c40cb0, 0x02f29940,
+    # Wave M: 61 new audited 0-ULP pure-replacement main HLEs (t10:1, t52:6, Eng3:15, t50:18, t51/t15/t11/t26:21; 0x0109be90 & 0x02f5fb80 wrapped by perf_hooks & already in NO_DIRECT_CALL)
+    0x01059400, 0x0109beb0, 0x010b6270, 0x01110320, 0x01115f30, 0x0115cde0, 0x011714b0, 0x01179f90,
+    0x0117a5c0, 0x01180d20, 0x01197d10, 0x011b2680, 0x014939e0, 0x014944a0, 0x014a8880, 0x014a9470,
+    0x01528e60, 0x0152c330, 0x01545c00, 0x01545de0, 0x0154cbb0, 0x01568130, 0x0156bf80, 0x0171e180,
+    0x01794e00, 0x01795300, 0x017d9720, 0x017d9790, 0x018d9080, 0x01953bc0, 0x01953bd0, 0x01953ec0,
+    0x01a0eb70, 0x01a14d00, 0x01b2b070, 0x01dacb10, 0x01e1a4d0, 0x01e2c510, 0x01e9ec80, 0x01e9eff0,
+    0x01ea7780, 0x01f58f20, 0x025b7680, 0x02669bd0, 0x0266a130, 0x0292a8e0, 0x02950c30, 0x02953910,
+    0x02962bf0, 0x02977960, 0x02a6b420, 0x02ab6b80, 0x02adf330, 0x02ae3bf0, 0x02b08d40, 0x02b265b0,
+    0x02c43970, 0x02c55260, 0x02c77e60, 0x02c86440, 0x02c94820,
+    # Wave N: 25 new audited 0-ULP pure-replacement main HLEs (t28:7, t21:1, t11:1, t42:7, t51:9)
+    0x01096ba0, 0x01096da0, 0x010b5f40, 0x010b6250, 0x0118b4f0, 0x01af2fc0, 0x01af2fd0, 0x01af30f0,
+    0x01b27900, 0x01b2b2c0, 0x01b2c3e0, 0x01d18ec0, 0x01e7a130, 0x01ffbc90, 0x02977f20, 0x02a26070,
+    0x02a28a80, 0x02a28b60, 0x02a28b70, 0x02c4b070, 0x02c4f800, 0x02c55fb0, 0x02c56fd0, 0x02c77740,
+    0x02c940b0,
+    # Wave O: 25 new audited 0-ULP pure-replacement main HLEs (t51:20, t40 VFX:5)
+    0x01096700, 0x017129d0, 0x01793c10, 0x025c5580, 0x025ca690, 0x025cb3e0, 0x025e77c0, 0x0265b0e0,
+    0x0265dd50, 0x02661d10, 0x02662620, 0x02662800, 0x028d34a0, 0x028d3860, 0x028d75e0, 0x028db9a0,
+    0x028dfc50, 0x02957250, 0x02ab4570, 0x02f20c80, 0x02f20da0, 0x02f27e80, 0x02f28e80, 0x02f28f70,
+    0x02f296c0,
+    # Wave Q5 Eng 6 (t53_wave_q4): 12 pure-replacement 0-ULP main HLEs (0x017371c0 stays emitted for perf_hooks dispatch_lookup safety)
+    0x01057590, 0x010d9cc0, 0x0160dad0, 0x01884fb0, 0x018d9090, 0x01c90350, 0x01c90360,
+    0x02935020, 0x029eb740, 0x029eeaf0, 0x02ae75c0, 0x02c78c20,
+    # Wave W.6 L2 Reclaim: 116 audited pure-replacement Waves Q3..W.4 HLEs (0 dispatch_lookup / 0 HOOKS / 0 PLT)
+    # + 3 Wave W.6 pure-replacement HLEs (0x029d4d90, 0x02a2ce50, 0x0297f1c0; 0x02aa1380 stays emitted for perf_hooks!)
+    0x01029ae0, 0x01034150, 0x0103fb30, 0x01040900, 0x01049bc0, 0x010967e0, 0x010b5f20, 0x010d45c0,
+    0x01116740, 0x01155ab0, 0x01155b20, 0x01165030, 0x0118ef20, 0x0119bdf0, 0x011b2fc0, 0x011fd800,
+    0x01494960, 0x014a28f0, 0x014aa070, 0x014ac510, 0x0159a700, 0x0159bd70, 0x01667850, 0x0166d220,
+    0x0166d490, 0x01684030, 0x01718f90, 0x01719620, 0x01748f20, 0x01756540, 0x0177ac10, 0x01791080,
+    0x017a1f40, 0x017f2f00, 0x017faa60, 0x017fabb0, 0x018108d0, 0x01876e70, 0x01c20df0, 0x01dbb050,
+    0x01e254a0, 0x01e25980, 0x01e25d00, 0x01e6f3f0, 0x01ed7a90, 0x01f2c350, 0x01f41b20, 0x0201de90,
+    0x020422e0, 0x02056e00, 0x020d3610, 0x02154530, 0x024a09f0, 0x024b8540, 0x0257e030, 0x02664520,
+    0x02669a90, 0x0266ebc0, 0x0266eca0, 0x026d7cc0, 0x028d1440, 0x028d3ad0, 0x028d3cd0, 0x028f0a60,
+    0x02913c20, 0x02914980, 0x02956970, 0x02960960, 0x02977840, 0x0297cb30, 0x0297ce80, 0x0297f1c0,
+    0x02983e00, 0x029a6140, 0x029a73d0, 0x029c33b0, 0x029c36d0, 0x029c7700, 0x029d0770, 0x029d1110,
+    0x029d4d90, 0x029d7540, 0x029edd40, 0x02a08280, 0x02a08370, 0x02a2b7d0, 0x02a2ce50, 0x02a3aea0,
+    0x02aa11d0, 0x02aa2630, 0x02aa32e0, 0x02aa7160, 0x02ab4090, 0x02ab8440, 0x02ad7750, 0x02ad7820,
+    0x02ad8280, 0x02ad8350, 0x02ade3e0, 0x02b246f0, 0x02b26150, 0x02b451d0, 0x02c42f20, 0x02c45c40,
+    0x02c4edc0, 0x02c94520, 0x02c951a0, 0x02d98200, 0x02da4790, 0x02da4960, 0x02da4a20, 0x02da4b20,
+    0x02da4c20, 0x02dd3e70, 0x02ef0990, 0x02eff3d0, 0x02f5fc50, 0x02f63040, 0x0311ed90,
+    # Wave W.8 L2 Reclaim: 3 audited pure-replacement HLEs still in hot_0 (0 production dispatch_lookup):
+    #   0x02910cb0 (t30_ui_draw, 23.8 KiB; opt-in ui_trace falls back to main_p6),
+    #   0x020410c0 (t56_wave_w, 1.8 KiB; gate_sound_atten opt-in OFF by default),
+    #   0x02ab7c50 (loader.c -> hle_game_02ab7c60 thunk).
+    # NOTE: 0x02a23130, 0x029b6b90, 0x011af3a0, 0x02988e90 are active dispatch_lookup() pass-through
+    # wrappers and MUST stay in hot_0 so their wrapped original bodies keep full -O2 turbo codegen!
+    0x02910cb0, 0x020410c0, 0x02ab7c50,
+    # Wave W.8.2 (W2): 4 new pure-replacement main HLEs (0 dispatch_lookup wrappers)
+    0x029c3740, 0x02b44b00, 0x02669af0, 0x02c4de10,
+}
+
+# Rescued 3D hotspots, top callees of #4 f_311eda0, & un-HLE'd tiny hot leaves:
+# Always injected into main's hot_0 (never cold acnh_main_*.rpl) and pinned to non-compact t0/t1 (never t2_cold!).
+RESCUED_HOT_T0_T1_ADDRS = {
+    # Demoted 3D hotspots (>100 insns) (0x02b52790 is now Tier-7 HLE)
+    0x02adc4e0,
+    # Top callees of #4 f_311eda0
+    0x02f86e40, 0x01a1e8c0, 0x028fb0e0, 0x028d0810, 0x02fb7d70, 0x02fb7de0,
+    # Un-HLE'd tiny hot leaves (inlined or direct-called inside hot_0!)
+    0x0102cfd0, 0x02990780, 0x02ad53c0, 0x01568070, 0x01568360,
+    # Wave 10 Track 5: Rescued from hot_0_t2_cold / hot_0_t2 (Wave 9b 3D Island cpuprof hotspots + callees)
+    0x02977f20,  # #1 self hotspot (6.47% avg / 12.9% f=3420, 260 insns -> t0 -O2)
+    0x019f11a0, 0x019f0730,  # 5.13% incl chain -> t0 -O2 (0x019f0c80 is Tier-6 HLE)
+    0x011578a0,  # direct callee of #3 self 0x0118b5e0 (2.5% self) -> t0 -O2
+    0x02a3bbb0,  # callee of 0x02f5fe70 -> t0 -O2
+    0x01174070, 0x01174680, 0x01174c90, 0x011752c0,  # 4 callees of 0x01173690 -> t0 -O2
+    0x02977810, 0x029792d0, 0x01545de0,  # hot_0_t2 -> t0 -O2
+    # Wave 10 Track 5: Promoted from acnh_main_*.rpl (eliminates cross-RPL rt_call + compact -Os)
+    # 0x02f5fe70 & 0x01173690 are Tier-6 HLEs; keep their cold callees promoted to t0 -O2
+    0x030853a0, 0x0311cc80, 0x03082980, 0x030844a0, 0x02b2c160, 0x02f833f0,
+    0x0118ba40, 0x011749c0, 0x01175600, 0x01176200, 0x01176680, 0x01174fd0,
+    0x01186ba0, 0x011758e0, 0x011743b0, 0x01175d70, 0x0152bc00,
+    0x02b91690,  # main_p7 2.07% wk (60 insns -> t0 -O2) + 13 tiny callees -> t0 -O2 / tiny-leaf inlined
+    0x02b91780, 0x02b92a20, 0x02b92aa0, 0x02b92ab0, 0x02b92ad0, 0x02b92b40,
+    0x02b92b90, 0x02b92ea0, 0x02b92eb0, 0x02b92f20, 0x02b92f90, 0x02b92fb0, 0x02b92fd0,
+    0x0295a910,  # main_p6 1.37% pc (180 insns -> t0 -O2)
+    0x03201100,  # f=3240 5.8% wk (16 insns -> t0 -O2)
+    0x01729200,  # f=3240 3.4% wk (280 insns -> t0 -O2) + 8 callees -> t0 -O2
+    0x0172a4c0, 0x0172a6f0, 0x0172a930, 0x0172ab70,
+    0x0172ada0, 0x0172af20, 0x0172b0a0, 0x0172b220,
+    # Wave 11 Track 5 (3D Island Pure & Dialogue f=2820..3840): hot_0_t1 / hot_0_t2 -> t0 -O2 (<=300 insns)
+    0x02908b20,  # #1 3D Island self hotspot (12.0% self / 6.4% wk, 56 insns -> t0 -O2)
+    0x02b59f70, 0x0290ad70, 0x02b59150, 0x02d94a80, 0x02904810,  # 25-29% incl font/UI chain -> t0 -O2
+    0x015395f0, 0x0295d330, 0x01172b00, 0x02669a90, 0x02669bd0,  # t2 -> t0 -O2 (0x015685d0 is Tier-7 HLE)
+    0x031ff9f0, 0x02f06900, 0x01028960,  # t1/t2 island hotspots -> t0 -O2
+    # Wave 11 Track 5 (3D Island Pure & Dialogue): rescued from hot_0_t2_cold & main_p0..8 (+ small callees)
+    0x02aafea0, 0x0149d6e0, 0x02b11fc0, 0x02a08370, 0x02a08cb0,  # t2_cold -> t0/t1 turbo (0x01493dc0 is Tier-7 HLE)
+    0x0166c710, 0x01028a40, 0x02c71110,  # t2_cold callees of 0x01539a10 (5.0% wk) / 0x01028960 / 39% incl
+    0x020422e0, 0x020702f0, 0x02042060,  # main_p4 2.7% isl wk + callees
+    0x02909250, 0x029037b0, 0x029048e0,  # main_p6 font/UI chain (1.9% / 1.0% self) + tiny callee
+    0x02dcb3d0, 0x02dcb290,  # main_p7 font/UI chain (13.2% incl) + callee
+    0x020bbf50, 0x029cca60, 0x028d7a50, 0x028cd8f0,  # main_p4/p6 island hotspots (0x020bf820 is Tier-7 HLE)
+    0x02f57270, 0x01163250, 0x01172740, 0x0101adc0, 0x0101a480,
+    0x01f2c350, 0x01f41b60, 0x01f41b20, 0x01f41bc0, 0x01f31a90,
+    0x02a52d40, 0x029d9270, 0x029d8140, 0x029d8180,
+    0x02653ec0, 0x026566e0, 0x02656700, 0x026566b0, 0x026475e0, 0x0264ec50,
+    0x02ab8460, 0x01566770,  # 0x017610f0 & 0x02af9640 are Tier-7 HLEs
+    0x01777af0, 0x01794b70, 0x02b14730, 0x02a14b70, 0x02a154a0,
+    0x01044d00, 0x01044c70, 0x029ab390, 0x01162dc0, 0x01c8e460, 0x02a09530,
+    0x015b98b0, 0x010372b0, 0x01050d90, 0x01f2d1b0, 0x0295bf10, 0x0172c120,
+    0x028d34a0, 0x028d3860,
+    # Wave 11 Track 5 (Boot / Scene #1 & Scene #2 / Title-Load f=10..2760): worker & main hotspots (+ small callees)
+    0x0297f1c0,  # #1 boot worker hotspot (45.2% boot wk / 47.5% S2 / 9.7% isl, hot_0_t2 -> t0 -O2)
+    0x029c7430, 0x02989650, 0x029c3f90, 0x029c7110,  # 17.5% boot / 21.6% S2 wk + callees
+    0x01f297f0, 0x01f29600, 0x01f52a70, 0x01f52ac0, 0x01f52af0, 0x01f52b20, 0x01f21230, 0x01f20bd0,  # 17.5%/19.1% wk
+    0x015305b0,  # 13.2% boot wk
+    0x02a09740, 0x029d1e10, 0x029a7620, 0x029d5320, 0x02a096c0,  # 25.0% boot / 20.7% S2 self + callees
+    0x029d0810, 0x029d1360, 0x0297f320, 0x029cc640, 0x029d9cc0,  # 18.2% boot / 26.7% S2 self + callees
+    0x029cca10, 0x029cc9c0, 0x029b6e40, 0x029b6b90,
+    0x029cae80, 0x029c8860, 0x029c8870,
+    0x02977960, 0x029cddb0, 0x02b4e9a0, 0x02b4d610,
+    0x02a28bd0, 0x02a29350, 0x029ca150, 0x02a28730,
+    0x01abff90, 0x01ac0c30, 0x01abfe10,  # 41.1% S2 wk + callees
+    0x01ab4a80, 0x01a1e280, 0x01ab0c30, 0x01a1e920, 0x01a9c3a0, 0x01ab0f50,  # 7.5-13% S2 wk + callees
+    0x031ff260, 0x032012f0, 0x03200fb0, 0x031ff0e0, 0x03200b70,
+    0x01748120, 0x01763780, 0x02adedf0, 0x02aded70,
+    0x01169660, 0x010c6930, 0x010c69e0,  # 12.1% boot wk + callees
+    0x01f5b790, 0x01f7c980, 0x01f971d0, 0x01f74b10, 0x01f591a0,
+    0x01160940, 0x01168140, 0x01156260,
+    0x01568900, 0x0152b710, 0x01568420, 0x015684b0, 0x01568540,
+    0x01568ee0, 0x01469640, 0x0156b560, 0x01545d50, 0x0152b780,
+    0x020bf960, 0x020bbfa0, 0x020bf7b0, 0x020bc040,
+    0x02968b80, 0x029cc200, 0x029cbcc0, 0x029d4d90, 0x029b8e90,
+    0x029c7700, 0x028efe90, 0x02b520d0, 0x0178df30, 0x02984310,
+    0x0165c510, 0x01fc8f70, 0x01bb52a0, 0x02543470, 0x029a3da0,
+    0x029a4300, 0x029a4ab0, 0x029db560, 0x029baa20, 0x029cdfa0,
+    0x02b297e0, 0x01038980, 0x02c98cb0, 0x02da6600, 0x02da66e0,
+    0x02155470, 0x02155650, 0x02ac3c40, 0x029a28e0, 0x029c3570,
+    0x01178050, 0x01178690, 0x01178cd0, 0x01179310, 0x01179950, 0x01179f90, 0x0117abf0,  # t2_cold -> t1 turbo
+    # Small hot_0_t1 / hot_0_t2 boot/S2 hotspots -> t0 -O2 (near-zero .text delta)
+    0x02978330, 0x029d9eb0, 0x0175fe40, 0x0297a1d0, 0x029d9dc0, 0x029cc190,
+    0x029ce950, 0x029ca700, 0x029a6c70, 0x029dab90, 0x02a2b190, 0x02a29b80,
+    0x02a2b0c0, 0x02988060, 0x029801a0, 0x029cc130, 0x01ee9640, 0x0297cb30,
+    0x029d7880, 0x02a250d0, 0x029a60e0, 0x029a9880, 0x029a35d0, 0x029c3350,
+    0x029ca890, 0x02967c60, 0x029a2950, 0x029c9ad0, 0x01a13970, 0x02a29d10,
+    0x02b44a80, 0x029c3a00,
+    # Wave 18 COLD Hotspot Promotions (Workers + Main -> t0/t1 -O2 turbo)
+    0x01049bc0, 0x026ed8d0, 0x02bd5320, 0x0265c4b0, 0x02b91620,
+    0x028f5c30, 0x01c8e620, 0x02a6b420, 0x01718f90, 0x017193f0,
+    0x025c1690, 0x025c0330, 0x01793c10, 0x026598a0, 0x029052c0,
+    0x0101eac0, 0x02957250, 0x0152f2d0, 0x01684030,
+    # Wave 19 B4: 11 -Os hot_0_t2 hotspots -> t0/t1 -O2 turbo
+    0x029a3970, 0x02dd43b0, 0x01044e20, 0x02adba50, 0x02c75760,
+    0x014db9d0, 0x01748f20, 0x02adcbf0, 0x029cb730, 0x01bc82d0, 0x016189e0,
+    # Wave 19 B4: 22 COLD main_p* hotspots (Core 1 + Workers, excluding HLE'd 0x029598d0) -> t0/t1 -O2 turbo
+    0x02d97520, 0x02ae7b10, 0x02957cd0, 0x020d3610, 0x02ad7820, 0x0292e900,
+    0x0301aeb0, 0x028e20d0, 0x028db9a0, 0x01c64a00, 0x0103c410, 0x02f5fa00,
+    0x01721da0, 0x02af2670, 0x02c3f600, 0x02ae3080, 0x02abf9b0, 0x017158d0,
+    0x01660e60,
+    0x02b81ac0, 0x02b87b60, 0x02b89090,
+    # Wave 20 COLD/t2 Hotspot Promotions (eui/ui2d, Havok/Phive, SoundUpdate/aal, Other -> t0/t1 -O2 turbo)
+    0x0292bf40, 0x02da6970, 0x02da5170, 0x02cf1600, 0x02da6b50, 0x0292a8e0, 0x0292b950, 0x02916e60, 0x0294a180,
+    0x02f5ec70, 0x02f5edb0, 0x02f5f360, 0x02f5f500, 0x02f518b0, 0x02f614b0,
+    0x02057a00, 0x02048170, 0x02049e90, 0x026812e0, 0x02680090, 0x02c4f800, 0x02b92a20, 0x02b92eb0, 0x02b9efe0,
+    0x029028d0, 0x02902e20, 0x017cf3f0, 0x015425f0,
+    # Wave 21 Small/Medium COLD Layer3D & Calc Hotspot Promotions -> hot_0 t0/t1 -O2 turbo
+    0x02a2f460,  # Layer3D LightPre (340 insns)
+    0x02ab0340,  # Layer3D SSAO (360 insns)
+    0x02a87140,  # Layer3D PlanarRefl (496 insns)
+    0x02962bf0,  # Calc hotspot (272 insns)
+    0x02965b80,  # Calc hotspot (60 insns)
+    0x0149d960,  # Calc hotspot (264 insns)
+    0x0101c360,  # Calc hotspot (16 insns)
+    # Wave C: Promote hot COLD main_p6 eui callees (0x02904430/44b0) & main_p4 P1 actor (0x02001490/27b0/01fff500)
+    0x02904430, 0x029044b0,
+    0x02001490, 0x020027b0, 0x01fff500,
+    # Wave C+: Eliminate all 73 cold main_p6/p7 direct-call bypasses of t30_ui_draw HLEs + promote eui job runner + top 6 cold P1 hotspots
+    0x029360b0, 0x029369e0, 0x0293c540, 0x0293c550, 0x0294bae0, 0x02a286d0, 0x02c805d0, 0x02da5680,
+    0x02da7390,
+    0x015fcab0, 0x0207f8b0, 0x01895560, 0x011a5770, 0x0105afa0, 0x0113a660,
+    # Wave C+2: Shadow live cold bypass callers + top remaining COLD Island callees -> hot_0 -O2 turbo
+    0x0110a460, 0x01117740, 0x0111e480, 0x010b2ad0, 0x02ad7f90, 0x02f5c450, 0x02916c60, 0x02916c70, 0x02916cc0,
+    0x01110af0, 0x0207fec0, 0x0290cc50, 0x0292d490, 0x0292de40, 0x0292e010, 0x0292e090,
+    0x0293b610, 0x0292f810, 0x0292f6a0, 0x02662620, 0x017d1580, 0x017d1030, 0x017d8e10,
+    0x02f29d90, 0x02f29c70, 0x01117470, 0x011116f0, 0x01603600, 0x015fccf0, 0x015fcbc0,
+    0x02080080, 0x01e6f860, 0x0203ca40, 0x01e8b200, 0x01db2b40, 0x01db3210, 0x01db35d0,
+    0x01db37b0, 0x02aa44d0, 0x014931f0, 0x01493070, 0x014933e0, 0x01e8b500, 0x01b12d20, 0x01ca3460,
+    # Wave E/F2: Promote hot cold main_p6/p7 UI/font/eui callees + 0x029167d0 -> hot_0 -O2 turbo
+    0x028fa270, 0x0292d380, 0x0292d0f0, 0x02b61fe0, 0x02da50f0, 0x02da51f0, 0x02cb0900,
+    0x02930350, 0x0292ed20, 0x02b58000, 0x02909490, 0x02909d70, 0x02909e00, 0x0293be60,
+    0x0293c1e0, 0x0290b7b0, 0x029167d0,
+    # Wave F: Shadow compact cold main_p* callers of Wave F HLEs (nn::gfx::DrawIndexed, LayoutEx::draw, TextWriter, NPC/Human P2/P3)
+    0x028ed0f0, 0x028f17e0, 0x02909580, 0x02916840, 0x029326b0, 0x02932c90, 0x029340a0,
+    0x02944260, 0x02944420, 0x029480b0, 0x02948280, 0x02948450, 0x02b6c250, 0x02cf63b0,
+    0x010595a0, 0x0107e970, 0x01197b40, 0x018c9430,
+    0x017c7ca0, 0x017c7d40, 0x017c9340, 0x017c9560, 0x017d0440, 0x017d0b00, 0x017d1d10,
+    0x017d4970, 0x017d6cd0, 0x017d80f0, 0x017db7c0, 0x017db8b0, 0x017f1c90, 0x01805360,
+    0x01805860,
+    # Wave G: Shadow compact cold main_p* callers of Wave G HLEs (EUI, XLink, SpringBone, FtrActor)
+    0x015f0300, 0x015f4cb0, 0x0264f530, 0x0264f570, 0x0264f790, 0x0264fa80, 0x026500b0,
+    0x0267d570, 0x02902610, 0x02b64b30, 0x02b64b90, 0x02b64e00, 0x02b64e60, 0x02cd53a0,
+    0x02cd5620, 0x02f01210, 0x02f4f6d0, 0x02f574b0,
+    # Wave W.8.2: 7 measured [cpuprof] COLD_MAIN hot functions rescued into hot_0 (-O2 turbo)
+    0x02f41ca0, 0x028d1530, 0x02a22cc0, 0x021a9880, 0x02b00510, 0x01650970, 0x0254c160,
+}
+
+# Large non-Core-1 / 1x-per-frame cold hotspots compiled at -O2 turbo inside their native main_p* RPL (0 Core 1 hot_0 L2 cost!)
+COLD_O2_PROMOTE = {
+    # Wave 21 Giant COLD Layer3D & Physics/Cloth Hotspots (>800L -> native main_p*_t0 -O2 turbo!)
+    0x02a8f6e0,  # Layer3D Bloom/SSS/ColorReduce (1,596 insns)
+    0x02aab370,  # Layer3D Shadow Prepass (860 insns)
+    0x02f25930,  # Havok/Physics (816 insns)
+    0x02f61700,  # Phive Cloth mesh/skinning (1,616 insns, skipped by W20 Eng 6)
+    # Wave 24 Giant Island COLD Hotspots (>800L -> native main_p*_t0 -O2 turbo, 0 hot_0 L2 bloat!)
+    0x017c2d00,  # Island COLD hotspot (900 insns)
+    0x017c83d0,  # Island COLD hotspot (968 insns)
+    0x0115bbf0,  # Island COLD hotspot (1,148 insns)
+    0x01c58c10,  # Island COLD hotspot (1,420 insns)
+    0x017c6ab0,  # Island COLD hotspot (1,148 insns)
+    0x01dbb050,  # Phase-1 top-16 callee / W24 HLE fallback (972 insns)
+    # Wave W.8.2: Giant measured COLD_MAIN hotspot (3,028 insns, 0.32% self -> native main_p*_t0 -O2 turbo, 0 hot_0 cost!)
+    0x01e9b560,
+    # Wave W.9: 6 verified high-impact COLD_MAIN hotspots -> native main_p*_t0 -O2 turbo (0 hot_0 L2 cost!)
+    0x0290fda0,  # main_p6: nn::ui2d Mailbox/UI layout builder (7.6% of all worker samples)
+    0x0290feb0,  # main_p6: nn::ui2d Mailbox/UI layout builder (2.0% of all worker samples)
+    0x01e9a400,  # main_p3: serial Player per-frame sibling of 0x01e9b560 (952 insns, 0 BL/BLR, 0 FP)
+    0x01e1df30,  # main_p3: #1 Player serial incl=0.95% (860 insns, 0 FP)
+    0x01202490,  # main_p0: serial amc hotspot (1,080 insns, 0 FP)
+    0x02aa7a30,  # main_p7: called by t9.c:601 (520 ARM64 insns / 1,271 lifted lines)
+}
+
+NO_DIRECT_CALL = {
+    # acnh_perf_hooks.c CPU pass-gating & throttling wrapper overrides (must stay emitted in RPLs!)
+    0x02aa1200, 0x02b205a0, 0x0311ed90, 0x0311eda0, 0x02c70310,
+    # Wave 10 Track 2: WorldAoMap::setCenter & WorldAoMap::drawImpl lockstep CPU gate (stay emitted!)
+    0x017a0d00, 0x0179fb50,
+    # loader.c main overrides
+    0x01002510, 0x01009540, 0x0100bf50, 0x01046b40, 0x01047660, 0x01049570, 0x01058f00,
+    0x011af3a0, 0x01304f80, 0x01411a20, 0x01465450, 0x0151cc30, 0x0156d640, 0x02669960,
+    0x02967710, 0x02967940, 0x02983e00, 0x02983e10, 0x02984220, 0x02984310, 0x02984520,
+    0x029847e0, 0x02985370, 0x02986fb0, 0x0298a750, 0x02998110, 0x02998600, 0x0299b890,
+    0x029a25a0, 0x029a25b0, 0x029a25c0, 0x029a2aa0, 0x029a8a10, 0x029b6b90, 0x029bb570,
+    0x029c2d50, 0x029c3d10, 0x029d7540, 0x029d81c0, 0x029daa30, 0x02a08280, 0x02a087e0,
+    0x02a6dbc0, 0x02b23d80, 0x02b29570, 0x031ead60, 0x031ead70, 0x031ed6d0, 0x031f03a0,
+    # loader.c / dispatch.c sdk overrides
+    0x05000d00, 0x05001220, 0x050012f0, 0x05001630, 0x05001700, 0x05003400,
+    0x05003410, 0x05003460, 0x05003470, 0x0500d810, 0x0500d990, 0x0500dd10,
+    0x05048460, 0x050485c0, 0x050cc4c0, 0x050cc510, 0x050cc5a0, 0x050cca20,
+    0x050ccaa0, 0x050cd3f0, 0x050cd5f0, 0x050cd610, 0x050ced60, 0x050cef00,
+    0x050cef10, 0x050cef20, 0x050d4780, 0x050d58c0, 0x050d5980, 0x050d59b0,
+    0x05350c10, 0x0535cec0, 0x054c5f30, 0x054c5fe8, 0x054c6068,
+    # fontll_hle.c sdk overrides (20 fns) + Wave 11 main nn::font overrides (8 fns, stay emitted for cold fallback!)
+    0x052fc070, 0x052fc0c0, 0x052fc190, 0x052fc1c0, 0x052fc1d0, 0x052fc1e0,
+    0x052fc1f0, 0x052fc200, 0x052fc240, 0x052fc400, 0x052fc450, 0x052fc650,
+    0x052fc730, 0x052fc7f0, 0x052fc8e0, 0x052fc9b0, 0x052fca60, 0x052fcab0,
+    0x052fcad0, 0x052fcb00,
+    0x029037b0, 0x02904810, 0x029048e0, 0x02904d00, 0x029084f0, 0x02908b20,
+    0x02908c00, 0x02909250,
+    # Wave 11 Track 4 retail-adaptive heap wrapper overrides (stay emitted!)
+    0x0109ad60, 0x02a2a130,
+    # Wave 11 Track 2 nn_os_hot_hle.c sdk overrides (49 fns; 0x050ca860 stays emitted for TimedWaitLightEventImpl)
+    0x050ca4f0, 0x050ca500, 0x050ca650, 0x050ca680, 0x050ca690, 0x050ca800,
+    0x050ca850, 0x050ca860,
+    0x050d52c0, 0x050d52d0, 0x050d52e0,
+    0x050c9e90, 0x050cef50, 0x050c9ea0, 0x050cef60, 0x050c9eb0, 0x050cef70,
+    0x050cb7e0, 0x050cf1a0, 0x050cb8a0, 0x050cf1b0, 0x050cbaa0, 0x050cf1d0,
+    0x050cbb60, 0x050cf1e0, 0x050cbd60, 0x050cf200, 0x050cbe10, 0x050cf210,
+    0x050cc000, 0x050cf230, 0x050cc070, 0x050cf240,
+    0x050ca200, 0x050cf0e0, 0x050ca2b0, 0x050cf0f0, 0x050ca2e0, 0x050cf0b0,
+    0x050ca360, 0x050cf0d0,
+    0x050cf370, 0x050cf380, 0x050cd2f0, 0x050d5a40, 0x050cca00, 0x050cca60,
+    # Missing hle_override() wrappers & hooks (must never be bypassed by intra-RPL direct calls; stay emitted!)
+    0x02a08370, 0x02a23130, 0x029076f0, 0x02908200, 0x02aee9e0, 0x02b23970,
+    0x013f4cd0, 0x014616d0, 0x014661e0, 0x01c24c10, 0x0265ff60,
+    0x0311d710,  # Havok Cloth instance loop
+    0x02b520d0,  # VFX hotspot
+    # Live ACNH_CPUPROF Tier-8 HLE candidates (stay emitted as turbo in hot_0; never direct-call bypassed!)
+    0x0172c120, 0x028d9d00, 0x028dfc50, 0x010d3d80, 0x0295a910, 0x0294ef60,
+    0x02f57270, 0x02f57750, 0x01172b00, 0x01172740, 0x02ad9910, 0x01204b70,
+    0x0176c7a0, 0x0290afe0, 0x01768dc0,
+    # Wave 14 T8 missed (2) — stay emitted as turbo in hot_0!
+    0x0295bf10, 0x0295d330,
+    # Wave 15 Sync HLE (4) — stay emitted as turbo in hot_0!
+    0x029a27d0, 0x029a27e0, 0x029a2900, 0x029a2950,
+    # Wave 15 Tier-9A (12; 0x01da4020 is cleanly inlined via cold_bypass u8_lt8 across all 3,711 call sites!)
+    0x02b54cb0, 0x02aa8250, 0x0178e580, 0x029a6f70, 0x029a6c70, 0x0179d920,
+    0x01163250, 0x01ef8150, 0x03201100, 0x01539a10, 0x01619570,
+    # Wave 15 Tier-9B (8) — stay emitted as turbo in hot_0!
+    0x01028cb0, 0x01032970, 0x029b6550, 0x029b7460, 0x0297a220, 0x0297a1d0,
+    0x02a26100, 0x02f06900,
+    # Wave 15 Perf-Hooks Phase 2 (9; 0x01204b70 already listed above; fixed 0x02aa1450 typo -> 0x02aa1380!) — stay emitted!
+    0x02aa1380, 0x0174d230, 0x01777d40, 0x0159bc70, 0x0159bd70, 0x015b98b0,
+    0x015ba4c0, 0x01715bf0,
+    # Wave 15 bonus Sync HLEs (4) — stay emitted as turbo in hot_0!
+    0x029a2810, 0x029a2820, 0x029a28e0, 0x029a29a0,
+    # Wave 16 Worker Monsters A & B (6; 0x01539a10 & 0x01619570 already listed above) — stay emitted as turbo in hot_0!
+    0x015395f0, 0x01539320, 0x01a13eb0, 0x01530690,
+    # Wave 16 Tier-11 HLEs (10; 0x029daa30 already listed above) — stay emitted as turbo in hot_0!
+    0x029a5230, 0x02ad76c0, 0x029a7800, 0x028d92f0, 0x014de3a0,
+    0x019f0730, 0x019f2ad0, 0x031ff0e0, 0x0152fef0,
+    # Wave 16 Perf-Hooks (5; 0x02aa1380 listed above) — stay emitted as turbo in hot_0!
+    0x01619560, 0x0166b970, 0x01573380, 0x0109be90,
+    # Wave 17 Perf-Hooks (3; 0x01777d40 already listed above) — stay emitted as turbo in hot_0!
+    0x01044e20, 0x017371c0, 0x020410c0,
+    # Wave 17 Model/Anim HLEs (8; 0x0294fa50 & 0x02ad78f0 already in GAME_HOT_HLE_ADDRS) — stay emitted!
+    0x02b31460, 0x02b30310, 0x02b30720, 0x02b30b60, 0x02b30fc0, 0x02ab7f90, 0x0294fb80,
+    # Wave 17 NVN Bridge HLEs (6) — stay emitted as turbo in hot_0!
+    0x029d03f0, 0x029d9dc0, 0x029ca700, 0x0166d670, 0x01661000, 0x029a6380,
+    # Wave 17 Sys/UI/Worker/Leaf HLEs (16; 0x010d3d80 already listed, 0x020bf820 in GAME_HOT_HLE_ADDRS) — stay emitted!
+    0x02da7150, 0x029b6e40, 0x029b6c90, 0x01049f90, 0x01af3440, 0x01b1c560,
+    0x02d9f220, 0x01527fe0, 0x031ff260, 0x02a09530, 0x020bf660, 0x010700f0,
+    0x019f11a0, 0x01050910,
+    # Wave 17 SDK HLEs (6: nn::util::SNPrintf / nn::audio::VoiceInfoManager) — defensive sync!
+    0x0504e9a0, 0x0504e8c0, 0x0504ebe0, 0x0504eb70, 0x0514e530, 0x0514e860,
+    # Wave 18 HLEs (16 + 0x01768dc0 wrapper; kept emitted in hot_0, never direct-call bypassed!)
+    0x0290afe0, 0x01049cd0, 0x01af34d0, 0x01037a50, 0x0101e660, 0x02fb7d70,
+    0x02fb7de0, 0x02f56d70, 0x0318a380, 0x030a3dd0, 0x030b2120, 0x01162dc0,
+    0x0176d7e0, 0x02adc4e0, 0x01667700, 0x025c0760, 0x01768dc0,
+    # Wave 19 HLEs (15: Wait/JobPool/FieldCache, eui/ActorMgr, ResDic/vfx/gsys, TextWriter — never direct-call bypassed!)
+    0x031fe930, 0x031ff560, 0x031fedf0, 0x015397c0, 0x01539890, 0x03200b70,
+    0x02da7030, 0x02dd43b0, 0x0104a1d0,
+    0x029598d0, 0x02959cc0, 0x028d7a50, 0x028f5c30, 0x02adba50,
+    0x0290ad70,
+    # Wave 20 HLEs & perf hooks (21; 0x02f61700 skipped by W20 Eng 6 -> promoted via COLD_O2_PROMOTE in W21)
+    0x02055e70, 0x01044d00, 0x02f5fb80,
+    0x02adea80, 0x02adc100, 0x02adc220, 0x02adbfb0,
+    0x0292f060, 0x0292a500, 0x0292a1c0, 0x02929e10, 0x02910cb0, 0x0311cc80,
+    0x02f57ac0, 0x02b87da0, 0x02b91690, 0x02b91780, 0x02b92ad0, 0x02bd5320,
+    0x02da7ac0, 0x02da7390,
+    # Wave 21 HLEs & perf hooks (15: Eng 3 Layer3D perf hooks, Eng 4 t16_cull, Eng 6 t16_misc — never bypassed!)
+    0x02b26ad0, 0x02b26ca0, 0x02b1eb10, 0x02b1eb80,
+    0x010455a0, 0x01045300, 0x02ab8640, 0x017a0f10, 0x01619530, 0x02650550, 0x01050110, 0x01186a30, 0x0102e380,
+    0x02b59f70, 0x01043e50,
+    # Wave 24 HLEs (28: Eng 2/3/4 Havok/Phive/Phase-1 native C HLEs — never direct-call bypassed!)
+    0x03139f40, 0x02f49150, 0x01c8e620, 0x03097330, 0x030c35e0, 0x03126500,
+    0x02f449b0, 0x01069670, 0x01bec1f0, 0x01da93c0, 0x01bf66a0, 0x01599e10,
+    0x01586800, 0x01dbb050, 0x01c64a00,
+    0x011577a0, 0x01157270, 0x017bccf0, 0x029a2a80, 0x029a2a90, 0x01dd28f0,
+    0x01e70ea0, 0x01e6fb50, 0x0152b280, 0x0152b3e0, 0x0101cb70, 0x01bc82d0,
+    0x01da3fc0,
+    # Wave 24 t18_p1 complementary HLEs + 0x02665ea0 (0.9% PC in main_p5)
+    0x0101cbd0, 0x0101c9d0, 0x010582a0, 0x0118b470, 0x01158620, 0x0115e120,
+    0x017bd740, 0x017c1d20, 0x015425f0, 0x02665ea0,
+    # Wave 25 HLEs (t20_cloth2, t21_island, t21_world, t22_render_smp) — never direct-call bypassed!
+    0x02f86e40, 0x03124910, 0x031877e0, 0x02f5fa00, 0x02f61700, 0x02f49e80,
+    0x015652a0, 0x025f6260, 0x014de220, 0x02ad7880, 0x01619280,
+    0x029dab90, 0x0100a730, 0x01001bf0, 0x02155650, 0x01619320, 0x01618720,
+    0x0159a250, 0x017f4180, 0x0103fe00,
+    0x02adedf0, 0x02ae7b10, 0x01c8e460, 0x02adcbf0, 0x02ad7820, 0x02668b60,
+    0x02990780, 0x0298b400, 0x017c24a0, 0x01029ae0, 0x0266a130, 0x02c75760,
+    0x0101c3a0, 0x01793d00,
+    0x02a27fe0, 0x02a282f0, 0x02b4ced0, 0x02b4e9a0, 0x029b6b90,
+    0x029da6e0, 0x02ae3d90, 0x03201820, 0x02f69ee0,
+    # Wave 26 Tier-23 HLEs (45 + 0x02ab7c50 thunk) — NEVER direct-call bypassed inside hot_0!
+    0x02ab7c50,
+    0x02ab78e0, 0x02ab7990, 0x02ab7c60, 0x02aef0e0, 0x02af1670, 0x02af2670,
+    0x02b4e5c0,
+    0x01030fe0, 0x010317f0, 0x01044020, 0x017bde90, 0x017cbe60, 0x018e0fd0,
+    0x01ca4290, 0x01da9420, 0x01e8be40,
+    0x02f25930, 0x02f41180, 0x02f518b0, 0x02f5ec70, 0x02f5edb0, 0x02f5f360,
+    0x02f5f500, 0x02f831a0, 0x03097320,
+    0x011549b0, 0x01158680, 0x01684780, 0x01719a00, 0x01739d70, 0x0173c520,
+    0x0173fae0, 0x0176ad10, 0x01794d70, 0x01794dc0, 0x026475e0, 0x0264ad00,
+    0x0264ec50, 0x0264f4e0, 0x026500d0, 0x02653ec0, 0x02655ce0, 0x026566b0,
+    0x02c57340, 0x02c57390,
+    # Wave 27 Tier-24 (t24_p1_hot) & Tier-25 (t25_phive_grp) HLEs — NEVER direct-call bypassed inside hot_0!
+    0x0115f290, 0x01fe8ab0, 0x0152b260, 0x01c1e2e0, 0x017bdaa0, 0x01c79240,
+    0x01be9480, 0x0101c360, 0x0149a6e0, 0x0148f1a0, 0x011a5770,
+    0x03085a30, 0x02a10870, 0x02f51670, 0x02f59220, 0x02f4a330, 0x02f2f640,
+    0x02f2bb50, 0x02f2f4d0, 0x02f2bb40, 0x02f46fa0, 0x02f57a20, 0x0102e470,
+    0x017d8270,
+    # Wave 27 Full-Audit Gaps: t20_hot (0x02b59150), loader.c main overrides (6; last 4 stay emitted for dispatch_lookup),
+    # and nn_os_hot_hle.c SDK overrides (6)
+    0x02b59150,
+    0x01025220, 0x01025230, 0x010d45c0, 0x02904a70, 0x029678d0, 0x02998820,
+    0x050d4d90, 0x050d0620, 0x050cdcd0, 0x0514e3e0, 0x0514e6e0, 0x0514e7a0,
+    # Wave 27C: t26_island_hot (26 PCs) + t20_cloth2 new (3 PCs) — NEVER direct-call bypassed inside hot_0!
+    0x02c3b850, 0x02c49140, 0x0152c9e0, 0x01660e60, 0x02afa1c0, 0x02b25fb0,
+    0x0101adc0, 0x02c75760, 0x01885950, 0x01895560, 0x01897150, 0x0189b800,
+    0x018a3350, 0x018be3b0, 0x018c5f30, 0x01793d00, 0x0176c880, 0x017c24a0,
+    0x02f94330, 0x01071570, 0x01c8e460, 0x02b001d0, 0x01176b10, 0x02b50b30,
+    0x02abd170, 0x0115eb20,
+    0x030a94a0, 0x03125c50, 0x03126070,
+    # Wave 28 Tier-27: Cold-RPL Monsters & Top Pure Leaves (24 PCs)
+    0x02abd160, 0x02990780, 0x0298b400, 0x029da180,
+    0x01f59280, 0x02c4cda0, 0x0173cbd0, 0x01f2c420,
+    0x0118f700, 0x03084330, 0x030b59a0, 0x030a31b0,
+    0x01794d20, 0x01055e20, 0x011743b0, 0x011758e0,
+    0x01175d70, 0x01176200, 0x01176680, 0x02f5e6d0,
+    0x02b4c7c0, 0x02b4e5b0, 0x0149aab0, 0x02ae7b10,
+    # Wave 28 Eng 3: Atomic FieldUnit bitset HLEs (2 PCs, unlocks Phase-1 Villager Core-2 SMP)
+    0x014ddf40, 0x014de080,
+    # Wave 29 Tier-28: World/Island Hotspots & Scene Orchestrator (12 PCs)
+    0x01fe5dc0, 0x02ae7b00, 0x010317d0, 0x01044c70,
+    0x01f41b80, 0x01047660, 0x0149a930, 0x011889b0,
+    0x01175600, 0x01172c60, 0x01760550, 0x01748120,
+    # Wave 29 Eng 3: P1 017f95b0/014dca10 + grp Camera/Player/HumanBase/Wind/ActorHandle (12 PCs)
+    0x0103fef0, 0x017f95b0, 0x014dca10, 0x01114dd0,
+    0x01114910, 0x01102e50, 0x01116d90, 0x010b2b50,
+    0x017be620, 0x01da96d0, 0x01da9cc0, 0x01da95d0,
+    # Wave 30 Tier-29: gsys::ModelScene::drawView chain + Player action chain + World/Shadow (14 PCs)
+    0x02af14d0, 0x02affd70, 0x02b193c0, 0x02b1d9e0,
+    0x02b1ea30, 0x02b1afb0, 0x02b25fe0, 0x010d6e30,
+    0x01045ad0, 0x01da7ef0, 0x01dabc30, 0x01e13cc0,
+    0x017493b0, 0x02b23f30,
+    # Wave 30 Eng 1: Player P3 (01da9f40/017be9c0/01dbd580/017d25e0/017d2520) + P1 leaves (13 unique PCs; 01045ad0 & 010d6e30 above)
+    0x017cf9a0, 0x017d45f0, 0x017eadf0, 0x01046c90,
+    0x017bee00, 0x017be9c0, 0x01e5a570, 0x01da9f40,
+    0x017d25e0, 0x01dbd580, 0x017d2520, 0x020806d0,
+    0x020785b0,
+    # Stage 1 Tier-0 Audit: missing active hle_override() wrappers (loader.c FldOut pbc / BarsProvider / ares + acnh_ui_trace.inc)
+    0x010c6930, 0x010c69e0, 0x01169660, 0x029116a0,
+    0x02bf9d30, 0x02c84e50, 0x031ea980, 0x031f3cd0,
+    # Wave 2B Tier-30: Baseline Walking + Dialogue UI Draw GAP HLEs (18 PCs)
+    0x02a27e80, 0x01fe5d70, 0x02c805d0, 0x02dd44c0,
+    0x02dd4560, 0x02da4db0, 0x02b58190, 0x0293c550,
+    0x0292d2b0, 0x0290f010, 0x0290f130, 0x029369e0,
+    0x0294bee0, 0x0294baf0, 0x0294bd90, 0x02b57f30,
+    0x0293bc60, 0x0292fb20,
+    # Tier-31: Doubutsugo Audio DSP native -O3 C-HLEs (2 PCs)
+    0x020713c0, 0x0204f540,
+    # Wave C: 68 new 0-ULP HLEs (t30:11, t28:30, t32:8, t23:19) — NEVER direct-call bypassed!
+    0x02a27dd0, 0x02a2b790, 0x02b73f80, 0x02b73ff0, 0x02b78c00,
+    0x02d9f660, 0x02da4cd0, 0x02da6600, 0x02da66e0, 0x02da6790, 0x02dd3b00,
+    0x010b2540, 0x010cf220, 0x0148c520, 0x015652f0, 0x0156feb0,
+    0x017f6710, 0x01851d00, 0x01b12d30, 0x01f1dae0, 0x01f1db10,
+    0x01ff1bf0, 0x021014c0, 0x02665d20, 0x02a2ac80, 0x02a2b0c0,
+    0x02ad0c80, 0x02ad0cd0, 0x02ad0d50, 0x02ad0db0, 0x02ad0e10,
+    0x02ad0e70, 0x02ad0ed0, 0x02aef8a0, 0x02aef8d0, 0x02aef8e0,
+    0x02aef950, 0x02aef960, 0x02aefd90, 0x02af11d0, 0x02af1350,
+    0x010466a0, 0x017d1f10, 0x017d2810, 0x017d2ac0, 0x017d2cf0,
+    0x017d35e0, 0x01da97a0, 0x02ab6ad0,
+    0x02afef70, 0x02aff100, 0x02aff120, 0x02aff240, 0x02aff320,
+    0x02aff540, 0x02aff650, 0x02aff870, 0x02aff9b0, 0x02affa20,
+    0x02affb30, 0x02affbc0, 0x02affcb0, 0x02affd10, 0x02affdd0,
+    0x02affe40, 0x02affec0, 0x02afff80, 0x02afffa0,
+    # Wave C+2: 37 new HLEs (Eng1 shadow release:1, Eng3 t26:7, Eng4 t33:18, Eng4 t30:11)
+    0x02aa0d90,
+    0x01891210, 0x018988d0, 0x018a7d40, 0x018b33c0, 0x018b8600, 0x018c0410, 0x018c3200,
+    0x0104b9d0, 0x01759810, 0x015fcab0, 0x015fcae0, 0x01653e60, 0x017f1220, 0x017f91c0,
+    0x017d4130, 0x017d57f0, 0x017d14f0, 0x017d04a0, 0x0207f8b0, 0x0207ea20, 0x0207f900,
+    0x017d3f60, 0x01047080, 0x02662e60, 0x01110dd0,
+    0x0292f4c0, 0x0293b810, 0x0290b720, 0x0290b690,
+    0x02da6870, 0x02da6970, 0x02da6a10, 0x02da6b50, 0x02da7430, 0x02da7440, 0x02da75a0,
+    # Wave E: 45 new HLEs (Eng3 t28:11 + t32:14; Eng4 t30:20; 0x014616d0 & 0x0101c3a0 already present)
+    0x011570e0, 0x011978b0, 0x0163e9a0, 0x016415f0, 0x01ca3460, 0x01e66950,
+    0x01e66b40, 0x01e66b60, 0x01e8b500, 0x01fe8230, 0x01fed850,
+    0x0101c640, 0x0101d3d0, 0x0101d4f0, 0x01046e10, 0x010470a0, 0x01155b90,
+    0x017bc0b0, 0x017bfcd0, 0x017caf10, 0x017cc070, 0x017e5770, 0x017e58c0,
+    0x017e5910, 0x01dd5bf0,
+    0x029a3520, 0x029a35d0, 0x02da5680, 0x02da5780, 0x02cf1740,
+    0x0291c2e0, 0x0291c360, 0x0291b2b0, 0x02930240, 0x0293b610,
+    0x029028d0, 0x02902b10, 0x02902c90, 0x02902e20, 0x029030b0,
+    0x02903340, 0x02936b20, 0x0292b810, 0x0292cd70, 0x0292d010,
+    # Wave F: 266 new HLEs (Eng1 t34:11, Eng2 cloth/phive:16, Eng3 t35:86, Eng4 t36:94, Eng5 t30:36 + t28:23)
+    0x0101ace0, 0x0101ae40, 0x0101aec0, 0x0101c780, 0x0101ce00, 0x01029090, 0x01040f00, 0x01044be0,
+    0x01046dc0, 0x01046f20, 0x01047040, 0x01047060, 0x01048580, 0x0104ac30, 0x010716b0, 0x0107d2a0,
+    0x0107ebb0, 0x0107ed60, 0x01112840, 0x01115ab0, 0x011573e0, 0x011981a0, 0x011a9970, 0x01201170,
+    0x01462f80, 0x01463130, 0x01463450, 0x01463740, 0x014638a0, 0x014931f0, 0x014933e0, 0x014be250,
+    0x0152aad0, 0x01565530, 0x0156b470, 0x01598cb0, 0x015abc60, 0x015fce60, 0x015fcf10, 0x0160b100,
+    0x0164ea20, 0x017599f0, 0x017c05d0, 0x017c95d0, 0x017cc9e0, 0x017cf3f0, 0x017d1030, 0x017d3620,
+    0x017d36d0, 0x017d4000, 0x017d42a0, 0x017d7200, 0x017d8e10, 0x017e30f0, 0x017efd40, 0x018047d0,
+    0x018051e0, 0x018055b0, 0x01805630, 0x01805fc0, 0x01806040, 0x018d9070, 0x018db900, 0x018dba80,
+    0x01a9c290, 0x01a9dba0, 0x01a9e240, 0x01a9e2b0, 0x01a9e320, 0x01a9f140, 0x01aae7f0, 0x01bec4b0,
+    0x01bec630, 0x01c5f350, 0x01c65080, 0x01c8ccd0, 0x01c8e1a0, 0x01ca3760, 0x01ca3820, 0x01d18dd0,
+    0x01d1fcf0, 0x01d29710, 0x01da4210, 0x01da7b20, 0x01dacd40, 0x01dc63c0, 0x01dc63d0, 0x01e66710,
+    0x01e6f860, 0x01e6fbf0, 0x01e8b600, 0x01e8bcb0, 0x01f58d00, 0x02001360, 0x020017d0, 0x02145260,
+    0x02308160, 0x026629f0, 0x0266ed00, 0x028fa270, 0x028fa490, 0x028faff0, 0x028fb070, 0x029096c0,
+    0x02909e90, 0x0290a7d0, 0x0290b7b0, 0x0290c0f0, 0x02910ad0, 0x02916eb0, 0x02916ec0, 0x029235f0,
+    0x029288f0, 0x0292ca00, 0x0292d0f0, 0x02930350, 0x02930430, 0x02935620, 0x02935c10, 0x02935d90,
+    0x0294b020, 0x0294b310, 0x0294b6e0, 0x0294ba20, 0x02955540, 0x02955670, 0x0295fb70, 0x02977c50,
+    0x02977d00, 0x02977e30, 0x02978330, 0x02979420, 0x0297cc70, 0x029c3350, 0x029c33f0, 0x02a250d0,
+    0x02a27d40, 0x02a28650, 0x02a286d0, 0x02a28730, 0x02a29050, 0x02a29b80, 0x02a29d10, 0x02a2a7f0,
+    0x02a2b710, 0x02a2eda0, 0x02a69780, 0x02a6c9c0, 0x02a6cb50, 0x02a88870, 0x02a8f6c0, 0x02a93a20,
+    0x02aa17a0, 0x02ab6b50, 0x02ab6e20, 0x02ab77a0, 0x02ab84e0, 0x02abca30, 0x02abd760, 0x02abdb20,
+    0x02aca390, 0x02acd1c0, 0x02ad0630, 0x02ad0b70, 0x02aefb70, 0x02aefda0, 0x02af0340, 0x02af05a0,
+    0x02af0ac0, 0x02af1220, 0x02af3540, 0x02afa720, 0x02b09500, 0x02b1ce20, 0x02b1d5f0, 0x02b1e8f0,
+    0x02b20340, 0x02b20fe0, 0x02b21260, 0x02b25110, 0x02b25290, 0x02b255c0, 0x02b25a10, 0x02b2b6f0,
+    0x02b2bd00, 0x02b2c2b0, 0x02b2c630, 0x02b2c9c0, 0x02b2cd70, 0x02b2d160, 0x02b2d5a0, 0x02b2da20,
+    0x02b2deb0, 0x02b2e370, 0x02b2e6f0, 0x02b2ea80, 0x02b2ee00, 0x02b2f190, 0x02b2f5d0, 0x02b2fa50,
+    0x02b2fe90, 0x02b31b90, 0x02b31f90, 0x02b33af0, 0x02b35100, 0x02b35140, 0x02b351c0, 0x02b35ab0,
+    0x02b35ac0, 0x02b3c7b0, 0x02b3f3d0, 0x02b48ea0, 0x02b4f1a0, 0x02b58000, 0x02b61fe0, 0x02b62820,
+    0x02b69d50, 0x02b6b600, 0x02b8f130, 0x02c6fea0, 0x02c703a0, 0x02c703b0, 0x02c703c0, 0x02c703d0,
+    0x02c703e0, 0x02c703f0, 0x02c98df0, 0x02c99170, 0x02cb0850, 0x02cf1590, 0x02cf1600, 0x02cf1860,
+    0x02da50f0, 0x02da5170, 0x02da51f0, 0x02f00280, 0x02f29820, 0x02f29b60, 0x02f29c70, 0x02f29d90,
+    0x02f29fb0, 0x02f48500, 0x02f485d0, 0x02f485e0, 0x02f48880, 0x02f49c30, 0x02f4e4f0, 0x02f55e20,
+    0x02f55f40, 0x02f588e0, 0x02f58c60, 0x02f614b0, 0x02f69bf0, 0x0305cf70, 0x0305d5e0, 0x03098c50,
+    0x03098ce0, 0x03099110, 0x03099510, 0x03099940, 0x030a2d30, 0x030a3da0, 0x030b20f0, 0x030c37a0,
+    0x0311f850, 0x0318a350,
+    # Wave G: 202 new HLEs (Eng1 t34:31, Eng3 EUI:31, Eng4 t37 XLink:47, Eng5 t38 Phive/AS:48, Eng6 t39 Field/JQ:50; minus pre-existing)
+    0x010192e0, 0x0101c510, 0x0101c520, 0x010262b0, 0x0102e370, 0x0103eb60, 0x0106bc10, 0x0106e160,
+    0x010827a0, 0x01088870, 0x0108b6e0, 0x010c2a10, 0x011587d0, 0x0115cf80, 0x0115e200, 0x0115eb10,
+    0x011752c0, 0x011771f0, 0x01177e50, 0x01186a40, 0x01186a50, 0x01186b00, 0x01186c30, 0x01186c40,
+    0x01186c50, 0x01186d10, 0x0118ba40, 0x01197130, 0x01493070, 0x014937b0, 0x0149f6e0, 0x014bd270,
+    0x014db950, 0x014db9d0, 0x0152e910, 0x0152e960, 0x01585630, 0x01585800, 0x01585970, 0x015866e0,
+    0x01586bd0, 0x01587610, 0x01587980, 0x015e4130, 0x015e4b80, 0x015e6020, 0x015e6ec0, 0x015ed170,
+    0x01747fc0, 0x017c83d0, 0x017cfc10, 0x017d5830, 0x017d5970, 0x017d59b0, 0x017d59f0, 0x017d6d40,
+    0x017d6eb0, 0x017e2ab0, 0x01885a70, 0x01892410, 0x01899e70, 0x018b12a0, 0x018ba980, 0x01b12d20,
+    0x01b26270, 0x01c87710, 0x01c8a750, 0x01c8a760, 0x01c8a880, 0x01c8b1f0, 0x01c8cd10, 0x01c8d770,
+    0x01c8e3b0, 0x01dad780, 0x01dbab20, 0x01e2ce20, 0x025ccdb0, 0x025cd370, 0x0264a440, 0x0264ac00,
+    0x0264d810, 0x0264d8e0, 0x0264d8f0, 0x0264d900, 0x0264ec90, 0x0264f350, 0x02653e80, 0x02655410,
+    0x02655a90, 0x02655c00, 0x02656700, 0x02656710, 0x02656d80, 0x02656de0, 0x0265ea90, 0x02660ff0,
+    0x02661520, 0x02661530, 0x02663570, 0x02664e40, 0x02664f90, 0x02668d20, 0x02668ee0, 0x02669020,
+    0x02669200, 0x02669240, 0x026692a0, 0x026693b0, 0x0267d630, 0x0267d840, 0x0267db60, 0x0267f2b0,
+    0x0267f340, 0x0267f3f0, 0x02680a90, 0x02902330, 0x029023e0, 0x02911eb0, 0x029165e0, 0x029165f0,
+    0x0292acb0, 0x0292bf40, 0x0292c060, 0x0292c210, 0x0292c3c0, 0x0292df90, 0x0292e210, 0x02935010,
+    0x0293d030, 0x0293d070, 0x0293e610, 0x0293e7a0, 0x029a30d0, 0x029aa0e0, 0x029c3a70, 0x029c4910,
+    0x029cdee0, 0x029d9eb0, 0x02ab4980, 0x02ab81e0, 0x02ae39e0, 0x02af13a0, 0x02af1420, 0x02af2190,
+    0x02af2bb0, 0x02b34f80, 0x02b581b0, 0x02b58da0, 0x02b5d440, 0x02b62880, 0x02c575b0, 0x02c57610,
+    0x02c58630, 0x02c586e0, 0x02c58790, 0x02c58910, 0x02cb0660, 0x02cb0710, 0x02cd51a0, 0x02cd51e0,
+    0x02cd5680, 0x02da4000, 0x02da5620, 0x02da5710, 0x02da6c70, 0x02f06750, 0x02f068d0, 0x02f24270,
+    0x02f255c0, 0x02f27c80, 0x02f27d20, 0x02f2ada0, 0x02f44270, 0x02f46bc0, 0x02f46ec0, 0x02f48a10,
+    0x02f48b50, 0x02f48d30, 0x02f48ed0, 0x02f4a1a0, 0x02f4e690, 0x02f4eaa0, 0x02f4f400, 0x02f4f840,
+    0x02f4fa60, 0x02f4fbe0, 0x02f51df0, 0x02f51f80, 0x02f53060, 0x02f533e0, 0x02f537b0, 0x02f539c0,
+    0x02f53bf0, 0x02f565d0, 0x02f56640, 0x02f56a30, 0x02f56fa0, 0x02f58110, 0x02f59530, 0x02f59710,
+    0x02f59d10, 0x02f59d40,
+    # Wave H: 245 new HLEs (Eng1 t34:29, Eng3 EUI:33, Eng4 t40:52, Eng5 t41:39, Eng6 t42:92, Eng7 ConvertToTick SDK:2; minus pre-existing)
+    0x0101aee0, 0x0101c6a0, 0x0102a940, 0x01044c50, 0x01047130, 0x010d1e00, 0x010e4d50, 0x010f69a0,
+    0x01157120, 0x01157260, 0x0115e690, 0x011749c0, 0x01176df0, 0x0118d860, 0x0118d8f0, 0x011f3d40,
+    0x0147c1d0, 0x0149d960, 0x0149fb00, 0x0149fcd0, 0x0149fe30, 0x0149ff60, 0x014a1d90, 0x014a1f70,
+    0x014be1c0, 0x0151e0a0, 0x01529de0, 0x01529e50, 0x01529fc0, 0x0152aac0, 0x0152b340, 0x0152b4c0,
+    0x015300a0, 0x015301d0, 0x01542650, 0x01542660, 0x0154f1b0, 0x0154f1f0, 0x0154f200, 0x0154f280,
+    0x0154f3b0, 0x01550560, 0x015505b0, 0x01565070, 0x015726b0, 0x01586a90, 0x01587120, 0x01587340,
+    0x01587b60, 0x015883f0, 0x01588d40, 0x01588db0, 0x01589920, 0x015e6eb0, 0x01665440, 0x016654f0,
+    0x01667160, 0x0166c2a0, 0x01711980, 0x01723de0, 0x0173bc60, 0x01765eb0, 0x0178dce0, 0x0179fab0,
+    0x017c6a90, 0x017c6ab0, 0x01884e20, 0x01885de0, 0x01893d00, 0x01893f90, 0x0189af60, 0x018b1910,
+    0x018bb130, 0x01a1e8c0, 0x01b25900, 0x01b262a0, 0x01b2c9d0, 0x01bdb290, 0x01c1e2c0, 0x01c2d1e0,
+    0x01c86650, 0x01c87090, 0x01c87ce0, 0x01c87ea0, 0x01c88310, 0x01ca3500, 0x01cb5370, 0x01cc2ae0,
+    0x01d23660, 0x01d26b70, 0x01dd7040, 0x01dd7d50, 0x01dfd2f0, 0x01dfdf20, 0x01e5a550, 0x01e70300,
+    0x01e712f0, 0x01e887f0, 0x01e99b10, 0x01ee9640, 0x02082c90, 0x02082cd0, 0x02089140, 0x0249bd80,
+    0x024c2740, 0x024c28b0, 0x025bda30, 0x0265f8d0, 0x02685ec0, 0x028fa070, 0x0290ac80, 0x0290acd0,
+    0x0290d4d0, 0x02920500, 0x0292a1a0, 0x0292ac90, 0x02930000, 0x02931f70, 0x0294b010, 0x02957cd0,
+    0x0295f8a0, 0x0295fa40, 0x02965b80, 0x029679b0, 0x02967a20, 0x02967c40, 0x02967c60, 0x02967c90,
+    0x029907a0, 0x029a34f0, 0x029a4eb0, 0x029a6d50, 0x029a9e20, 0x029b9890, 0x029ca8a0, 0x029e7ed0,
+    0x029e81c0, 0x029f9720, 0x029f98b0, 0x02a08200, 0x02a09740, 0x02a25050, 0x02a25090, 0x02a26ce0,
+    0x02a27210, 0x02a272f0, 0x02a43d50, 0x02a9c560, 0x02a9c600, 0x02ac1100, 0x02ad0410, 0x02ad9020,
+    0x02adaa40, 0x02aeb550, 0x02af2580, 0x02af9410, 0x02afa4a0, 0x02b00000, 0x02b004d0, 0x02b00500,
+    0x02b08c20, 0x02b08c70, 0x02b18c40, 0x02b18c90, 0x02b190d0, 0x02b191c0, 0x02b191f0, 0x02b19ce0,
+    0x02b1cd80, 0x02b1d4e0, 0x02b1d520, 0x02b1d590, 0x02b1e920, 0x02b1e980, 0x02b1ef60, 0x02b21b10,
+    0x02b21bd0, 0x02b21c40, 0x02b24990, 0x02b447c0, 0x02b47990, 0x02b481f0, 0x02b49c30, 0x02b51fe0,
+    0x02b52450, 0x02b52f80, 0x02b53020, 0x02b56ee0, 0x02b58870, 0x02b5fdf0, 0x02b61410, 0x02b62470,
+    0x02b63320, 0x02b64b30, 0x02b64e00, 0x02b67fd0, 0x02b74000, 0x02b79630, 0x02c40b30, 0x02c5cb60,
+    0x02c5cbc0, 0x02c5cc20, 0x02c5cc80, 0x02c5cce0, 0x02c5cd40, 0x02c5cdb0, 0x02c5ce30, 0x02c5ceb0,
+    0x02c5cf30, 0x02c5cfb0, 0x02c5d030, 0x02c5d090, 0x02c5d0f0, 0x02c6fad0, 0x02c75710, 0x02c75800,
+    0x02c765c0, 0x02c76600, 0x02c76e20, 0x02cac6a0, 0x02cd6480, 0x02da6c80, 0x02dcb290, 0x02dcb3d0,
+    0x02dd44a0, 0x02ef2e40, 0x02efde80, 0x02efe540, 0x02efe6c0, 0x02f067b0, 0x02f23cd0, 0x02f23f80,
+    0x02f24910, 0x02f27850, 0x02f27c00, 0x02f2ac70, 0x02f34220, 0x02f43e20, 0x02f44020, 0x031fe280,
+    0x031fe290, 0x0320e5c0, 0x0320e5e0,
+    0x050cdcf0, 0x050d06b0,
+    # Wave I: 100 new pure-replacement HLEs (Eng1 t31:4, Eng3 t39:1+t40:22, Eng4 t28:1, Eng5 t43:50+t34:22)
+    0x010316f0, 0x01031710, 0x010322f0, 0x01032310, 0x01034ad0, 0x01034f20, 0x0103fa40, 0x0103fcc0,
+    0x0105ce40, 0x01062e50, 0x01150650, 0x0179f720, 0x017d1e60, 0x017d1e80, 0x01a9d000, 0x01a9f670,
+    0x01b8b1a0, 0x01bc5af0, 0x01bc5b00, 0x01bc82f0, 0x01bc85b0, 0x01bc8610, 0x01bc8790, 0x01c1e950,
+    0x01c5f400, 0x01c8ccb0, 0x01cc1b00, 0x01da3fb0, 0x01db6da0, 0x01db8cd0, 0x01dbcd60, 0x01dbcfd0,
+    0x01e664a0, 0x01e665e0, 0x01e66810, 0x01e669b0, 0x01e669c0, 0x01e669e0, 0x01e6f120, 0x01e76cd0,
+    0x01e76d70, 0x01f4a810, 0x01f589b0, 0x01f589e0, 0x02011170, 0x020112d0, 0x02013290, 0x02013410,
+    0x028f0120, 0x028f0430, 0x029cca10, 0x02a24400, 0x02a25480, 0x02a27a90, 0x02a27b50, 0x02a2b8c0,
+    0x02a2ecd0, 0x02a2ed20, 0x02a52940, 0x02a53680, 0x02a62a80, 0x02a69790, 0x02a7cd60, 0x02a7cd90,
+    0x02aaa670, 0x02acd1a0, 0x02acd1b0, 0x02ae0880, 0x02b1e830, 0x02b20570, 0x02f23620, 0x02f236a0,
+    0x02f24480, 0x02f24560, 0x02f246a0, 0x02f25630, 0x02f26620, 0x02f26690, 0x02f2a7e0, 0x02f2b530,
+    0x02f2de00, 0x02f2de30, 0x02f2de90, 0x02f32f50, 0x02f34b80, 0x02f35f90, 0x02f37800, 0x02f37c50,
+    0x02f37ed0, 0x02f38490, 0x02f38730, 0x02f38760, 0x02f38770, 0x02f38780, 0x02f38790, 0x02f38880,
+    0x02f3e380, 0x02f3ecc0, 0x02f40d80, 0x02f40ea0,
+    # Wave J: 88 audited pure-replacement HLEs (Eng1:7, Eng2:3, Eng3:12, Eng4:32, Eng5:34) + 2 wrapper hooks (0x0201d1c0, 0x0201a7f0)
+    0x01043de0, 0x01070170, 0x010aab90, 0x01102450, 0x01134440, 0x0115bbf0, 0x01163370, 0x01174070,
+    0x01174fd0, 0x01178690, 0x01179950, 0x01182290, 0x01198cd0, 0x0152ba70, 0x0152c0e0, 0x01573350,
+    0x01575070, 0x015aa2b0, 0x0161cbf0, 0x0163d140, 0x0163e940, 0x0165d910, 0x01662e90, 0x0173c5c0,
+    0x0179cf30, 0x017c2d00, 0x017cbcc0, 0x017d0b00, 0x017d7330, 0x017f2c00, 0x01880cb0, 0x01a9c3a0,
+    0x01aa9310, 0x01aaf8b0, 0x01af3200, 0x01af8650, 0x01b02870, 0x01b2a650, 0x01b2b400, 0x01b2bd60,
+    0x01b2fa00, 0x01c62cb0, 0x01c647b0, 0x0201a7f0, 0x0201c830, 0x0201d1c0, 0x0201ef00, 0x0201f350,
+    0x0201f4c0, 0x0202f8c0, 0x0202f9a0, 0x026598a0, 0x0265c4b0, 0x02663040, 0x028efe90, 0x0292e900,
+    0x02951f30, 0x0295a070, 0x0295a100, 0x0295cd80, 0x0295d380, 0x0295d3e0, 0x029a3970, 0x029a3da0,
+    0x029a4300, 0x029a4530, 0x029ca240, 0x029ca4a0, 0x029ca9b0, 0x029cb4e0, 0x029cc690, 0x029d10f0,
+    0x029e70d0, 0x02ad1a50, 0x02adcbf0, 0x02ade860, 0x02adf390, 0x02adf3e0, 0x02ae4680, 0x02ae82f0,
+    0x02ae8410, 0x02af9a90, 0x02b09700, 0x02b24a80, 0x02b24c40, 0x02b42080, 0x02b520d0, 0x02bf8880,
+    0x02d5ded0, 0x02f64410,
+    # Wave K: 176 audited 0-ULP pure-replacement HLEs (t45:63, t46:64, t47:50 minus 1 shared/already-excluded)
+    0x0101caa0, 0x01064a20, 0x010b2d70, 0x010b2ed0, 0x010c6870, 0x010c6980, 0x010c7c00, 0x0113c440,
+    0x01174c90, 0x01178050, 0x01178cd0, 0x01179310, 0x0117abf0, 0x01181dd0, 0x01186960, 0x011869e0,
+    0x011875b0, 0x01197f00, 0x01197f10, 0x01197f20, 0x01493960, 0x0149e6a0, 0x014ac500, 0x0152b3a0,
+    0x0152bc00, 0x0152c950, 0x0152c960, 0x0152c970, 0x0152c9b0, 0x01618b30, 0x0161a080, 0x0161a3b0,
+    0x0163d660, 0x01759730, 0x017be3e0, 0x017c0c50, 0x017cfaf0, 0x017d0be0, 0x017d1150, 0x017d1710,
+    0x017f42f0, 0x017f60c0, 0x018857a0, 0x01885b50, 0x01886ec0, 0x01886ee0, 0x0189a7c0, 0x0189aa50,
+    0x0189ac50, 0x018d8c70, 0x01954e00, 0x01954e10, 0x01954e20, 0x01a13760, 0x01a13820, 0x01c62200,
+    0x01c62830, 0x01c634f0, 0x01c63ed0, 0x01da5a90, 0x01da7b10, 0x01da82e0, 0x01daaad0, 0x01daabe0,
+    0x01daadf0, 0x01dab080, 0x01dab4d0, 0x01db2b40, 0x01db3210, 0x01db35d0, 0x01db37b0, 0x01db89c0,
+    0x01dbab30, 0x01dbce10, 0x01dbd0f0, 0x01dc80a0, 0x01e16570, 0x01e1ac10, 0x01e5a560, 0x01e6f350,
+    0x01e70590, 0x01e7a090, 0x01e8b200, 0x01e9b2e0, 0x02154c20, 0x02155470, 0x02665500, 0x0267ead0,
+    0x026801e0, 0x02681430, 0x028fa0e0, 0x028fa2f0, 0x028fa620, 0x028fa680, 0x028fa790, 0x028fb0e0,
+    0x028fee10, 0x028fee70, 0x029021d0, 0x02902200, 0x02909490, 0x02909d70, 0x02909e00, 0x02916e80,
+    0x029236a0, 0x02924130, 0x029242e0, 0x02924da0, 0x0292e990, 0x0292fe30, 0x029306c0, 0x02930710,
+    0x029324a0, 0x029503d0, 0x02953b80, 0x02960600, 0x02963cf0, 0x02965ca0, 0x029904f0, 0x029a60e0,
+    0x029b5df0, 0x029b6290, 0x029b62c0, 0x029b6340, 0x029b6380, 0x029c8860, 0x029c8870, 0x029cae80,
+    0x029cc9c0, 0x029cddb0, 0x029d8af0, 0x029d8ba0, 0x029d8c60, 0x029d92b0, 0x02a09130, 0x02a29a70,
+    0x02ab6310, 0x02ab6da0, 0x02abf9b0, 0x02ac4220, 0x02adcf60, 0x02aeefe0, 0x02af2f70, 0x02b08c60,
+    0x02b0a630, 0x02b52030, 0x02b53b70, 0x02b55a10, 0x02b89090, 0x02b89fe0, 0x02b8c910, 0x02b8f090,
+    0x02b90c00, 0x02b9c7d0, 0x02b9fe30, 0x02ba17b0, 0x02ba1a20, 0x02ba1a70, 0x02ba1af0, 0x02bb0900,
+    0x02bb2040, 0x02c4a900, 0x02c4b3e0, 0x02c56a80, 0x02c9ed60, 0x02cb0900, 0x02d97520, 0x02f2a500,
+    0x02f2a620, 0x02f2a780, 0x02f2a850, 0x02f2a8a0, 0x02f353d0, 0x02f3d0c0, 0x02f520d0, 0x031ed6c0,
+    # Wave L: 66 new audited 0-ULP pure-replacement HLEs (Eng3:8, Eng4:26, Eng5 t48:18, Eng6 t49:14; 0x029d7540 & 0x02f5ec70 already in NO_DIRECT_CALL)
+    0x01046e30, 0x010881e0, 0x010b2730, 0x011343d0, 0x01155b60, 0x011578a0, 0x01157ab0, 0x01174680,
+    0x01176fd0, 0x01177410, 0x01177630, 0x01177850, 0x01177a50, 0x01177c50, 0x01187240, 0x0149e8b0,
+    0x0149ed60, 0x0149ef40, 0x0149f040, 0x014d9d60, 0x014d9e20, 0x015683a0, 0x016636f0, 0x0166c710,
+    0x01794f70, 0x017bcec0, 0x017bf0e0, 0x017c0fe0, 0x017c5740, 0x017f1570, 0x017f64a0, 0x017f80c0,
+    0x01880740, 0x01b27880, 0x01be97b0, 0x01c655c0, 0x01ca4370, 0x01dc0800, 0x01e167e0, 0x01fef6b0,
+    0x02650090, 0x026623f0, 0x02662d70, 0x02665e50, 0x02665e60, 0x02665e80, 0x026681b0, 0x029b8e90,
+    0x029baa20, 0x029cb730, 0x029cc2d0, 0x029fa3d0, 0x02a08b00, 0x02a28bd0, 0x02a2cf90, 0x02a697f0,
+    0x02a6a8a0, 0x02ac3670, 0x02adcdf0, 0x02addf10, 0x02ae76c0, 0x02afa160, 0x02b673a0, 0x02c3eaf0,
+    0x02c40cb0, 0x02f29940,
+    # Wave M: 61 main + 2 sdk (0x0504da90/0x0504dae0) new audited 0-ULP HLEs
+    0x01059400, 0x0109beb0, 0x010b6270, 0x01110320, 0x01115f30, 0x0115cde0, 0x011714b0, 0x01179f90,
+    0x0117a5c0, 0x01180d20, 0x01197d10, 0x011b2680, 0x014939e0, 0x014944a0, 0x014a8880, 0x014a9470,
+    0x01528e60, 0x0152c330, 0x01545c00, 0x01545de0, 0x0154cbb0, 0x01568130, 0x0156bf80, 0x0171e180,
+    0x01794e00, 0x01795300, 0x017d9720, 0x017d9790, 0x018d9080, 0x01953bc0, 0x01953bd0, 0x01953ec0,
+    0x01a0eb70, 0x01a14d00, 0x01b2b070, 0x01dacb10, 0x01e1a4d0, 0x01e2c510, 0x01e9ec80, 0x01e9eff0,
+    0x01ea7780, 0x01f58f20, 0x025b7680, 0x02669bd0, 0x0266a130, 0x0292a8e0, 0x02950c30, 0x02953910,
+    0x02962bf0, 0x02977960, 0x02a6b420, 0x02ab6b80, 0x02adf330, 0x02ae3bf0, 0x02b08d40, 0x02b265b0,
+    0x02c43970, 0x02c55260, 0x02c77e60, 0x02c86440, 0x02c94820, 0x0504da90, 0x0504dae0,
+    # Wave N: 25 new audited 0-ULP pure-replacement main HLEs (t28:7, t21:1, t11:1, t42:7, t51:9)
+    0x01096ba0, 0x01096da0, 0x010b5f40, 0x010b6250, 0x0118b4f0, 0x01af2fc0, 0x01af2fd0, 0x01af30f0,
+    0x01b27900, 0x01b2b2c0, 0x01b2c3e0, 0x01d18ec0, 0x01e7a130, 0x01ffbc90, 0x02977f20, 0x02a26070,
+    0x02a28a80, 0x02a28b60, 0x02a28b70, 0x02c4b070, 0x02c4f800, 0x02c55fb0, 0x02c56fd0, 0x02c77740,
+    0x02c940b0,
+    # Wave O: 25 new audited 0-ULP pure-replacement main HLEs (t51:20, t40 VFX:5)
+    0x01096700, 0x017129d0, 0x01793c10, 0x025c5580, 0x025ca690, 0x025cb3e0, 0x025e77c0, 0x0265b0e0,
+    0x0265dd50, 0x02661d10, 0x02662620, 0x02662800, 0x028d34a0, 0x028d3860, 0x028d75e0, 0x028db9a0,
+    0x028dfc50, 0x02957250, 0x02ab4570, 0x02f20c80, 0x02f20da0, 0x02f27e80, 0x02f28e80, 0x02f28f70,
+    0x02f296c0,
+    # Wave Q3 Eng F (t52_wave_q): 7 new audited 0-ULP main HLEs (0x0159bd70 already in NO_DIRECT_CALL)
+    0x01f2c350, 0x02664520, 0x0299aa10, 0x029c33b0, 0x029edd40, 0x02ad7750, 0x02c45c40,
+    # Wave Q4 Eng 6 (t53_wave_q4): 21 new audited 0-ULP main HLEs
+    0x01096680, 0x010967e0, 0x0119bdf0, 0x01494960, 0x014aa070, 0x0159a700, 0x018108d0, 0x0201de90,
+    0x024b84f0, 0x024b8540, 0x02913c20, 0x02914980, 0x02977840, 0x029c36d0, 0x02ab4090, 0x02ad8280,
+    0x02ade3e0, 0x02b26150, 0x02c42f20, 0x02dd3e70, 0x02f20c50,
+    # Wave Q5 Eng 6 (t53_wave_q4): 12 new audited 0-ULP main HLEs (0x017371c0 already in NO_DIRECT_CALL)
+    0x01057590, 0x010d9cc0, 0x0160dad0, 0x01884fb0, 0x018d9090, 0x01c90350, 0x01c90360,
+    0x02935020, 0x029eb740, 0x029eeaf0, 0x02ae75c0, 0x02c78c20,
+    # Wave Q8 (Eng4 t34:15, Eng5 t12_sys:3+t23_p1:7, Eng6 t51:3+t52:2+t53:7, Eng7 t20:1+t23_world:3+t28:2 = 43 new 0-ULP main HLEs)
+    0x0101ccd0, 0x0103fb30, 0x010b5f20, 0x010c7870, 0x010d1f20, 0x01116740, 0x011220c0, 0x011b0270,
+    0x011b0f80, 0x011b2fc0, 0x011b32c0, 0x01494760, 0x014947c0, 0x01494d70, 0x014a2740, 0x014ac510,
+    0x014bd110, 0x014be700, 0x014c0b70, 0x014c0ba0, 0x014d8b80, 0x014d8bd0, 0x014d9d40, 0x014da640,
+    0x01684030, 0x0171d000, 0x0177ac10, 0x017f2f00, 0x01876e70, 0x01e254a0, 0x01e25980, 0x01e25d00,
+    0x01e6f3f0, 0x01e70e10, 0x01e869d0, 0x01fefcb0, 0x021a7f80, 0x02667390, 0x0293d5e0, 0x02aa11d0,
+    0x02ab8440, 0x02c45d70, 0x02c460a0,
+    # Wave Q9 (Eng6 t51: 3 new 0-ULP main HLEs: SoundMgr::preCalc, ScreenBase::calcSelf, SceneMgr::calc)
+    0x02055e60, 0x02154530, 0x02c951a0,
+    # Wave Q10 (Eng4 t51: UIModelSlotMgr::calcAll & UIModelSlot::calc)
+    0x0257e030, 0x02593240,
+    # Wave Q11 (Eng5 t54_wave_q11: 8 new 0-ULP hot leaf main HLEs)
+    0x01040900, 0x011fd800, 0x01660e80, 0x01f41b20, 0x029a6140, 0x02a2b7d0, 0x02b246f0, 0x02c94520,
+    # Wave Q13 (Eng5 t55_wave_q13: 34 new 0-ULP main HLEs; 0x0174d230 & 0x01768dc0 already in NO_DIRECT_CALL)
+    0x01096e40, 0x01096e70, 0x010cb940, 0x0173b8b0, 0x0173b8c0, 0x01748f20, 0x01756540, 0x01791080,
+    0x017a1f40, 0x01ed7a90, 0x02056e00, 0x02129b20, 0x026511f0, 0x0265dd10, 0x0266eb30, 0x0266ebc0,
+    0x0266eca0, 0x026c87f0, 0x026d7cc0, 0x0297cb30, 0x0297ce80, 0x02c5ea90, 0x02c68990, 0x02c6ae80,
+    0x02d98200, 0x02da4790, 0x02da4960, 0x02da4a20, 0x02da4b20, 0x02da4c20, 0x02da5580, 0x02da55a0,
+    0x02da55c0, 0x02ef0990,
+    # Wave Q15 (Eng4 t55_wave_q13: 4 new 0-ULP hot lifted main HLEs)
+    0x014a28f0, 0x024a09f0, 0x029d1110, 0x02b451d0,
+    # Wave Q17 (Eng3 t12_sys atomic 0x020d3610 + Eng4 t55_wave_q13 Winter SnowBall/SnowCrystal/FgActor + t35 CameraP2: 31 PCs)
+    0x0101c7c0, 0x0101c8a0, 0x01029ac0, 0x01116550, 0x01197d40, 0x01197f70, 0x0148f700, 0x01492bc0,
+    0x01886d40, 0x018a49c0, 0x018bd6f0, 0x018bdd80, 0x018be3c0, 0x018be3d0, 0x018d92a0, 0x019efd50,
+    0x019f1a20, 0x019f3fd0, 0x019f4060, 0x019f40d0, 0x019f4230, 0x019f4240, 0x01d66580, 0x01d66de0,
+    0x01d67220, 0x01d67fe0, 0x01e71010, 0x01e77570, 0x01e788b0, 0x020d3610, 0x02eff3d0,
+    # Wave R0/R3 (Eng1 loader.c ExpHeap/findContainHeap 5 PCs + Eng8 t55_wave_q13 Group 8 15 PCs)
+    0x01034150, 0x010342a0, 0x01154ec0, 0x01155ab0, 0x01155b20, 0x017faa60, 0x017faaa0, 0x017fab60,
+    0x017fab70, 0x017fab80, 0x017fabb0, 0x017faf80, 0x017faf90, 0x01d68590, 0x01d685a0, 0x02983d80,
+    0x02983dc0, 0x02984570, 0x02985720, 0x02988e90,
+    # Wave R4 Fix Eng D (loader.c ares CS-leak & busy-evict guards: clearUnused, tryEvictUnused, tryUnlinkFromMgr)
+    0x031ead90, 0x031eb230, 0x031fc9e0,
+    # Wave W Eng W8 (t56_wave_w: 13 new 0-ULP main HLEs; 0x020410c0 already in NO_DIRECT_CALL)
+    0x01718f90, 0x01c20df0, 0x01805be0, 0x028d3ad0, 0x028d3cd0, 0x028f0a60,
+    0x029a73d0, 0x029d0770, 0x02ad8350, 0x02c3d310, 0x02c4edc0, 0x02f5fc50,
+    # Wave W.1 Eng W1.5 (t56_wave_w: 6 new 0-ULP cDeparture/FieldUnitModelMgr HLEs)
+    0x0147b2d0, 0x014dc950, 0x01667850, 0x0166a190, 0x0166d220, 0x0166d490,
+    # Wave W.3 Eng W3.6 (t56_wave_w: nn::vfx::System::EntryResource — Mnp_* mode792==2 -> CPU sim)
+    0x028ef280,
+    # Wave W.4 Eng W4.10 (t57_wave_w4: 18 new 0-ULP main HLEs — Skeleton/Cloth/Shadow/Audio/Water/SnowBall/WK)
+    0x0102e570, 0x01049bc0, 0x01165030, 0x0118ef20, 0x01719620, 0x01d6cdf0,
+    0x01d6dd70, 0x020422e0, 0x02669a90, 0x028d1440, 0x02956970, 0x02960960,
+    0x029c7700, 0x02a3aea0, 0x02aa2630, 0x02aa32e0, 0x02aa7160, 0x02f63040,
+    # Wave W.6 (Worker 3 t12_nvn: 0x029d4d90, Worker 4 t49: 0x02a2ce50, Worker 6 t57: 0x0297f1c0; 0x02aa1380 already above!)
+    0x029d4d90, 0x02a2ce50, 0x0297f1c0,
+    # Wave W7F-4 (loader.c sead::StandardAllocatorHeap::tryCreate wrapper; sole caller main_p1 -> main_p6, stays emitted!)
+    0x02983340,
+    # Wave W.8.2 (W2): 4 new pure-replacement main HLEs (agl checkDerivedRuntimeTypeInfo, gsys::Profiler::end, BcsvLock::getOrAllocThreadSlot, xlink2 leaf)
+    0x029c3740, 0x02b44b00, 0x02669af0, 0x02c4de10,
+} | GAME_HOT_HLE_ADDRS
+
+# Direct PLT bypass tables for hot functions (100% errno/getreent-free in acnh_hot_0.rpl!)
+DIRECT_LIBC_HLE = {
+    'memcpy', 'memmove', 'memset', 'memcmp', 'bcmp', 'strlen', 'strcmp', 'strncmp', 'memchr',
+}
+DIRECT_MATH_F1 = {
+    'sinf': 'hot0_fast_sinf', 'cosf': 'hot0_fast_cosf', 'tanf': 'hot0_fast_tanf', 'atanf': 'atanf',
+    'acosf': 'hot0_fast_acosf', 'expf': 'turbo_expf',
+    'sqrtf': 'turbo_sqrtf', 'floorf': 'floorf', 'ceilf': 'ceilf',
+}
+DIRECT_MATH_F2 = {'atan2f': 'atan2f'}
+DIRECT_MATH_D1 = {
+    'sin': 'sin', 'cos': 'cos', 'tan': 'tan', 'atan': 'atan',
+    'floor': 'floor', 'ceil': 'ceil',
+}
+DIRECT_MATH_D2 = {'atan2': 'atan2'}
+SYS_TICK_SYMS = {'_ZN2nn2os13GetSystemTickEv', 'nnosGetSystemTick'}
+CORE_NUM_SYMS = {
+    '_ZN2nn2os20GetCurrentCoreNumberEv',
+    'nnosGetCurrentCoreNumber',
+    '_ZNK2nn2os6detail26ThreadManagerImplByHorizon20GetCurrentCoreNumberEv',
+}
+COLD_BYPASS_HDR = (
+    'void hle_memcpy(Cpu *c);\n'
+    'void hle_memmove(Cpu *c);\n'
+    'void hle_memset(Cpu *c);\n'
+    'void hle_memcmp(Cpu *c);\n'
+    'void hle_bcmp(Cpu *c);\n'
+    'void hle_strlen(Cpu *c);\n'
+    'void hle_strcmp(Cpu *c);\n'
+    'void hle_strncmp(Cpu *c);\n'
+    'void hle_memchr(Cpu *c);\n'
+    'void rt_fast_sqrtf(Cpu *c);\n'
+    'void rt_fast_sinf(Cpu *c);\n'
+    'void rt_fast_cosf(Cpu *c);\n'
+    'void rt_fast_acosf(Cpu *c);\n'
+    'void rt_sead_cs_lock(Cpu *c);\n'
+    'void rt_sead_cs_unlock(Cpu *c);\n'
+    'static inline void cold_isync(void) {\n'
+    '#ifdef __WIIU__\n'
+    '    __asm__ volatile("isync" ::: "memory");\n'
+    '#else\n'
+    '    __atomic_thread_fence(__ATOMIC_ACQUIRE);\n'
+    '#endif\n'
+    '}\n'
+)
+HOT_STEP_HDR = (
+    '#undef HLD64\n'
+    '#undef HST64\n'
+    '#define HLD64(a)    le_ld64_off(mem, (uint32_t)(a))\n'
+    '#define HST64(a, v) le_st64_off(mem, (uint32_t)(a), (uint64_t)(v))\n'
+    'static inline __attribute__((always_inline)) uint8_t *hot_st64_step(uint8_t *p, uint64_t v) {\n'
+    '#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE\n'
+    '    uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32), off4 = 4u;\n'
+    '    __asm__ (\n'
+    '        "stwbrx %2, 0, %0\\n\\t"\n'
+    '        "stwbrx %3, %0, %4\\n\\t"\n'
+    '        "addi   %0, %0, 8"\n'
+    '        : "+b"(p), "=m"(*(acnh_u64u *)p)\n'
+    '        : "r"(lo), "r"(hi), "r"(off4)\n'
+    '    );\n'
+    '    return p;\n'
+    '#else\n'
+    '    le_st64(p, v);\n'
+    '    return p + 8;\n'
+    '#endif\n'
+    '}\n'
+    'static inline __attribute__((always_inline)) const uint8_t *hot_ld64_step(const uint8_t *p, uint64_t *out) {\n'
+    '#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE\n'
+    '    uint32_t lo, hi, off4 = 4u;\n'
+    '    __asm__ (\n'
+    '        "lwbrx  %1, 0, %0\\n\\t"\n'
+    '        "lwbrx  %2, %0, %3\\n\\t"\n'
+    '        "addi   %0, %0, 8"\n'
+    '        : "+b"(p), "=&r"(lo), "=r"(hi)\n'
+    '        : "r"(off4), "m"(*(const acnh_u64u *)p)\n'
+    '    );\n'
+    '    *out = ((uint64_t)hi << 32) | (uint64_t)lo;\n'
+    '    return p;\n'
+    '#else\n'
+    '    *out = le_ld64(p);\n'
+    '    return p + 8;\n'
+    '#endif\n'
+    '}\n'
+    'static inline __attribute__((always_inline)) void hot_fp_op_s_fast(Cpu *c, int op, int d, int n, int m) {\n'
+    '    float a = v_getf32(&c->v[n], 0);\n'
+    '    float b = v_getf32(&c->v[m], 0);\n'
+    '    float r = (op == FOP_ADD) ? (a + b) : (op == FOP_SUB) ? (a - b) : (op == FOP_MUL) ? (a * b) : (a / b);\n'
+    '    if (__builtin_expect(r == r, 1)) { hot_v_setf32(c, d, r); return; }\n'
+    '    fp_op_s(c, op, d, n, m);\n'
+    '}\n'
+    'static inline __attribute__((always_inline)) void hot_fp_op_d_fast(Cpu *c, int op, int d, int n, int m) {\n'
+    '    double a = v_getf64(&c->v[n], 0);\n'
+    '    double b = v_getf64(&c->v[m], 0);\n'
+    '    double r = (op == FOP_ADD) ? (a + b) : (op == FOP_SUB) ? (a - b) : (op == FOP_MUL) ? (a * b) : (a / b);\n'
+    '    if (__builtin_expect(r == r, 1)) { hot_v_setf64(c, d, r); return; }\n'
+    '    fp_op_d(c, op, d, n, m);\n'
+    '}\n'
+    'static inline __attribute__((always_inline)) void hot_fp_cmp_s_fast(Cpu *c, int n, int m, int zero) {\n'
+    '    float a = v_getf32(&c->v[n], 0);\n'
+    '    float b = zero ? 0.0f : v_getf32(&c->v[m], 0);\n'
+    '    c->nzcv = (a == b) ? 0x60000000ull : (a < b) ? 0x80000000ull : (a > b) ? 0x20000000ull : 0x30000000ull;\n'
+    '}\n'
+    'static inline __attribute__((always_inline)) void hot_fp_cmp_d_fast(Cpu *c, int n, int m, int zero) {\n'
+    '    double a = v_getf64(&c->v[n], 0);\n'
+    '    double b = zero ? 0.0 : v_getf64(&c->v[m], 0);\n'
+    '    c->nzcv = (a == b) ? 0x60000000ull : (a < b) ? 0x80000000ull : (a > b) ? 0x20000000ull : 0x30000000ull;\n'
+    '}\n'
+    'static inline __attribute__((always_inline)) void hot_fp_fma_s_fast(Cpu *c, int na, int nn, int d, int n, int m, int a) {\n'
+    '    float x = v_getf32(&c->v[n], 0);\n'
+    '    float y = v_getf32(&c->v[m], 0);\n'
+    '    float z = v_getf32(&c->v[a], 0);\n'
+    '    if (nn) x = -x;\n'
+    '    if (na) z = -z;\n'
+    '    float r = __builtin_fmaf(x, y, z);\n'
+    '    if (__builtin_expect(r == r, 1)) { hot_v_setf32(c, d, r); return; }\n'
+    '    fp_fma_s(c, na, nn, d, n, m, a);\n'
+    '}\n'
+)
+PATCHES = {}
+
+_RE_CAST32_PREFIX = re.compile(r'\((?:uint32_t|int32_t|uint16_t|int16_t|uint8_t|int8_t)\)\s*$')
+_RE_CAST32_ADD_LHS = re.compile(r'\(uint32_t\)\(\s*$')
+_RE_TBZ_SHIFT = re.compile(r'^\s*>>\s*(\d+)\s*\)\s*&\s*1\b')
+_RE_AND_MASK32 = re.compile(r'^\s*&\s*0x([0-9a-f]+)ull\b')
+_RE_LIT64_CONST = re.compile(r'^(?:\(uint64_t\)\()?\s*0x([0-9a-f]+)ull\s*\)?$')
+_RE_AND64_U32_RHS = re.compile(r'^\(uint64_t\)\([^;]+&\s*0x([0-9a-f]+)ull\)$')
+_RE_SP_PAIR_WB = re.compile(
+    r'uint64_t b_ = c->sp; uint64_t nb_ = b_ \+ 0x([0-9a-f]+)ull; uint32_t ea_ = \(uint32_t\)\((b_|nb_)\);'
+)
+_RE_SP_SINGLE_PRE = re.compile(
+    r'uint64_t b_ = c->sp; uint64_t ea_ = b_ \+ 0x([0-9a-f]+)ull;'
+)
+_RE_SP_SINGLE_POST = re.compile(
+    r'uint64_t b_ = c->sp; uint64_t ea_ = b_;'
+)
+_RE_SP_POST_WB = re.compile(r'c->sp = b_ \+ 0x([0-9a-f]+)ull;')
+_RE_SP_ADD_SELF = re.compile(r'^c->sp = \(uint64_t\)\(c->sp ([+-]) 0x([0-9a-f]+)ull\);$')
+_RE_SP_ADD_EXPR = re.compile(r'\(uint64_t\)\(c->sp ([+-]) 0x([0-9a-f]+)ull\)')
+_RE_LD64_SIMPLE = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(HLD64\((.+)\)\);$')
+_RE_ADD64_IMM = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\((c->x\[(\d+)\]|c->sp) \+ 0x([0-9a-f]+)ull\);$')
+_RE_ADD64_REG = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(c->x\[(\d+)\] \+ c->x\[(\d+)\]\);$')
+_RE_MOV64_REG = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(c->x\[(\d+)\]\);$')
+_RE_LIT64_ASG = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(0x([0-9a-f]+)ull\);$')
+_RE_TURBO_LDA = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(turbo_lda(8|32)_m\(mem, (c->x\[(\d+)\]|c->sp)\)\);$')
+_RE_CBZ64 = re.compile(r'^c->x\[(\d+)\]\s*(==|!=)\s*0$')
+
+
+def sext26(w):
+    v = w & 0x03FFFFFF
+    return v - 0x04000000 if v & 0x02000000 else v
+
+
+def setjmp_call(a):
+    """Host setjmp (portable newlib/POSIX setjmp, NOT _setjmp) inside the lifted function frame."""
+    return (f'c->x[30] = {hx(a + 4)}; {{ uint64_t jb_ = c->x[0]; if (!setjmp(*(jmp_buf *)rt_setjmp_slot(c, jb_))) '
+            f'{{ rt_setjmp_save(c, jb_); c->x[0] = 0; }} }}  /* setjmp */')
+
+
+def fname(a):
+    return f'f_{a:x}'
+
+
+def sanitize(sym):
+    return 'hle_' + re.sub(r'[^A-Za-z0-9_]', '_', sym)
+
+
+def rt_const(name):
+    rt_h = Path(__file__).resolve().parent.parent.parent / 'runtime/include/rt.h'
+    m = re.search(rf'^#define\s+{name}\s+(0x[0-9a-fA-F]+)', rt_h.read_text(), re.M)
+    if not m:
+        raise RuntimeError(f'{rt_h}: missing {name}')
+    return int(m[1], 16)
+
+
+class Module:
+    def __init__(self, name, path, base):
+        self.name = name
+        self.nso = Nso(path)
+        self.base = base
+        n = self.nso
+        self.lo = base + n.text[0]
+        self.hi = base + n.text[0] + n.text[1]
+        self.words = struct.unpack(f'<{n.text[1] // 4}I', bytes(n.image[n.text[0]:n.text[0] + n.text[1]]))
+        self.lifter = Lifter(base, simd='c', inline_mode=False)
+        self.inline_lifter = Lifter(base, simd='c', inline_mode=True)
+        self.turbo_lifter = Lifter(base, simd='c', inline_mode=True, turbo_mem=True)
+        self.cache = {}
+        self.inline_cache = {}
+        self.turbo_cache = {}
+        self.stats = Counter()
+        self.mu = None
+        self.plt_info = self.plt_stubs()
+        self.got_ptr_slots = self._build_got_ptr_slots()
+        self.cold_bypass = self._build_cold_bypass()
+        self.sdk_fontll_plt_direct = self._build_sdk_fontll_plt_direct()
+        self.setjmp = self.setjmp_targets()
+        self.ret_flush_all_set = set()
+        self.nzcv_in_targets = set()
+        self.scratch_in_targets = set()
+        self.indirect_nzcv_safe = False
+        self.callee_arg_reads = {}
+        self.tiny_leaves = {}
+
+    def _build_got_ptr_slots(self):
+        """Return guest addresses of immutable RELRO .got/.got.plt slots populated by dynamic relocations.
+        Every slot holds a strictly 32-bit guest virtual address on Wii U (upper32 == 0)."""
+        n = self.nso
+        pltgot = n.dyn.get(3)     # DT_PLTGOT
+        init_arr = n.dyn.get(25)  # DT_INIT_ARRAY
+        slots = set()
+        for off, typ, _sym, _add in n.relocs:
+            if typ in (1025, 1026):  # R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT
+                slots.add(self.base + off)
+            elif pltgot is not None and init_arr is not None and pltgot <= off < init_arr:
+                if typ in (257, 1027):  # R_AARCH64_ABS64, R_AARCH64_RELATIVE in .got
+                    slots.add(self.base + off)
+        return slots
+
+    def _build_cold_bypass(self):
+        out = {}
+        for pc, (sym, _got) in self.plt_info.items():
+            if sym == '_ZN2nn2os11GetTlsValueENS0_7TlsSlotE':
+                out[pc] = ('tls_get', sym)
+            elif sym == '_ZN2nn2os11SetTlsValueENS0_7TlsSlotEm':
+                out[pc] = ('tls_set', sym)
+            elif sym == '__cxa_guard_acquire':
+                out[pc] = ('cxa_guard_acquire', sym)
+            elif sym in SYS_TICK_SYMS:
+                out[pc] = ('sys_tick', sym)
+            elif sym in CORE_NUM_SYMS:
+                out[pc] = ('core_num', sym)
+            elif sym in DIRECT_LIBC_HLE:
+                out[pc] = ('libc', sym)
+        for name, _info, shndx, value, _size in self.nso.syms:
+            if not shndx or not name:
+                continue
+            addr = self.base + value
+            if not self.in_text(addr):
+                continue
+            if name == '_ZN2nn2os11GetTlsValueENS0_7TlsSlotE':
+                out[addr] = ('tls_get', name)
+            elif name == '_ZN2nn2os11SetTlsValueENS0_7TlsSlotEm':
+                out[addr] = ('tls_set', name)
+            elif name == '__cxa_guard_acquire':
+                out[addr] = ('cxa_guard_acquire', name)
+            elif name in SYS_TICK_SYMS:
+                out[addr] = ('sys_tick', name)
+            elif name in CORE_NUM_SYMS:
+                out[addr] = ('core_num', name)
+            elif name in DIRECT_LIBC_HLE:
+                out[addr] = ('libc', name)
+        if self.name == 'sdk':
+            out.setdefault(0x050cd5f0, ('tls_get', '_ZN2nn2os11GetTlsValueENS0_7TlsSlotE'))
+            out.setdefault(0x050cd610, ('tls_set', '_ZN2nn2os11SetTlsValueENS0_7TlsSlotEm'))
+            out.setdefault(0x054c5f30, ('cxa_guard_acquire', '__cxa_guard_acquire'))
+            out.setdefault(0x050cdcb0, ('sys_tick', '_ZN2nn2os13GetSystemTickEv'))
+            out.setdefault(0x050cf3a0, ('sys_tick', 'nnosGetSystemTick'))
+            out.setdefault(0x050cd3f0, ('core_num', '_ZN2nn2os20GetCurrentCoreNumberEv'))
+            out.setdefault(0x050ced60, ('core_num', 'nnosGetCurrentCoreNumber'))
+            out.setdefault(0x050d4780, ('core_num', '_ZNK2nn2os6detail26ThreadManagerImplByHorizon20GetCurrentCoreNumberEv'))
+        elif self.name == 'main':
+            # Proven pure tiny leaves & retail no-ops (0 NZCV/x30/x8..x18 post-BL readers)
+            out.setdefault(0x010019c0, ('noop_ret', 'main_010019c0'))
+            out.setdefault(0x02fb7d70, ('noop_ret', 'main_02fb7d70'))
+            out.setdefault(0x02fb7de0, ('noop_ret', 'main_02fb7de0'))
+            out.setdefault(0x02fb7f00, ('noop_ret', 'main_02fb7f00'))
+            out.setdefault(0x02fb7f90, ('noop_ret', 'main_02fb7f90'))
+            out.setdefault(0x02fb8010, ('noop_ret', 'main_02fb8010'))
+            out.setdefault(0x02fb8090, ('noop_ret', 'main_02fb8090'))
+            # Wave 21 verified pure no-op leaves & u32_eq5 (0 NZCV/x30/x8..x18 post-BL readers)
+            out.setdefault(0x01619530, ('noop_ret', 'main_01619530'))
+            out.setdefault(0x02650550, ('noop_ret', 'main_02650550'))
+            out.setdefault(0x01040040, ('noop_ret', 'main_01040040'))
+            out.setdefault(0x028fa090, ('noop_ret', 'main_028fa090'))  # nn::gfx::detail::BufferImpl<Nvn>::Unmap (pure ret)
+            # Wave Q5 verified 1-insn pure no-op leaves (0x02c78c20=ret; 0x018d9090=b 0x01198290 -> ret)
+            out.setdefault(0x02c78c20, ('noop_ret', 'main_02c78c20'))
+            out.setdefault(0x018d9090, ('noop_ret', 'main_018d9090'))
+            out.setdefault(0x0102cfd0, ('add_x0_24', 'main_0102cfd0'))
+            out.setdefault(0x01037a50, ('add_x0_24', 'main_01037a50'))
+            out.setdefault(0x01050110, ('add_x0_24', 'main_01050110'))
+            out.setdefault(0x01050d90, ('add_x0_24', 'main_01050d90'))
+            out.setdefault(0x01da4020, ('u8_lt8', 'main_01da4020'))
+            out.setdefault(0x010b6270, ('u16_ne_glob_42d2598', 'main_010b6270'))
+            out.setdefault(0x01186a30, ('u32_eq5', 'main_01186a30'))
+            out.setdefault(0x02990780, ('safe_str_term', 'main_02990780'))
+            # Wave 24 verified Havok TLS lookup (1,066 BL sites, 0 post-BL readers of x1..x18/x30/NZCV)
+            out.setdefault(0x02f86e40, ('hk_tls_get', 'main_02f86e40'))
+            # Direct acnh_rt.rpl leaf math exports (cold main_p0..8 only; hot_0 uses DIRECT_MATH_F1!)
+            out.setdefault(0x0320e570, ('fast_math', 'sqrtf'))
+            out.setdefault(0x0320e580, ('fast_math', 'sinf'))
+            out.setdefault(0x0320e590, ('fast_math', 'cosf'))
+            out.setdefault(0x0320e8a0, ('fast_math', 'acosf'))
+            # Direct acnh_rt.rpl sead::CriticalSection lock/unlock exports (4,025+ cold sites!)
+            out.setdefault(0x029a25a0, ('sead_cs', 'lock'))
+            out.setdefault(0x029a25c0, ('sead_cs', 'unlock'))
+        return out
+
+    def _build_sdk_fontll_plt_direct(self):
+        """Resolve SDK-internal Monotype nn::fontll PLT stubs directly to their SDK definitions.
+        None of 0x052f9000..0x05340000 are intercepted by runtime HLE, so bypassing .plt eliminates
+        thousands of rt_br -> rt_dispatch hops per dialogue frame."""
+        if self.name != 'sdk':
+            return {}
+        sym_def = {}
+        for name, _info, shndx, value, _size in self.nso.syms:
+            if shndx and name:
+                addr = self.base + value
+                if 0x052f9000 <= addr < 0x05340000 and addr not in NO_DIRECT_CALL:
+                    sym_def[name] = addr
+        out = {}
+        for pc, (sym, _got) in self.plt_info.items():
+            if sym in DIRECT_LIBC_HLE or pc in self.cold_bypass:
+                continue
+            def_addr = sym_def.get(sym)
+            if def_addr is not None:
+                out[pc] = def_addr
+        return out
+
+    def plt_stubs(self):
+        n = self.nso
+        slot = {off: n.syms[sym][0] for off, typ, sym, add in n.relocs if typ == 1026 and sym < len(n.syms)}
+        out = {}
+        w = self.words
+        for i in range(len(w) - 3):
+            if (w[i] & 0x9F00001F) != 0x90000010 or (w[i + 1] & 0xFFC003FF) != 0xF9400211 or w[i + 3] != 0xD61F0220:
+                continue
+            imm = ((w[i] >> 5) & 0x7FFFF) << 2 | ((w[i] >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            pc = self.lo + i * 4
+            got = (pc & ~0xFFF) + (imm << 12) + ((w[i + 1] >> 10) & 0xFFF) * 8
+            name = slot.get(got - self.base)
+            if name:
+                out[pc] = (name, got)
+        return out
+
+    def plt_names(self):
+        return {pc: nm for pc, (nm, _) in self.plt_info.items()}
+
+    def setjmp_targets(self):
+        names = {'setjmp', '_setjmp', '__setjmp'}
+        t = {a for a, nm in self.plt_names().items() if nm in names}
+        for name, info, shndx, value, size in self.nso.syms:
+            if shndx and name in names:
+                t.add(self.base + value)
+        return t
+
+    def in_text(self, a):
+        return self.lo <= a < self.hi and a % 4 == 0
+
+    def word(self, a):
+        return self.words[(a - self.lo) // 4]
+
+    def lift(self, a, inline_mode=False, turbo_mem=False):
+        if turbo_mem:
+            cache = self.turbo_cache
+            lifter = self.turbo_lifter
+        elif inline_mode:
+            cache = self.inline_cache
+            lifter = self.inline_lifter
+        else:
+            cache = self.cache
+            lifter = self.lifter
+        ins = cache.get(a)
+        if ins is None:
+            try:
+                ins = lifter.lift(self.word(a), a)
+            except Unsupported as e:
+                if not inline_mode and not turbo_mem:
+                    self.stats['unsupported'] += 1
+                ins = Insn('trap', f'rt_udf(c, {hx(a)}); /* {e} */')
+            cache[a] = ins
+        return ins
+
+    def boundaries(self):
+        n, b = self.nso, self.base
+        starts = set()
+        for a in eh_frame_functions(n):
+            starts.add(b + a)
+        for name, info, shndx, value, size in n.syms:
+            if shndx and (info & 0xF) == 2:
+                starts.add(b + value)
+        for off, typ, sym, add in n.relocs:
+            if typ == R_AARCH64_RELATIVE:
+                starts.add(b + add)
+        return sorted(a for a in starts if self.in_text(a))
+
+    # ------------------------------------------------------------ jump tables
+
+    def emu(self):
+        if self.mu is None:
+            mu = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
+            n = self.nso
+            mu.mem_map(self.base, len(n.image))
+            mu.mem_write(self.base, bytes(n.image))
+            mu.mem_map(SCRATCH_MEM, 0x100000)
+            mu.reg_write(A.UC_ARM64_REG_CPACR_EL1, 0x300000)
+            self.mu = mu
+        return self.mu
+
+    def jump_table(self, br_pc, entry, end):
+        r = self._jump_table_fallthrough(br_pc, entry, end)
+        if r is None:
+            r = self._jump_table_taken(br_pc, entry, end)
+        return r
+
+    def _index_regs(self, start, at, idx):
+        def copy_src(w):
+            if (w & 0x7F800000) == 0x12000000:
+                return bits(w, 5, 5)
+            if (w & 0x7FE0FFE0) == 0x2A0003E0:
+                return bits(w, 16, 5)
+            if (w & 0x7F800000) in (0x53000000, 0x13000000):
+                return bits(w, 5, 5)
+            return None
+        regs = {idx}
+        changed = True
+        while changed:
+            changed = False
+            for a in range(start, at, 4):
+                w = self.word(a)
+                rd, src = w & 31, copy_src(w)
+                if src is None or src >= 31 or rd >= 31:
+                    continue
+                for x, y in ((rd, src), (src, rd)):
+                    if x in regs and y not in regs:
+                        regs.add(y)
+                        changed = True
+        return sorted(regs)
+
+    def _set_index(self, mu, regs, i):
+        for r in regs:
+            mu.reg_write(A.UC_ARM64_REG_X0 + r if r < 29 else A.UC_ARM64_REG_X29, i)
+
+    def _emulate_table(self, br_pc, entry, end, start, idx, count, set_at):
+        mu = self.emu()
+        rn = bits(self.word(br_pc), 5, 5)
+
+        def step_to(frm, to):
+            pc = frm
+            for _ in range(JT_WINDOW + 16):
+                if pc == to:
+                    return True
+                mu.emu_start(pc, 0, count=1)
+                pc = mu.reg_read(A.UC_ARM64_REG_PC)
+            return False
+
+        targets = []
+        try:
+            for i in range(count):
+                for r in range(29):
+                    mu.reg_write(A.UC_ARM64_REG_X0 + r, SCRATCH_MEM + 0x80000)
+                mu.reg_write(A.UC_ARM64_REG_SP, SCRATCH_MEM + 0x80000)
+                a2 = entry
+                while a2 < start:
+                    w2 = self.word(a2)
+                    if (w2 & 0x1F000000) == 0x10000000 or (w2 & 0xFF800000) == 0x91000000:
+                        mu.emu_start(a2, 0, count=1)
+                    a2 += 4
+                if set_at != start and not step_to(start, set_at):
+                    return None
+                self._set_index(mu, [idx], i)
+                if not step_to(set_at, br_pc):
+                    return None
+                t = mu.reg_read(A.UC_ARM64_REG_X0 + rn if rn < 29 else
+                                (A.UC_ARM64_REG_X29 if rn == 29 else A.UC_ARM64_REG_X30))
+                if not (entry <= t < end) or t % 4:
+                    return None
+                targets.append(t)
+        except uc.UcError:
+            return None
+        return sorted(set(targets))
+
+    def _jump_table_taken(self, br_pc, entry, end):
+        s = br_pc
+        while s - 4 >= entry and br_pc - (s - 4) <= 4 * 12 and self.lift(s - 4).kind == 'op':
+            s -= 4
+        for g in range(entry, end, 4):
+            w = self.word(g)
+            if (w & 0xFF000010) != 0x54000000 or bits(w, 0, 4) not in (9, 3):
+                continue
+            t = g + sext(bits(w, 5, 19), 19) * 4
+            if t != s:
+                continue
+            cw = self.word(g - 4) if g - 4 >= entry else 0
+            if (cw & 0x7F80001F) != 0x7100001F or bits(cw, 22, 1):
+                continue
+            limit = bits(cw, 10, 12)
+            count = limit + 1 if bits(w, 0, 4) == 9 else limit
+            if count <= 0 or count > 4096:
+                continue
+            return self._emulate_table(br_pc, entry, end, s, bits(cw, 5, 5), count, s)
+        return None
+
+    def _jump_table_fallthrough(self, br_pc, entry, end):
+        rn = bits(self.word(br_pc), 5, 5)
+        a = br_pc - 4
+        guard = cmp = None
+        while a >= entry and br_pc - a <= 4 * JT_WINDOW:
+            w = self.word(a)
+            if (w & 0xFF000010) == 0x54000000 and bits(w, 0, 4) in (8, 2):
+                guard = a
+                break
+            if self.lift(a).kind in ('b', 'bl', 'blr', 'br', 'ret', 'trap'):
+                return None
+            a -= 4
+        if guard is None:
+            return None
+        a = guard - 4
+        while a >= entry and guard - a <= 4 * 8:
+            w = self.word(a)
+            if (w & 0x7F80001F) == 0x7100001F:
+                cmp = a
+                break
+            if self.lift(a).kind != 'op':
+                return None
+            a -= 4
+        if cmp is None:
+            return None
+        w = self.word(cmp)
+        if bits(w, 22, 1):
+            return None
+        limit = bits(w, 10, 12)
+        count = limit + 1 if bits(self.word(guard), 0, 4) == 8 else limit
+        if count <= 0 or count > 4096:
+            return None
+        idx = bits(w, 5, 5)
+        start = cmp
+        while start - 4 >= entry and cmp - (start - 4) <= 4 * 12 and self.lift(start - 4).kind == 'op':
+            start -= 4
+        idx_regs = self._index_regs(start, cmp, idx)
+        mu = self.emu()
+        targets = []
+
+        def step_to(frm, to):
+            pc = frm
+            for _ in range(JT_WINDOW + 16):
+                if pc == to:
+                    return True
+                mu.emu_start(pc, 0, count=1)
+                pc = mu.reg_read(A.UC_ARM64_REG_PC)
+            return False
+
+        try:
+            for i in range(count):
+                for r in range(29):
+                    mu.reg_write(A.UC_ARM64_REG_X0 + r, SCRATCH_MEM + 0x80000)
+                mu.reg_write(A.UC_ARM64_REG_SP, SCRATCH_MEM + 0x80000)
+                a2 = entry
+                while a2 < start:
+                    w2 = self.word(a2)
+                    if (w2 & 0x1F000000) == 0x10000000 or (w2 & 0xFF800000) == 0x91000000:
+                        mu.emu_start(a2, 0, count=1)
+                    a2 += 4
+                if not step_to(start, cmp):
+                    return None
+                self._set_index(mu, idx_regs, i)
+                if not step_to(cmp, br_pc):
+                    return None
+                t = mu.reg_read(A.UC_ARM64_REG_X0 + rn if rn < 29 else
+                                (A.UC_ARM64_REG_X29 if rn == 29 else A.UC_ARM64_REG_X30))
+                if not (entry <= t < end) or t % 4:
+                    return None
+                targets.append(t)
+        except uc.UcError:
+            return None
+        return sorted(set(targets))
+
+    def computed_target(self, br_pc, entry):
+        rn = bits(self.word(br_pc), 5, 5)
+        a = br_pc - 4
+        while a >= entry and br_pc - a <= 4 * JT_WINDOW:
+            w = self.word(a)
+            if self.lift(a).kind != 'op':
+                return False
+            if (w & 31) == rn:
+                if (w & 0x1F000000) == 0x0B000000:
+                    return True
+                if (w & 0x9F000000) == 0x10000000:
+                    return True
+                return False
+            a -= 4
+        return False
+
+    def scan(self, entry, end):
+        labels, ext, tables = {entry}, set(), {}
+        terminated = False
+        for a in range(entry, end, 4):
+            ins = self.lift(a)
+            if ins.kind in ('b', 'bcond'):
+                t = ins.target
+                if entry <= t < end:
+                    labels.add(t)
+                elif self.in_text(t):
+                    ext.add(t)
+            elif ins.kind == 'bl':
+                if self.in_text(ins.target):
+                    ext.add(ins.target)
+            elif ins.kind == 'br':
+                jt = self.jump_table(a, entry, end)
+                if jt:
+                    tables[a] = jt
+                    labels.update(jt)
+                    self.stats['jumptables'] += 1
+                elif self.computed_target(a, entry):
+                    tables[a] = 'all'
+                    self.stats['br_all_labels'] += 1
+                else:
+                    self.stats['br_dispatch'] += 1
+            terminated = ins.kind in ('b', 'br', 'ret', 'trap')
+        if not terminated and end < self.hi:
+            ext.add(end)
+        return labels, ext, tables
+
+    def emit_function(self, entry, end, labels, tables, hle, part_funcs=None, inline_mode=False,
+                      allow_f32_fast=True, rtcache_targets=None, hot0_blr_mode=None):
+        """Emit C source for one function. If part_funcs is set, targets outside part_funcs use rt_dispatch."""
+        if entry in hle:
+            self._refs = set()
+            return [
+                f'void {fname(entry)}(Cpu *c) {{',
+                f'    {sanitize(hle[entry])}(c);',
+                '}',
+            ]
+        # Wave H Eng 7: Emit direct 3-load inline body for hot PLT stubs (e.g. f_320e5c0 GetTlsValue)
+        # so runtime callers via t*_call(c, 0x0320e5c0, ...) bypass GOT + rt_br + 2nd dispatch hop!
+        cb_ent = self.cold_bypass.get(entry) if entry in self.plt_info else None
+        if cb_ent is not None:
+            ck_e, _ = cb_ent
+            if ck_e == 'tls_get':
+                self._refs = set()
+                self.stats['cold_tls_get'] += 1
+                return [
+                    f'void {fname(entry)}(Cpu * __restrict c) {{',
+                    '    uint8_t * __restrict const mem = c->mem;',
+                    '    uint32_t _tp = le_ld32(mem + (uint32_t)c->tpidrro + 0x1f8u);',
+                    '    c->x[0] = le_ld64_off(mem, _tp + 0x80u + ((uint32_t)c->x[0] << 3));',
+                    '}',
+                ]
+            if ck_e == 'tls_set':
+                self._refs = set()
+                self.stats['cold_tls_set'] += 1
+                return [
+                    f'void {fname(entry)}(Cpu * __restrict c) {{',
+                    '    uint8_t * __restrict const mem = c->mem;',
+                    '    uint32_t _tp = le_ld32(mem + (uint32_t)c->tpidrro + 0x1f8u);',
+                    '    le_st64_off(mem, _tp + 0x80u + ((uint32_t)c->x[0] << 3), c->x[1]);',
+                    '}',
+                ]
+            if ck_e == 'sys_tick':
+                self._refs = set()
+                self.stats['cold_sys_tick'] += 1
+                return [
+                    f'void {fname(entry)}(Cpu *c) {{',
+                    '    c->x[0] = rt_ticks();',
+                    '}',
+                ]
+            if ck_e == 'core_num':
+                self._refs = set()
+                self.stats['cold_core_num'] += 1
+                return [
+                    f'void {fname(entry)}(Cpu *c) {{',
+                    '    c->x[0] = (uint64_t)rt_current_core(c);',
+                    '}',
+                ]
+        refs = set()
+
+        def direct_ok(t):
+            if not self.in_text(t):
+                return False
+            if t in NO_DIRECT_CALL:
+                return False
+            if part_funcs is not None and t not in part_funcs:
+                return False
+            return True
+
+        def ext_jump(t):
+            cb = self.cold_bypass.get(t)
+            if cb is not None:
+                ck, sym = cb
+                if ck == 'tls_get':
+                    self.stats['cold_tls_get'] += 1
+                    return '{ uint32_t _tp = LD32((uint32_t)c->tpidrro + 0x1f8u); c->x[0] = LD64(_tp + 0x80u + ((uint32_t)c->x[0] << 3)); return; }'
+                if ck == 'hk_tls_get':
+                    self.stats['cold_hk_tls_get'] += 1
+                    return '{ uint32_t _tp = LD32((uint32_t)c->tpidrro + 0x1f8u); uint32_t _ha = LD32(_tp + 0x80u + (LD32(0x4aa4094u) << 3)); c->x[0] = LD64(_ha + (((uint32_t)c->x[0] & 0xffffu) << 3)); return; }'
+                if ck == 'tls_set':
+                    self.stats['cold_tls_set'] += 1
+                    return '{ uint32_t _tp = LD32((uint32_t)c->tpidrro + 0x1f8u); ST64(_tp + 0x80u + ((uint32_t)c->x[0] << 3), c->x[1]); return; }'
+                if ck == 'sys_tick':
+                    self.stats['cold_sys_tick'] += 1
+                    return '{ c->x[0] = rt_ticks(); return; }'
+                if ck == 'core_num':
+                    self.stats['cold_core_num'] += 1
+                    return '{ c->x[0] = (uint64_t)rt_current_core(c); return; }'
+                if ck == 'noop_ret':
+                    self.stats['cold_noop_ret'] += 1
+                    return 'return;'
+                if ck == 'add_x0_24':
+                    self.stats['cold_add_x0_24'] += 1
+                    return '{ c->x[0] = (uint64_t)(c->x[0] + 0x24ull); return; }'
+                if ck == 'u8_lt8':
+                    self.stats['cold_u8_lt8'] += 1
+                    return '{ c->x[0] = (uint64_t)(LD8((uint32_t)c->x[0]) < 8u); return; }'
+                if ck == 'u16_ne_glob_42d2598':
+                    self.stats['cold_u16_ne_glob_42d2598'] += 1
+                    return '{ c->x[0] = (uint64_t)(LD16((uint32_t)c->x[0]) != LD16((uint32_t)LD64(0x42d2598u))); return; }'
+                if ck == 'u32_eq5':
+                    self.stats['cold_u32_eq5'] += 1
+                    return '{ c->x[0] = (uint64_t)(LD32((uint32_t)c->x[0]) == 5u); return; }'
+                if ck == 'safe_str_term':
+                    self.stats['cold_safe_str_term'] += 1
+                    return '{ uint32_t _s = (uint32_t)c->x[0]; ST8(LD32(_s + 8u) + LD32(_s + 0x10u) - 1u, 0u); return; }'
+                if ck == 'libc':
+                    self.stats[f'cold_libc_{sym}'] += 1
+                    return f'TAIL_CALL(hle_{sym}(c));'
+                if ck == 'fast_math':
+                    self.stats[f'cold_math_{sym}'] += 1
+                    return f'TAIL_CALL(rt_fast_{sym}(c));'
+                if ck == 'sead_cs':
+                    self.stats[f'cold_sead_cs_{sym}'] += 1
+                    return f'TAIL_CALL(rt_sead_cs_{sym}(c));'
+            dt = self.sdk_fontll_plt_direct.get(t)
+            if dt is not None and direct_ok(dt):
+                t = dt
+            if not direct_ok(t):
+                if rtcache_targets is not None and _is_rtcache_target(t):
+                    rtcache_targets.add(t)
+                    self.stats['hot0_tc_tails'] += 1
+                    return f'TAIL_CALL(_tc_{t:08x}(c));'
+                if t < 0x100000000:
+                    return f'TAIL_CALL(rt_tail(c, 0x{t:x}u));'
+                return f'c->pc = {hx(t)}; TAIL_CALL(rt_dispatch(c));'
+            refs.add(t)
+            return f'TAIL_CALL({fname(t)}(c));'
+
+        all_labels = any(v == 'all' for v in tables.values())
+        labels = set(range(entry, end, 4)) if all_labels else set(labels)
+
+        nins = (end - entry) // 4
+        has_setjmp = bool(self.setjmp) and any(
+            self.lift(a).kind == 'bl' and self.lift(a).target in self.setjmp
+            for a in range(entry, end, 4)
+        )
+        split_lim = 2500 if (inline_mode and not all_labels) else 1200
+        if not has_setjmp and (len(labels) > 280 or nins > split_lim):
+            out = self._emit_split_function(entry, end, labels, tables, all_labels, direct_ok, ext_jump, refs,
+                                            inline_mode=inline_mode, rtcache_targets=rtcache_targets,
+                                            hot0_blr_mode=hot0_blr_mode)
+            self._refs = refs
+            return out
+
+        def jump(t):
+            if entry <= t < end:
+                return f'goto L_{t:x};'
+            return ext_jump(t)
+
+        if inline_mode:
+            out = self._emit_hot_turbo_function(entry, end, labels, tables, all_labels, direct_ok,
+                                                jump, ext_jump, refs, allow_f32_fast=allow_f32_fast,
+                                                rtcache_targets=rtcache_targets, hot0_blr_mode=hot0_blr_mode)
+            self._refs = refs
+            return out
+
+        out = [f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});']
+        if entry in HOOKS:
+            out.append(f'    if (rt_hook(c, {hx(entry)})) return;')
+        disp_jump = 'goto L_dispatch;' if all_labels else 'TAIL_CALL(rt_dispatch(c));'
+        last = self._emit_range(entry, end, labels, tables, all_labels, direct_ok, jump, disp_jump,
+                                refs, out, split_large_jt=False, disp_fn=None, inline_mode=inline_mode)
+        if last not in ('b', 'br', 'ret', 'trap'):
+            out.append('    ' + jump(end) if end < self.hi else f'    rt_udf(c, {hx(end)});')
+        if all_labels:
+            out.append('L_dispatch:')
+            cases = ' '.join(f'case 0x{t:x}u: goto L_{t:x};' for t in range(entry, end, 4))
+            out.append(f'    if (!(c->pc >> 32)) switch ((uint32_t)c->pc) {{ {cases} default: break; }}')
+            out.append('    TAIL_CALL(rt_dispatch(c));')
+        out.append('}')
+        self._refs = refs
+        return out
+
+    # ------------------------------------------------------------ Wave 2 Turbo Hot Function Compiler
+
+    @staticmethod
+    def _gpr_rw_from_code(code):
+        """Extract exact (reads, writes) GPR sets (ints 0..30 and 'sp') from a lifted C statement."""
+        reads, writes = set(), set()
+        # Strip outer braces and split sequential sub-statements
+        s = code.strip()
+        if s.startswith('{') and s.endswith('}'):
+            s = s[1:-1]
+        for sub in s.split(';'):
+            sub = sub.strip()
+            if not sub:
+                continue
+            m_asg = re.match(r'^(c->x\[(\d+)\]|c->sp)\s*=(?!=)\s*(.*)$', sub)
+            if m_asg:
+                rhs = m_asg.group(3)
+                for rm in re.finditer(r'c->x\[(\d+)\]', rhs):
+                    r = int(rm.group(1))
+                    if r not in writes:
+                        reads.add(r)
+                if 'c->sp' in rhs and 'sp' not in writes:
+                    reads.add('sp')
+                dst = 'sp' if m_asg.group(1) == 'c->sp' else int(m_asg.group(2))
+                writes.add(dst)
+            else:
+                for rm in re.finditer(r'c->x\[(\d+)\]', sub):
+                    r = int(rm.group(1))
+                    if r not in writes:
+                        reads.add(r)
+                if 'c->sp' in sub and 'sp' not in writes:
+                    reads.add('sp')
+        return reads, writes
+
+    @staticmethod
+    def _check_code_gpr_64(code, needs_64):
+        """Mark any GPR r (0..30) in needs_64 if `code` reads bits 63:32 of c->x[r]
+        or writes a value to c->x[r] that is NOT proven 32-bit zero-extending."""
+        s = code.strip()
+        if s.startswith('{') and s.endswith('}'):
+            s = s[1:-1]
+        is_ldp32 = '(uint64_t)HLD32(' in s
+        is_wb32 = ('(uint64_t)HLD32(' in s or '(uint64_t)HLD16(' in s or
+                   '(uint64_t)HLD8(' in s or '(uint64_t)(uint32_t)(' in s)
+
+        def check_reads(expr):
+            for rm in re.finditer(r'c->x\[(\d+)\]', expr):
+                k = int(rm.group(1))
+                if k in needs_64:
+                    continue
+                before = expr[:rm.start()]
+                after = expr[rm.end():]
+                if _RE_CAST32_PREFIX.search(before):
+                    continue
+                # `(uint32_t)(c->x[k] + ...)` only depends on bits 31:0 of c->x[k]
+                if _RE_CAST32_ADD_LHS.search(before) and re.match(r'^\s*[+-]\s*', after):
+                    continue
+                m_tbz = _RE_TBZ_SHIFT.match(after)
+                if m_tbz and int(m_tbz.group(1)) < 32:
+                    continue
+                m_and = _RE_AND_MASK32.match(after)
+                if m_and and int(m_and.group(1), 16) < 0x100000000:
+                    continue
+                needs_64.add(k)
+
+        for sub in s.split(';'):
+            sub = sub.strip()
+            if not sub:
+                continue
+            m_asg = re.match(r'^(c->x\[(\d+)\]|c->sp)\s*=(?!=)\s*(.*)$', sub)
+            if m_asg:
+                rhs = m_asg.group(3).strip()
+                check_reads(rhs)
+                if m_asg.group(1) != 'c->sp':
+                    r = int(m_asg.group(2))
+                    if r not in needs_64:
+                        m_lit = _RE_LIT64_CONST.match(rhs)
+                        m_and32 = _RE_AND64_U32_RHS.match(rhs)
+                        ok32 = (
+                            rhs.startswith('(uint32_t)(') or
+                            rhs.startswith('(uint64_t)HLD32(') or
+                            rhs.startswith('(uint64_t)HLD16(') or
+                            rhs.startswith('(uint64_t)HLD8(') or
+                            rhs.startswith('(uint64_t)(uint32_t)') or
+                            (m_lit is not None and int(m_lit.group(1), 16) < 0x100000000) or
+                            (m_and32 is not None and int(m_and32.group(1), 16) < 0x100000000) or
+                            (rhs in ('v0_', 'v1_') and is_ldp32) or
+                            (rhs == 'v_' and is_wb32)
+                        )
+                        if not ok32:
+                            needs_64.add(r)
+            else:
+                check_reads(sub)
+
+    @staticmethod
+    def _rewrite_gprs(code, promoted, narrow_u32=(), sp_narrow=False):
+        """Replace c->x[r] -> _w{r}/_x{r} and c->sp -> _sp32/_sp for all promoted GPRs."""
+        if not promoted:
+            return code
+        if narrow_u32:
+            s_strip = code.strip()
+            m_ld = _RE_LD64_SIMPLE.match(s_strip)
+            if m_ld:
+                rd = int(m_ld.group(1))
+                if rd in narrow_u32:
+                    code = f'_w{rd} = HLD32({m_ld.group(2)});'
+            else:
+                m_add = _RE_ADD64_IMM.match(s_strip)
+                if m_add:
+                    rd = int(m_add.group(1))
+                    if rd in narrow_u32:
+                        imm_v = int(m_add.group(4), 16)
+                        if imm_v < 0x100000000:
+                            if m_add.group(2) == 'c->sp':
+                                if sp_narrow:
+                                    code = f'_w{rd} = _sp32 + 0x{imm_v:x}u;' if imm_v else f'_w{rd} = _sp32;'
+                            else:
+                                rn = int(m_add.group(3))
+                                if rn in narrow_u32:
+                                    code = f'_w{rd} = _w{rn} + 0x{imm_v:x}u;' if imm_v else f'_w{rd} = _w{rn};'
+                else:
+                    m_mov = _RE_MOV64_REG.match(s_strip)
+                    if m_mov:
+                        rd, rn = int(m_mov.group(1)), int(m_mov.group(2))
+                        if rd in narrow_u32:
+                            if rn in narrow_u32:
+                                code = f'_w{rd} = _w{rn};'
+                            else:
+                                code = f'_w{rd} = (uint32_t)c->x[{rn}];'
+                    else:
+                        m_addr = _RE_ADD64_REG.match(s_strip)
+                        if m_addr:
+                            rd, rn, rm = int(m_addr.group(1)), int(m_addr.group(2)), int(m_addr.group(3))
+                            if rd in narrow_u32 and rn in narrow_u32 and rm in narrow_u32:
+                                code = f'_w{rd} = _w{rn} + _w{rm};'
+                        else:
+                            m_lit = _RE_LIT64_ASG.match(s_strip)
+                            if m_lit:
+                                rd = int(m_lit.group(1))
+                                val = int(m_lit.group(2), 16)
+                                if rd in narrow_u32 and val < 0x100000000:
+                                    code = f'_w{rd} = 0x{val:x}u;'
+                            else:
+                                m_lda = _RE_TURBO_LDA.match(s_strip)
+                                if m_lda:
+                                    rd = int(m_lda.group(1))
+                                    if rd in narrow_u32:
+                                        code = f'_w{rd} = (uint32_t)turbo_lda{m_lda.group(2)}_m(mem, {m_lda.group(3)});'
+        if 'sp' in promoted and 'c->sp' in code:
+            if sp_narrow:
+                m_self = _RE_SP_ADD_SELF.match(code.strip())
+                if m_self:
+                    imm32 = int(m_self.group(2), 16) & 0xFFFFFFFF
+                    code = f'_sp32 = _sp32 {m_self.group(1)} 0x{imm32:x}u;'
+                else:
+                    if 'uint64_t b_ = c->sp; uint64_t nb_' in code:
+                        code = _RE_SP_PAIR_WB.sub(
+                            lambda m: f'uint32_t b_ = _sp32; uint32_t nb_ = b_ + 0x{int(m.group(1), 16) & 0xFFFFFFFF:x}u; uint32_t ea_ = {m.group(2)};',
+                            code,
+                        )
+                        code = code.replace('c->sp = nb_;', '_sp32 = nb_;')
+                    elif 'uint64_t b_ = c->sp; uint64_t ea_ = b_ + 0x' in code:
+                        code = _RE_SP_SINGLE_PRE.sub(
+                            lambda m: f'uint32_t b_ = _sp32; uint32_t ea_ = b_ + 0x{int(m.group(1), 16) & 0xFFFFFFFF:x}u;',
+                            code,
+                        )
+                        code = code.replace('c->sp = ea_;', '_sp32 = ea_;')
+                    elif 'uint64_t b_ = c->sp; uint64_t ea_ = b_;' in code:
+                        code = _RE_SP_SINGLE_POST.sub('uint32_t b_ = _sp32; uint32_t ea_ = b_;', code)
+                        code = _RE_SP_POST_WB.sub(
+                            lambda m: f'_sp32 = b_ + 0x{int(m.group(1), 16) & 0xFFFFFFFF:x}u;',
+                            code,
+                        )
+                    if '(uint64_t)(c->sp ' in code:
+                        code = _RE_SP_ADD_EXPR.sub(
+                            lambda m: f'(uint64_t)(uint32_t)(_sp32 {m.group(1)} 0x{int(m.group(2), 16) & 0xFFFFFFFF:x}u)',
+                            code,
+                        )
+                    code = re.sub(r'c->sp\b', '_sp32', code)
+            else:
+                code = re.sub(r'c->sp\b', '_sp', code)
+        if 'c->x[' in code:
+            code = re.sub(
+                r'c->x\[(\d+)\]',
+                lambda m: (f'_w{m.group(1)}' if int(m.group(1)) in narrow_u32 else f'_x{m.group(1)}')
+                          if int(m.group(1)) in promoted else m.group(0),
+                code,
+            )
+        return code
+
+    @staticmethod
+    def _decode_fast_bitfield(w):
+        """Decode UBFM/SBFM into clean, 100% bit-exact native C expressions (eliminating ROR64/mask/sign-bit bloat)."""
+        op0 = bits(w, 25, 4)
+        if (op0 & 0b1110) != 0b1000 or bits(w, 23, 3) != 6:
+            return None
+        sf, opc, N = bits(w, 31, 1), bits(w, 29, 2), bits(w, 22, 1)
+        if N != sf or opc not in (0, 2):
+            return None
+        immr, imms, rn, rd = bits(w, 16, 6), bits(w, 10, 6), bits(w, 5, 5), bits(w, 0, 5)
+        size = 64 if sf else 32
+        if not sf and (immr >= 32 or imms >= 32):
+            return None
+        if rd == 31:
+            return {'rd': 31, 'rn': rn, 'rn_needs_64': False, 'rd_needs_64': False, 'emit': lambda gv, nu: '(void)0;'}
+
+        if opc == 2:  # UBFM
+            if imms == size - 1:  # LSR #immr
+                rn_n64 = bool(sf)
+                rd_n64 = bool(sf and immr < 32)
+                def _emit_lsr(gv, nu, _sf=sf, _rd=rd, _rn=rn, _immr=immr):
+                    dst = gv(_rd)
+                    src = ('0ull' if _rn == 31 else gv(_rn)) if _sf else ('0u' if _rn == 31 else f'(uint32_t){gv(_rn)}')
+                    val = src if _immr == 0 else f'({src} >> {_immr})'
+                    if _sf and _rd not in nu:
+                        return f'{dst} = (uint64_t){val};'
+                    return f'{dst} = (uint32_t){val};'
+                return {'rd': rd, 'rn': rn, 'rn_needs_64': rn_n64, 'rd_needs_64': rd_n64, 'emit': _emit_lsr}
+            if imms + 1 == immr:  # LSL #(size - immr)
+                sh = size - immr
+                rn_n64 = bool(sf)
+                rd_n64 = bool(sf)
+                def _emit_lsl(gv, nu, _sf=sf, _rd=rd, _rn=rn, _sh=sh):
+                    dst = gv(_rd)
+                    src = ('0ull' if _rn == 31 else gv(_rn)) if _sf else ('0u' if _rn == 31 else f'(uint32_t){gv(_rn)}')
+                    cast = '(uint64_t)' if _sf else '(uint32_t)'
+                    return f'{dst} = {cast}({src} << {_sh});'
+                return {'rd': rd, 'rn': rn, 'rn_needs_64': rn_n64, 'rd_needs_64': rd_n64, 'emit': _emit_lsl}
+            if imms >= immr:  # UBFX #immr, #(imms - immr + 1)
+                width = imms - immr + 1
+                rn_n64 = bool(sf and imms >= 32)
+                rd_n64 = bool(sf and width > 32)
+                def _emit_ubfx(gv, nu, _sf=sf, _rd=rd, _rn=rn, _immr=immr, _imms=imms, _w=width):
+                    dst = gv(_rd)
+                    use32 = (not _sf) or (_imms < 32)
+                    src = ('0u' if _rn == 31 else f'(uint32_t){gv(_rn)}') if use32 else ('0ull' if _rn == 31 else gv(_rn))
+                    if _immr == 0 and _w == 8:
+                        expr = f'(uint32_t)(uint8_t){src}'
+                    elif _immr == 0 and _w == 16:
+                        expr = f'(uint32_t)(uint16_t){src}'
+                    elif _immr == 0 and _w == 32:
+                        expr = f'(uint32_t){src}'
+                    else:
+                        shifted = src if _immr == 0 else f'({src} >> {_immr})'
+                        mask = (1 << _w) - 1
+                        mlit = f'0x{mask:x}u' if use32 else hx(mask)
+                        expr = f'({shifted} & {mlit})'
+                    if _sf and _rd not in nu:
+                        return f'{dst} = (uint64_t){expr};'
+                    return f'{dst} = (uint32_t){expr};'
+                return {'rd': rd, 'rn': rn, 'rn_needs_64': rn_n64, 'rd_needs_64': rd_n64, 'emit': _emit_ubfx}
+            # UBFIZ #(size - immr), #(imms + 1)
+            sh = size - immr
+            width = imms + 1
+            rn_n64 = bool(sf and imms >= 32)
+            rd_n64 = bool(sf and (sh + width) > 32)
+            def _emit_ubfiz(gv, nu, _sf=sf, _rd=rd, _rn=rn, _sh=sh, _imms=imms, _w=width, _rd64=rd_n64):
+                dst = gv(_rd)
+                mask = (1 << _w) - 1
+                if not _sf or not _rd64:
+                    src = '0u' if _rn == 31 else f'(uint32_t){gv(_rn)}'
+                    expr = f'(({src} & 0x{mask:x}u) << {_sh})'
+                    return f'{dst} = {"(uint64_t)" if (_sf and _rd not in nu) else "(uint32_t)"}{expr};'
+                src = '0ull' if _rn == 31 else (f'(uint64_t)(uint32_t){gv(_rn)}' if _imms < 32 else gv(_rn))
+                return f'{dst} = (uint64_t)(({src} & {hx(mask)}) << {_sh});'
+            return {'rd': rd, 'rn': rn, 'rn_needs_64': rn_n64, 'rd_needs_64': rd_n64, 'emit': _emit_ubfiz}
+
+        # opc == 0: SBFM
+        if imms == size - 1:  # ASR #immr
+            rn_n64 = bool(sf)
+            rd_n64 = bool(sf)
+            def _emit_asr(gv, nu, _sf=sf, _rd=rd, _rn=rn, _immr=immr):
+                dst = gv(_rd)
+                if _sf:
+                    src = '0ull' if _rn == 31 else gv(_rn)
+                    return f'{dst} = (uint64_t)((int64_t){src} >> {_immr});'
+                src = '0u' if _rn == 31 else f'(uint32_t){gv(_rn)}'
+                return f'{dst} = (uint32_t)((int32_t){src} >> {_immr});'
+            return {'rd': rd, 'rn': rn, 'rn_needs_64': rn_n64, 'rd_needs_64': rd_n64, 'emit': _emit_asr}
+        if immr == 0 and imms in (7, 15, 31) and (sf or imms < 31):  # SXTB / SXTH / SXTW
+            stype = {7: 'int8_t', 15: 'int16_t', 31: 'int32_t'}[imms]
+            rn_n64 = False
+            rd_n64 = bool(sf)
+            def _emit_sxt(gv, nu, _sf=sf, _rd=rd, _rn=rn, _st=stype):
+                dst = gv(_rd)
+                src = '0u' if _rn == 31 else f'(uint32_t){gv(_rn)}'
+                if _sf:
+                    return f'{dst} = (uint64_t)(int64_t)({_st}){src};'
+                return f'{dst} = (uint32_t)(int32_t)({_st}){src};'
+            return {'rd': rd, 'rn': rn, 'rn_needs_64': rn_n64, 'rd_needs_64': rd_n64, 'emit': _emit_sxt}
+        if imms >= immr:  # SBFX #immr, #(imms - immr + 1)
+            rn_n64 = bool(sf and imms >= 32)
+            rd_n64 = bool(sf)
+            def _emit_sbfx(gv, nu, _sf=sf, _rd=rd, _rn=rn, _immr=immr, _imms=imms):
+                dst = gv(_rd)
+                if not _sf:
+                    src = '0u' if _rn == 31 else f'(uint32_t){gv(_rn)}'
+                    shl = 31 - _imms
+                    shr = 32 - (_imms - _immr + 1)
+                    s_in = f'({src} << {shl})' if shl else src
+                    return f'{dst} = (uint32_t)((int32_t){s_in} >> {shr});'
+                if _imms < 32:
+                    src = '0u' if _rn == 31 else f'(uint32_t){gv(_rn)}'
+                    shl = 31 - _imms
+                    shr = 32 - (_imms - _immr + 1)
+                    s_in = f'({src} << {shl})' if shl else src
+                    return f'{dst} = (uint64_t)(int64_t)((int32_t){s_in} >> {shr});'
+                src = '0ull' if _rn == 31 else gv(_rn)
+                shl = 63 - _imms
+                shr = 64 - (_imms - _immr + 1)
+                s_in = f'({src} << {shl})' if shl else src
+                return f'{dst} = (uint64_t)((int64_t){s_in} >> {shr});'
+            return {'rd': rd, 'rn': rn, 'rn_needs_64': rn_n64, 'rd_needs_64': rd_n64, 'emit': _emit_sbfx}
+        # SBFIZ #(size - immr), #(imms + 1)
+        sh_out = size - immr
+        rn_n64 = bool(sf and imms >= 32)
+        rd_n64 = bool(sf)
+        def _emit_sbfiz(gv, nu, _sf=sf, _rd=rd, _rn=rn, _imms=imms, _sho=sh_out):
+            dst = gv(_rd)
+            if not _sf:
+                src = '0u' if _rn == 31 else f'(uint32_t){gv(_rn)}'
+                sh = 31 - _imms
+                se = f'((int32_t)({src} << {sh}) >> {sh})' if sh else f'(int32_t){src}'
+                return f'{dst} = (uint32_t)((uint32_t){se} << {_sho});'
+            if _imms < 32:
+                src = '0u' if _rn == 31 else f'(uint32_t){gv(_rn)}'
+                sh = 31 - _imms
+                se = f'((int32_t)({src} << {sh}) >> {sh})' if sh else f'(int32_t){src}'
+                return f'{dst} = (uint64_t)((uint64_t)(int64_t){se} << {_sho});'
+            src = '0ull' if _rn == 31 else gv(_rn)
+            sh = 63 - _imms
+            se = f'((int64_t)({src} << {sh}) >> {sh})' if sh else f'(int64_t){src}'
+            return f'{dst} = (uint64_t)((uint64_t){se} << {_sho});'
+        return {'rd': rd, 'rn': rn, 'rn_needs_64': rn_n64, 'rd_needs_64': rd_n64, 'emit': _emit_sbfiz}
+
+    @staticmethod
+    def _decode_stp_ldp64(w):
+        """Decode 64-bit GPR STP/LDP (opc==2, mode in {1,2,3}) for contiguous stepping chain fusion."""
+        if (bits(w, 25, 4) & 0b0101) != 0b0100 or bits(w, 26, 1) != 0 or bits(w, 27, 3) != 0b101:
+            return None
+        opc, mode, L = bits(w, 30, 2), bits(w, 23, 2), bits(w, 22, 1)
+        if opc != 2 or mode not in (1, 2, 3):
+            return None
+        return {
+            'L': L, 'mode': mode, 'off': sext(bits(w, 15, 7), 7) << 3,
+            'rt': bits(w, 0, 5), 'rt2': bits(w, 10, 5), 'rn': bits(w, 5, 5),
+        }
+
+    @staticmethod
+    def _decode_flag_producer(w):
+        """Decode fusable NZCV producer instruction. Returns dict or None."""
+        # 1. SUBS / ADDS immediate
+        if (w & 0x3F800000) == 0x31000000:
+            sf, opc, sh = bits(w, 31, 1), bits(w, 30, 1), bits(w, 22, 1)
+            rd, rn = bits(w, 0, 5), bits(w, 5, 5)
+            imm = bits(w, 10, 12) << (12 if sh else 0)
+            a = ('c->sp' if rn == 31 else f'c->x[{rn}]') if sf else ('(uint32_t)c->sp' if rn == 31 else f'(uint32_t)c->x[{rn}]')
+            b = hx(imm) if sf else f'0x{imm:x}u'
+            return {'kind': 'subs' if opc else 'adds', 'sf': sf, 'rd': rd, 'a': a, 'b': b}
+        # 2. ANDS immediate
+        if (w & 0x7F800000) == 0x72000000:
+            sf, N = bits(w, 31, 1), bits(w, 22, 1)
+            if not sf and N:
+                return None
+            try:
+                imm, _ = decode_bit_masks(N, bits(w, 10, 6), bits(w, 16, 6), 64 if sf else 32, True)
+            except Unsupported:
+                return None
+            rd, rn = bits(w, 0, 5), bits(w, 5, 5)
+            a = ('0ull' if rn == 31 else f'c->x[{rn}]') if sf else ('0u' if rn == 31 else f'(uint32_t)c->x[{rn}]')
+            b = hx(imm) if sf else f'0x{imm:x}u'
+            return {'kind': 'ands', 'sf': sf, 'rd': rd, 'a': a, 'b': b, 'inv_b': False}
+        # 3. SUBS / ADDS shifted or extended reg
+        if (w & 0x3F000000) == 0x2B000000:
+            sf, opc = bits(w, 31, 1), bits(w, 30, 1)
+            rd, rn, rm = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5)
+            if bits(w, 21, 1) == 0:
+                sh, amt = bits(w, 22, 2), bits(w, 10, 6)
+                if sh == 3 or (not sf and amt >= 32):
+                    return None
+                a = ('0ull' if rn == 31 else f'c->x[{rn}]') if sf else ('0u' if rn == 31 else f'(uint32_t)c->x[{rn}]')
+                rm_e = ('0ull' if rm == 31 else f'c->x[{rm}]') if sf else ('0u' if rm == 31 else f'(uint32_t)c->x[{rm}]')
+                b = shift_expr(sf, rm_e, sh, amt)
+            else:
+                if bits(w, 22, 2):
+                    return None
+                option, amt = bits(w, 13, 3), bits(w, 10, 3)
+                a = ('c->sp' if rn == 31 else f'c->x[{rn}]') if sf else ('(uint32_t)c->sp' if rn == 31 else f'(uint32_t)c->x[{rn}]')
+                b = extend_expr(rm, option, amt)
+                if not sf:
+                    b = f'(uint32_t)({b})'
+            return {'kind': 'subs' if opc else 'adds', 'sf': sf, 'rd': rd, 'a': a, 'b': b}
+        # 4. ANDS / BICS shifted reg
+        if (w & 0x7F000000) == 0x6A000000:
+            sf, sh, N, amt = bits(w, 31, 1), bits(w, 22, 2), bits(w, 21, 1), bits(w, 10, 6)
+            if not sf and amt >= 32:
+                return None
+            rd, rn, rm = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5)
+            a = ('0ull' if rn == 31 else f'c->x[{rn}]') if sf else ('0u' if rn == 31 else f'(uint32_t)c->x[{rn}]')
+            rm_e = ('0ull' if rm == 31 else f'c->x[{rm}]') if sf else ('0u' if rm == 31 else f'(uint32_t)c->x[{rm}]')
+            b = shift_expr(sf, rm_e, sh, amt)
+            return {'kind': 'ands', 'sf': sf, 'rd': rd, 'a': a, 'b': b, 'inv_b': bool(N)}
+        # 5. FCMP single (t == 0)
+        if (w & 0xFFE0FC07) == 0x1E202000:
+            return {'kind': 'fcmp_s', 'rn': bits(w, 5, 5), 'rm': bits(w, 16, 5), 'zero': bits(w, 3, 1)}
+        return None
+
+    @staticmethod
+    def _decode_flag_consumer(w, pc):
+        """Decode fusable NZCV consumer instruction (B.cond, CSEL/CSINC/CSINV/CSNEG, FCSEL)."""
+        if (w & 0xFF000010) == 0x54000000:
+            cond = bits(w, 0, 4)
+            if cond < 14:
+                return {'kind': 'bcond', 'cond': cond, 'target': pc + sext(bits(w, 5, 19), 19) * 4}
+        if (w & 0x3FE00800) == 0x1A800000:
+            cond = bits(w, 12, 4)
+            if cond < 14:
+                return {
+                    'kind': 'csel', 'cond': cond,
+                    'sf': bits(w, 31, 1), 'op': bits(w, 30, 1), 'o2': bits(w, 10, 2),
+                    'rd': bits(w, 0, 5), 'rn': bits(w, 5, 5), 'rm': bits(w, 16, 5),
+                }
+        if (w & 0xFF200C00) == 0x1E200C00:
+            t = bits(w, 22, 2)
+            cond = bits(w, 12, 4)
+            if t in (0, 1) and cond < 14:
+                return {
+                    'kind': 'fcsel', 'cond': cond, 't': t,
+                    'rd': bits(w, 0, 5), 'rn': bits(w, 5, 5), 'rm': bits(w, 16, 5),
+                }
+        return None
+
+    def _nzcv_rw(self, w, kind, target=None):
+        """Return (reads_nzcv, writes_nzcv) for exact backward NZCV liveness."""
+        if kind == 'ret':
+            return False, True
+        if kind == 'blr':
+            return False, True
+        if kind == 'bl':
+            if target in self.nzcv_in_targets:
+                return True, True
+            return False, True
+        if kind in ('br', 'trap'):
+            return True, False
+        # Producers / writers
+        if (w & 0x3F800000) == 0x31000000:  # ADDS/SUBS imm
+            return False, True
+        if (w & 0x7F800000) == 0x72000000:  # ANDS imm
+            return False, True
+        if (w & 0x3F000000) == 0x2B000000:  # ADDS/SUBS reg
+            return False, True
+        if (w & 0x7F000000) == 0x6A000000:  # ANDS/BICS reg
+            return False, True
+        if (w & 0xFF20FC07) == 0x1E202000:  # FCMP s/d
+            return False, True
+        if (w & 0xFFFFFFE0) == 0xD51B4200:  # MSR NZCV
+            return False, True
+        if (w & 0xFFFFFFE0) == 0xD53B4200:  # MRS NZCV
+            return True, False
+        if (w & 0x3FE0FC00) == 0x3A000000:  # ADCS/SBCS (reads C, writes NZCV)
+            return True, True
+        if (w & 0x3FE0FC00) == 0x1A000000:  # ADC/SBC (reads C)
+            return True, False
+        if (w & 0x3FE00410) == 0x3A400000:  # CCMP/CCMN reg & imm (reads cond, writes NZCV)
+            return True, True
+        if (w & 0xFF200C00) == 0x1E200400:  # FCCMP s/d (reads cond, writes NZCV)
+            return True, True
+        if (w & 0xFF000010) == 0x54000000 and bits(w, 0, 4) < 14:  # B.cond
+            return True, False
+        if (w & 0x3FE00800) == 0x1A800000 and bits(w, 12, 4) < 14:  # CSEL*
+            return True, False
+        if (w & 0xFF200C00) == 0x1E200C00 and bits(w, 12, 4) < 14:  # FCSEL
+            return True, False
+        if (w & 0xFFE0001F) == 0xD4000001:  # SVC
+            return True, False
+        return False, False
+
+    @staticmethod
+    def _fused_cond_expr(prod, cond, a_expr, b_expr, r_expr=None):
+        """Build exact C boolean expression for (prod, cond), or None if not fusable."""
+        pk = prod['kind']
+        if pk == 'fcmp_s':
+            # Exact AArch64 FCMP condition mapping with NaN (unordered => C=1,V=1,N=0,Z=0)
+            return {
+                0:  f'({a_expr} == {b_expr})',                                  # EQ: Z
+                1:  f'({a_expr} != {b_expr})',                                  # NE: !Z (True on NaN)
+                2:  f'(!({a_expr} < {b_expr}))',                                # CS: C (==, >, NaN)
+                3:  f'({a_expr} < {b_expr})',                                   # CC: !C (< only)
+                4:  f'({a_expr} < {b_expr})',                                   # MI: N (< only)
+                5:  f'(!({a_expr} < {b_expr}))',                                # PL: !N (==, >, NaN)
+                6:  f'(({a_expr} != {a_expr}) || ({b_expr} != {b_expr}))',      # VS: V (unordered)
+                7:  f'(({a_expr} == {a_expr}) && ({b_expr} == {b_expr}))',      # VC: !V (ordered)
+                8:  f'(!({a_expr} <= {b_expr}))',                               # HI: C&&!Z (>, NaN)
+                9:  f'({a_expr} <= {b_expr})',                                  # LS: !C||Z (<= only)
+                10: f'({a_expr} >= {b_expr})',                                  # GE: N==V (>= only)
+                11: f'(!({a_expr} >= {b_expr}))',                               # LT: N!=V (<, NaN)
+                12: f'({a_expr} > {b_expr})',                                   # GT: !Z&&N==V (> only)
+                13: f'(!({a_expr} > {b_expr}))',                                # LE: Z||N!=V (<=, NaN)
+            }.get(cond)
+        sz = 64 if prod['sf'] else 32
+        st = f'int{sz}_t'
+        ut = f'uint{sz}_t'
+        z = '0ull' if prod['sf'] else '0u'
+        if pk == 'subs':
+            if cond in (6, 7):  # VS/VC rare; keep helper
+                return None
+            return {
+                0:  f'({a_expr} == {b_expr})',
+                1:  f'({a_expr} != {b_expr})',
+                2:  f'({a_expr} >= {b_expr})',
+                3:  f'({a_expr} < {b_expr})',
+                4:  f'(({st})({r_expr if r_expr else f"({ut})({a_expr} - {b_expr})"}) < 0)',
+                5:  f'(({st})({r_expr if r_expr else f"({ut})({a_expr} - {b_expr})"}) >= 0)',
+                8:  f'({a_expr} > {b_expr})',
+                9:  f'({a_expr} <= {b_expr})',
+                10: f'(({st}){a_expr} >= ({st}){b_expr})',
+                11: f'(({st}){a_expr} < ({st}){b_expr})',
+                12: f'(({st}){a_expr} > ({st}){b_expr})',
+                13: f'(({st}){a_expr} <= ({st}){b_expr})',
+            }.get(cond)
+        if pk == 'adds':
+            if cond in (6, 7, 10, 11, 12, 13):  # signed overflow/signed cmp on ADDS: keep helper
+                return None
+            re_ = r_expr if r_expr else f'({ut})({a_expr} + {b_expr})'
+            return {
+                0: f'({re_} == {z})',
+                1: f'({re_} != {z})',
+                2: f'({re_} < {a_expr})',
+                3: f'({re_} >= {a_expr})',
+                4: f'(({st}){re_} < 0)',
+                5: f'(({st}){re_} >= 0)',
+                8: f'({re_} < {a_expr} && {re_} != {z})',
+                9: f'(!({re_} < {a_expr} && {re_} != {z}))',
+            }.get(cond)
+        if pk == 'ands':
+            if cond in (2, 3, 6, 7, 8, 9):
+                return None
+            re_ = r_expr if r_expr else f'({ut})({a_expr} & {b_expr})'
+            return {
+                0:  f'({re_} == {z})',
+                1:  f'({re_} != {z})',
+                4:  f'(({st}){re_} < 0)',
+                5:  f'(({st}){re_} >= 0)',
+                10: f'(({st}){re_} >= 0)',
+                11: f'(({st}){re_} < 0)',
+                12: f'(({st}){re_} > 0)',
+                13: f'(({st}){re_} <= 0)',
+            }.get(cond)
+        return None
+
+    @staticmethod
+    def _decode_scalar_f32(w, pc):
+        """Decode pure scalar f32 instruction for native-BE `float _s0.._s31` promotion.
+        Returns a descriptor dict or None (meaning canonical / non-scalar-f32).
+        """
+        op0 = bits(w, 25, 4)
+        # 1. FP/SIMD loads & stores
+        if (op0 & 0b0101) == 0b0100 and bits(w, 26, 1) == 1:
+            rt = bits(w, 0, 5)
+            # Literal LDR St (scale 2: opc == 0)
+            if bits(w, 27, 3) == 0b011 and bits(w, 24, 2) == 0:
+                opc = bits(w, 30, 2)
+                if opc == 0:
+                    addr = (pc + sext(bits(w, 5, 19), 19) * 4) & 0xFFFFFFFF
+                    return {'op': 'f32_ld_lit', 'rt': rt, 'addr': addr, 's_read': (), 's_write': (rt,)}
+                return {'op': 'canon_v_w', 'v_write': (rt,)}
+            # Pair LDP/STP St/Dt/Qt
+            if bits(w, 27, 3) == 0b101:
+                opc, mode, L = bits(w, 30, 2), bits(w, 23, 2), bits(w, 22, 1)
+                imm7_raw, rt2, rn = bits(w, 15, 7), bits(w, 10, 5), bits(w, 5, 5)
+                if opc == 0:  # 32-bit float pair!
+                    return {
+                        'op': 'f32_ldp' if L else 'f32_stp',
+                        'rt': rt, 'rt2': rt2, 'rn': rn, 'mode': mode, 'imm7': imm7_raw,
+                        's_read': () if L else (rt, rt2), 's_write': (rt, rt2) if L else (),
+                    }
+                if opc in (1, 2):  # 64-bit / 128-bit pair (e.g. callee-save d8..d15!)
+                    return {'op': 'canon_v_w' if L else 'canon_v_r',
+                            'v_write': (rt, rt2) if L else (), 'v_read': () if L else (rt, rt2)}
+                return None
+            # Single reg LDR/STR Bt/Ht/St/Dt/Qt
+            if bits(w, 27, 3) == 0b111:
+                size, opc, rn = bits(w, 30, 2), bits(w, 22, 2), bits(w, 5, 5)
+                scale = 4 if (opc & 2) else size
+                L = opc & 1
+                if (opc & 2) and size:
+                    return None
+                if scale == 2:
+                    if bits(w, 24, 2) == 1:  # uimm
+                        off = bits(w, 10, 12) << 2
+                        return {
+                            'op': 'f32_ld_u' if L else 'f32_st_u',
+                            'rt': rt, 'rn': rn, 'off': off,
+                            's_read': () if L else (rt,), 's_write': (rt,) if L else (),
+                        }
+                    if bits(w, 24, 2) == 0:
+                        kind = bits(w, 10, 2)
+                        if bits(w, 21, 1):
+                            if kind == 2 and bits(w, 13, 3) in (2, 3, 6, 7):
+                                return {
+                                    'op': 'f32_ld_x' if L else 'f32_st_x',
+                                    'rt': rt, 'rn': rn, 'rm': bits(w, 16, 5),
+                                    'option': bits(w, 13, 3), 'S': bits(w, 12, 1),
+                                    's_read': () if L else (rt,), 's_write': (rt,) if L else (),
+                                }
+                            return None
+                        if kind != 2:
+                            return {
+                                'op': 'f32_ld_s' if L else 'f32_st_s',
+                                'rt': rt, 'rn': rn, 'kind': kind, 'imm9': bits(w, 12, 9),
+                                's_read': () if L else (rt,), 's_write': (rt,) if L else (),
+                            }
+                        return None
+                else:
+                    return {'op': 'canon_v_w' if L else 'canon_v_r',
+                            'v_write': (rt,) if L else (), 'v_read': () if L else (rt,)}
+            return None
+
+        # 2. MOV Vd.16B, Vn.16B (ORR Vd.16B, Vn.16B, Vn.16B)
+        if (w & 0xFFE0FC00) == 0x4EA01C00 and bits(w, 5, 5) == bits(w, 16, 5):
+            d, n = bits(w, 0, 5), bits(w, 5, 5)
+            return {'op': 'v_mov128', 'd': d, 'n': n}
+
+        # 2b. AdvSIMD scalar indexed FP (FMUL/FMLA/FMLS Sd, Sn, Vm.S[idx], u==0), DUP Sd, Vn.S[idx], & scalar SCVTF/UCVTF Sd, Sn
+        if (w & 0xDFFFFC00) == 0x5E21D800:
+            d, n = bits(w, 0, 5), bits(w, 5, 5)
+            return {'op': 'f32_scalar_fromint', 'uns': bits(w, 29, 1), 'd': d, 'n': n,
+                    's_read': (), 's_write': (d,), 'v_read': (n,)}
+        if (op0 & 0b0111) == 0b0111:
+            op0_hi, op1, op2, op3 = bits(w, 28, 4), bits(w, 23, 2), bits(w, 19, 4), bits(w, 10, 9)
+            if (op0_hi & 0b1101) == 0b0101:  # AdvSIMD scalar
+                # DUP Sd, Vn.S[idx] (sz==2)
+                if op1 == 0 and not (op2 & 0b1100) and (op3 & 0b000100001) == 1:
+                    if not bits(w, 29, 1) and not bits(w, 11, 4):
+                        imm5 = bits(w, 16, 5)
+                        if (imm5 & 7) == 4:
+                            return {'op': 'f32_scalar_dup', 'd': bits(w, 0, 5), 'n': bits(w, 5, 5), 'idx': imm5 >> 3,
+                                    's_read': (), 's_write': (bits(w, 0, 5),), 'v_read': (bits(w, 5, 5),)}
+                # FMUL/FMLA/FMLS Sd, Sn, Vm.S[idx] (sz==2, U==0)
+                if (op1 & 2) and not (op3 & 1):
+                    U, sz, opc = bits(w, 29, 1), bits(w, 22, 2), bits(w, 12, 4)
+                    if sz == 2 and U == 0 and opc in (1, 5, 9):
+                        L, M, rm, H = bits(w, 21, 1), bits(w, 20, 1), bits(w, 16, 4), bits(w, 11, 1)
+                        d, n, m = bits(w, 0, 5), bits(w, 5, 5), (M << 4) | rm
+                        idx = (H << 1) | L
+                        sr = (n,) if opc == 9 else (d, n)
+                        return {'op': 'f32_scalar_idx', 'opc': opc, 'd': d, 'n': n, 'm': m, 'idx': idx,
+                                's_read': sr, 's_write': (d,), 'v_read': (m,)}
+            elif (op0_hi & 0b1001) == 0:  # AdvSIMD vector (exact v_read/v_write so unrelated _s regs aren't flushed!)
+                d, n = bits(w, 0, 5), bits(w, 5, 5)
+                if op1 == 0 and not (op2 & 0b1100) and (op3 & 0b000100001) == 1:  # copy (INS/DUP elem)
+                    op_b, imm4 = bits(w, 29, 1), bits(w, 11, 4)
+                    if op_b:
+                        return {'op': 'canon_v_rw', 'v_read': (d, n), 'v_write': (d,)}
+                    if imm4 == 0:
+                        return {'op': 'canon_v_rw', 'v_read': (n,), 'v_write': (d,)}
+                if op1 == 2 and op2 == 0 and (op3 & 1):  # modimm (MOVI/MVNI/ORRI/BICI)
+                    c4 = bits(w, 12, 4)
+                    if c4 < 12 and (c4 & 1):
+                        return {'op': 'canon_v_rw', 'v_read': (d,), 'v_write': (d,)}
+                    return {'op': 'canon_v_w', 'v_write': (d,), 'v_read': ()}
+                if not (op1 & 2) and (op2 & 4) and (op3 & 1):  # three_same
+                    m = bits(w, 16, 5)
+                    U, opc = bits(w, 29, 1), bits(w, 11, 5)
+                    reads_d = (opc in (15, 18)) or (opc == 3 and U == 1 and bits(w, 22, 2) >= 1) or (U == 0 and opc == 0b11001)
+                    return {'op': 'canon_v_rw', 'v_read': (d, n, m) if reads_d else (n, m), 'v_write': (d,)}
+                if (op1 & 2) and not (op3 & 1):  # indexed vector
+                    opc, sz = bits(w, 12, 4), bits(w, 22, 2)
+                    if sz in (1, 2, 3):
+                        m = bits(w, 16, 4) if sz == 1 else ((bits(w, 20, 1) << 4) | bits(w, 16, 4))
+                        reads_d = opc in (0, 1, 2, 3, 4, 5, 6, 7)
+                        return {'op': 'canon_v_rw', 'v_read': (d, n, m) if reads_d else (n, m), 'v_write': (d,)}
+
+        # 3. Scalar FP data processing (t == 0)
+        if (op0 & 0b0111) == 0b0111 and (bits(w, 28, 4) & 0b0101) == 0b0001:
+            if bits(w, 29, 1):
+                return None
+            op1, op2, op3 = bits(w, 23, 2), bits(w, 19, 4), bits(w, 10, 9)
+            t = bits(w, 22, 2)
+            # FP DP3: FMADD / FMSUB / FNMADD / FNMSUB (t == 0)
+            if (op1 & 2) and not bits(w, 31, 1) and t == 0:
+                o1, o0 = bits(w, 21, 1), bits(w, 15, 1)
+                d, n, m, a = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5), bits(w, 10, 5)
+                return {'op': 'f32_fma', 'na': o1, 'nn': o1 ^ o0, 'd': d, 'n': n, 'm': m, 'a': a,
+                        's_read': (n, m, a), 's_write': (d,)}
+            if not (op1 & 2) and (op2 & 4):
+                # FP INT (FMOV GPR<->S, SCVTF/UCVTF, FCVT* to int)
+                if (op3 & 0b111111) == 0 and t == 0:
+                    sf, rmode, opc, n, d = bits(w, 31, 1), bits(w, 19, 2), bits(w, 16, 3), bits(w, 5, 5), bits(w, 0, 5)
+                    if opc == 6 and not sf and not rmode:  # FMOV Wd, Sn
+                        return {'op': 'f32_to_gpr', 'd': d, 'n': n, 's_read': (n,), 's_write': ()}
+                    if opc == 7 and not sf and not rmode:  # FMOV Sd, Wn
+                        return {'op': 'f32_from_gpr', 'd': d, 'n': n, 's_read': (), 's_write': (d,)}
+                    if opc in (2, 3) and not rmode:  # SCVTF/UCVTF Sd, Wn/Xn
+                        return {'op': 'f32_fromint', 'sf': sf, 'uns': opc & 1, 'd': d, 'n': n,
+                                's_read': (), 's_write': (d,)}
+                    if opc in (0, 1, 4, 5):
+                        if opc in (4, 5) and rmode:
+                            return None
+                        rm = 4 if opc in (4, 5) else rmode
+                        return {'op': 'f32_toint', 'sf': sf, 'uns': opc & 1, 'rm': rm, 'd': d, 'n': n,
+                                's_read': (n,), 's_write': ()}
+                    return None
+                if bits(w, 31, 1):
+                    return None
+                # FP DP1 (FMOV/FABS/FNEG/FSQRT, FCVT S<->D)
+                if (op3 & 0b11111) == 0b10000:
+                    opc, d, n = bits(w, 15, 6), bits(w, 0, 5), bits(w, 5, 5)
+                    if t == 0 and opc in (0, 1, 2, 3):
+                        return {'op': 'f32_dp1', 'opc': opc, 'd': d, 'n': n, 's_read': (n,), 's_write': (d,)}
+                    if t == 0 and opc == 5:  # FCVT Dd, Sn
+                        return {'op': 'f32_s2d', 'd': d, 'n': n, 's_read': (n,), 's_write': (), 'v_write': (d,)}
+                    if t == 1 and opc == 4:  # FCVT Sd, Dn
+                        return {'op': 'f32_d2s', 'd': d, 'n': n, 's_read': (), 's_write': (d,), 'v_read': (n,)}
+                    return None
+                # FP CMP (t == 0)
+                if (op3 & 0b1111) == 0b1000 and t == 0 and not bits(w, 14, 2) and not bits(w, 0, 3):
+                    n, m, zero = bits(w, 5, 5), bits(w, 16, 5), bits(w, 3, 1)
+                    return {'op': 'f32_cmp', 'n': n, 'm': m, 'zero': zero,
+                            's_read': (n,) if zero else (n, m), 's_write': ()}
+                # FP IMM (t == 0)
+                if (op3 & 0b111) == 0b100 and t == 0 and not bits(w, 5, 5):
+                    imm8, d = bits(w, 13, 8), bits(w, 0, 5)
+                    val = vfp_expand_imm(imm8, 32)
+                    return {'op': 'f32_imm', 'd': d, 'val': val, 's_read': (), 's_write': (d,)}
+                # FP DP2 (t == 0)
+                if (op3 & 3) == 2 and t == 0:
+                    opc, d, n, m = bits(w, 12, 4), bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5)
+                    if opc <= 8:
+                        return {'op': 'f32_dp2', 'opc': opc, 'd': d, 'n': n, 'm': m,
+                                's_read': (n, m), 's_write': (d,)}
+                    return None
+                # FP CSEL (t == 0)
+                if (op3 & 3) == 3 and t == 0:
+                    d, n, m, cnd = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5), bits(w, 12, 4)
+                    return {'op': 'f32_csel', 'd': d, 'n': n, 'm': m, 'cond': cnd,
+                            's_read': (n, m), 's_write': (d,)}
+        return None
+
+    @staticmethod
+    def _touches_v_regs(w, ins_code):
+        """True if instruction accesses any V/FP register."""
+        op0 = bits(w, 25, 4)
+        if (op0 & 0b0111) == 0b0111:
+            return True
+        if (op0 & 0b0101) == 0b0100 and bits(w, 26, 1) == 1:
+            return True
+        return 'c->v[' in ins_code
+
+    def _emit_hot_turbo_function(self, entry, end, labels, tables, all_labels, direct_ok,
+                                 jump, ext_jump, refs, is_split_chunk=False, chunk_header=None,
+                                 split_large_jt=False, disp_fn=None, chunk_entry_pcs=None,
+                                 allow_f32_fast=True, rtcache_targets=None, hot0_blr_mode=None):
+        """Emit a Wave 2 Turbo hot function (or split chunk) with:
+        1. Hoisted `uint8_t * __restrict const mem = c->mem;`
+        2. Local GPR caching (`_x0.._x30`, `_sp`) with exact CFG liveness + call/tail/ret flush safety
+        3. Entry-once FPCR==0 guard + native-BE `float _s0.._s31` scalar FP promotion (CFG dataflow!)
+        4. Exact NZCV backward-liveness flag fusion (adjacent + small-gap)
+        5. Direct PLT bypass (`hle_*` / `<math.h>` / 1-hop GOT `rt_call`)
+        6. Unreachable `rt_udf` padding removal
+        """
+        disp_jump = f'TAIL_CALL({disp_fn}(c));' if (is_split_chunk and disp_fn) else (
+            'goto L_dispatch;' if all_labels else 'TAIL_CALL(rt_dispatch(c));')
+
+        # Step 0: Check whether scalar-f32 fast path is beneficial and safe
+        has_msr_fpcr = False
+        scalar_f32_count = 0
+        has_fcmp_s = False
+        decoded_f32 = {}
+        for a in range(entry, end, 4):
+            w = self.word(a)
+            if (w & 0xFFFFFFE0) == 0xD51B4400:  # MSR FPCR, Xt
+                has_msr_fpcr = True
+            df = self._decode_scalar_f32(w, a)
+            if df is not None:
+                decoded_f32[a] = df
+                if df['op'].startswith('f32_'):
+                    scalar_f32_count += 1
+                    if df['op'] == 'f32_cmp':
+                        has_fcmp_s = True
+
+        # Enable native-BE float promotion + entry FPCR guard on unsplit functions with >= 4 scalar f32 ops
+        use_f32_fast = allow_f32_fast and (not is_split_chunk) and (not all_labels) and (not has_msr_fpcr) and (scalar_f32_count >= 4)
+
+        # Pre-check ADRP peephole pairs so all analyses agree on fused pairs
+        adrp_fused = {}  # a -> (kind, d, val_or_addr)
+        adrp_skip = set()
+        a = entry
+        while a < end:
+            if a + 4 < end and (a + 4) not in labels:
+                w0 = self.word(a)
+                if (w0 & 0x9F000000) == 0x90000000:
+                    d = w0 & 31
+                    if d != 31:
+                        imm = sext((bits(w0, 5, 19) << 2) | bits(w0, 29, 2), 21)
+                        page = ((a & ~0xFFF) + (imm << 12)) & 0xFFFFFFFFFFFFFFFF
+                        w1 = self.word(a + 4)
+                        if (w1 & 0xFF800000) == 0x91000000 and (w1 & 31) == d and bits(w1, 5, 5) == d:
+                            off = bits(w1, 10, 12) << (12 if bits(w1, 22, 1) else 0)
+                            adrp_fused[a] = ('add', d, (page + off) & 0xFFFFFFFFFFFFFFFF)
+                            adrp_skip.add(a + 4)
+                            a += 8
+                            continue
+                        if (w1 & 0xFFC00000) == 0xF9400000 and (w1 & 31) == d and bits(w1, 5, 5) == d:
+                            addr = (page + (bits(w1, 10, 12) << 3)) & 0xFFFFFFFF
+                            adrp_fused[a] = ('ld64', d, addr)
+                            adrp_skip.add(a + 4)
+                            a += 8
+                            continue
+                        if (w1 & 0xFFC00000) == 0xB9400000 and (w1 & 31) == d and bits(w1, 5, 5) == d:
+                            addr = (page + (bits(w1, 10, 12) << 2)) & 0xFFFFFFFF
+                            adrp_fused[a] = ('ld32', d, addr)
+                            adrp_skip.add(a + 4)
+                            a += 8
+                            continue
+            a += 4
+
+        # Identify unreachable trailing/padding rt_udf instructions
+        unreachable_pcs = set()
+        if not all_labels:
+            unreach = False
+            for a in range(entry, end, 4):
+                if a in labels:
+                    unreach = False
+                if a in adrp_skip:
+                    continue
+                ins = self.lift(a, turbo_mem=True)
+                if unreach and ins.kind == 'trap' and ins.code.startswith('rt_udf('):
+                    unreachable_pcs.add(a)
+                    continue
+                if ins.kind in ('b', 'br', 'ret', 'trap'):
+                    unreach = True
+
+        # Step 1: Build exact Basic Blocks for CFG liveness (GPRs, NZCV, and V-reg states)
+        bb_starts_set = {entry} | {l for l in labels if entry <= l < end}
+        for a in range(entry, end, 4):
+            if a in adrp_skip or a in unreachable_pcs:
+                continue
+            ins = self.lift(a, turbo_mem=True)
+            if ins.kind in ('b', 'bcond', 'br', 'ret', 'trap') and a + 4 < end and (a + 4) not in unreachable_pcs:
+                bb_starts_set.add(a + 4)
+        bb_starts = sorted(a for a in bb_starts_set if a not in adrp_skip and a not in unreachable_pcs)
+        bb_idx = {s: i for i, s in enumerate(bb_starts)}
+        nbb = len(bb_starts)
+        bb_pcs = [[] for _ in range(nbb)]
+        bb_succ = [[] for _ in range(nbb)]
+        bb_pred = [[] for _ in range(nbb)]
+        for i, s in enumerate(bb_starts):
+            hi_b = bb_starts[i + 1] if i + 1 < nbb else end
+            pcs = [p for p in range(s, hi_b, 4) if p not in adrp_skip and p not in unreachable_pcs]
+            bb_pcs[i] = pcs
+            if not pcs:
+                if i + 1 < nbb:
+                    bb_succ[i].append(i + 1)
+                continue
+            last_pc = pcs[-1]
+            lins = self.lift(last_pc, turbo_mem=True)
+            k = lins.kind
+            if k == 'b':
+                if lins.target in bb_idx:
+                    bb_succ[i].append(bb_idx[lins.target])
+            elif k == 'bcond':
+                if lins.target in bb_idx:
+                    bb_succ[i].append(bb_idx[lins.target])
+                if i + 1 < nbb:
+                    bb_succ[i].append(i + 1)
+            elif k == 'br':
+                jt = tables.get(last_pc)
+                if jt == 'all':
+                    bb_succ[i].extend(range(nbb))
+                elif jt:
+                    for t in jt:
+                        if t in bb_idx:
+                            bb_succ[i].append(bb_idx[t])
+            elif k not in ('ret', 'trap'):
+                if i + 1 < nbb:
+                    bb_succ[i].append(i + 1)
+        for i in range(nbb):
+            bb_succ[i] = sorted(set(bb_succ[i]))
+            for s in bb_succ[i]:
+                bb_pred[s].append(i)
+
+        # Detect natural loop basic blocks via backward edges (s <= bi)
+        in_loop = [False] * nbb
+        for bi in range(nbb):
+            for s in bb_succ[bi]:
+                if s <= bi:
+                    in_loop[s] = True
+                    if not in_loop[bi]:
+                        in_loop[bi] = True
+                    stack_l = [bi]
+                    seen_l = {s, bi}
+                    while stack_l:
+                        cur_l = stack_l.pop()
+                        for pr in bb_pred[cur_l]:
+                            if pr >= s and pr not in seen_l:
+                                seen_l.add(pr)
+                                in_loop[pr] = True
+                                stack_l.append(pr)
+
+        # Cap promoted native-BE `float _sN` locals to <= 10 per function (ranked by loop/use weight)
+        allowed_f32_regs = set()
+        if use_f32_fast:
+            f32_score = Counter()
+            for bi in range(nbb):
+                w_mul = 3 if in_loop[bi] else 1
+                for pc in bb_pcs[bi]:
+                    df = decoded_f32.get(pc)
+                    if df is None:
+                        continue
+                    op = df['op']
+                    if op.startswith('f32_'):
+                        for r in df.get('s_read', ()):
+                            f32_score[r] += w_mul
+                        for r in df.get('s_write', ()):
+                            f32_score[r] += w_mul
+                    elif op == 'v_mov128':
+                        f32_score[df['d']] += w_mul
+                        f32_score[df['n']] += w_mul
+            ranked_f32 = sorted(f32_score, key=lambda r: (-f32_score[r], r))
+            # Cap promoted float locals (<= 14 if function has calls, <= 18 if leaf; PPC750CL has 32 HW FPRs, f0..f13 volatile!)
+            has_any_call = any(
+                self.lift(pc, turbo_mem=True).kind in ('bl', 'blr')
+                for bi_c in range(nbb) for pc in bb_pcs[bi_c]
+                if pc not in adrp_fused
+            )
+            allowed_f32_regs = set(ranked_f32[:(14 if has_any_call else 18)])
+            # Downgrade any decoded_f32 op touching a non-promoted float reg to canonical V-reg op
+            for pc in list(decoded_f32.keys()):
+                df = decoded_f32[pc]
+                op = df['op']
+                if op == 'v_mov128':
+                    if df['d'] not in allowed_f32_regs or df['n'] not in allowed_f32_regs:
+                        decoded_f32[pc] = {'op': 'canon_v_rw', 'v_read': (df['n'],), 'v_write': (df['d'],)}
+                elif op.startswith('f32_'):
+                    sr = df.get('s_read', ())
+                    sw = df.get('s_write', ())
+                    if any(r not in allowed_f32_regs for r in sr) or any(r not in allowed_f32_regs for r in sw):
+                        vr = tuple(sr) + tuple(df.get('v_read', ()))
+                        vw = tuple(sw) + tuple(df.get('v_write', ()))
+                        decoded_f32[pc] = {'op': 'canon_v_rw', 'v_read': vr, 'v_write': vw}
+
+        # Helper: resolve SDK-internal Monotype nn::fontll PLT stubs to direct definitions
+        def resolve_t(t):
+            dt = self.sdk_fontll_plt_direct.get(t)
+            return dt if (dt is not None and direct_ok(dt)) else t
+
+        # Helper: classify PLT (or direct SDK TLS/libc) target for a BL / external B
+        def classify_plt(t):
+            if t in self.setjmp:
+                return ('setjmp', None, None)
+            info = self.plt_info.get(t)
+            if not info:
+                cb = self.cold_bypass.get(t)
+                if cb is not None:
+                    if cb[0] == 'sead_cs' and rtcache_targets is not None:
+                        return None
+                    return (cb[0], cb[1], None)
+                return None
+            sym, got = info
+            if sym == '_ZN2nn2os11GetTlsValueENS0_7TlsSlotE':
+                return ('tls_get', sym, got)
+            if sym == '_ZN2nn2os11SetTlsValueENS0_7TlsSlotEm':
+                return ('tls_set', sym, got)
+            if sym == '__cxa_guard_acquire':
+                return ('cxa_guard_acquire', sym, got)
+            if sym in SYS_TICK_SYMS:
+                return ('sys_tick', sym, got)
+            if sym in CORE_NUM_SYMS:
+                return ('core_num', sym, got)
+            if sym in DIRECT_LIBC_HLE:
+                return ('libc', sym, got)
+            if sym in DIRECT_MATH_F1:
+                return ('math_f1', DIRECT_MATH_F1[sym], got)
+            if sym in DIRECT_MATH_F2:
+                return ('math_f2', DIRECT_MATH_F2[sym], got)
+            if sym in DIRECT_MATH_D1:
+                return ('math_d1', DIRECT_MATH_D1[sym], got)
+            if sym in DIRECT_MATH_D2:
+                return ('math_d2', DIRECT_MATH_D2[sym], got)
+            return ('got', sym, got)
+
+        def classify_leaf(t):
+            if t == entry or not direct_ok(t):
+                return None
+            return self.tiny_leaves.get(t)
+
+        # Step 2: Exact backward NZCV liveness & flag fusion planning
+        nzcv_live_in = [False] * nbb
+        nzcv_live_out = [False] * nbb
+        def _bb_nzcv_rw(pc, ins):
+            r_f, w_f = self._nzcv_rw(self.word(pc), ins.kind, resolve_t(ins.target) if ins.kind == 'bl' else None)
+            if ins.kind == 'b' and not (entry <= ins.target < end):
+                t_ext = resolve_t(ins.target)
+                r_f = (t_ext in self.nzcv_in_targets) or (not self.in_text(t_ext))
+                w_f = not r_f
+            elif ins.kind == 'br' and self.indirect_nzcv_safe and tables.get(pc) is None:
+                r_f, w_f = False, True
+            return r_f, w_f
+
+        # Precompute per-block NZCV gen/kill
+        bb_nzcv_use = [False] * nbb
+        bb_nzcv_def = [False] * nbb
+        for i in range(nbb):
+            u, d = False, False
+            for pc in bb_pcs[i]:
+                if pc in adrp_fused:
+                    continue
+                ins = self.lift(pc, turbo_mem=True)
+                r_f, w_f = _bb_nzcv_rw(pc, ins)
+                if r_f and not d:
+                    u = True
+                if w_f:
+                    d = True
+            bb_nzcv_use[i] = u
+            bb_nzcv_def[i] = d
+        # Fallthrough out of function end conservatively reads NZCV
+        if nbb > 0 and bb_pcs[-1]:
+            last_ins = self.lift(bb_pcs[-1][-1], turbo_mem=True)
+            if last_ins.kind not in ('b', 'br', 'ret', 'trap'):
+                nzcv_live_out[-1] = True
+        changed = True
+        while changed:
+            changed = False
+            for i in range(nbb - 1, -1, -1):
+                out_v = nzcv_live_out[i] or any(nzcv_live_in[s] for s in bb_succ[i])
+                in_v = bb_nzcv_use[i] or (out_v and not bb_nzcv_def[i])
+                if out_v != nzcv_live_out[i] or in_v != nzcv_live_in[i]:
+                    nzcv_live_out[i] = out_v
+                    nzcv_live_in[i] = in_v
+                    changed = True
+
+        # Plan flag fusions per basic block (adjacent AND small-gap up to 5 intervening insns!)
+        # fused_prod[prod_pc] = (cons_pc, prod_info, cons_info, is_adjacent, fc_id)
+        # fused_cons[cons_pc] = (prod_pc, prod_info, cons_info, is_adjacent, fc_id)
+        fused_prod = {}
+        fused_cons = {}
+        nzcv_dead_after_pc = set()
+        fc_counter = 0
+        for i in range(nbb):
+            pcs = bb_pcs[i]
+            n = len(pcs)
+            if n == 0:
+                continue
+            # Compute per-instruction nzcv_live_after within block i
+            live_after = [False] * n
+            lv = nzcv_live_out[i]
+            for idx in range(n - 1, -1, -1):
+                live_after[idx] = lv
+                if not lv:
+                    nzcv_dead_after_pc.add(pcs[idx])
+                pc = pcs[idx]
+                if pc in adrp_fused:
+                    continue
+                ins = self.lift(pc, turbo_mem=True)
+                r_f, w_f = _bb_nzcv_rw(pc, ins)
+                if w_f:
+                    lv = False
+                if r_f:
+                    lv = True
+            if n < 2:
+                continue
+            idx = 0
+            while idx < n - 1:
+                pc = pcs[idx]
+                if pc in adrp_fused:
+                    idx += 1
+                    continue
+                prod = self._decode_flag_producer(self.word(pc))
+                if prod is None:
+                    idx += 1
+                    continue
+                if prod['kind'] == 'fcmp_s':
+                    if not use_f32_fast or prod['rn'] not in allowed_f32_regs or (not prod['zero'] and prod['rm'] not in allowed_f32_regs):
+                        idx += 1
+                        continue
+                # Scan forward within same BB (up to 6 insns) for sole consumer
+                found = None
+                for j in range(idx + 1, min(n, idx + 7)):
+                    pc2 = pcs[j]
+                    if pc2 in adrp_fused:
+                        continue
+                    ins2 = self.lift(pc2, turbo_mem=True)
+                    r2, w2 = _bb_nzcv_rw(pc2, ins2)
+                    if r2:
+                        cons = self._decode_flag_consumer(self.word(pc2), pc2)
+                        if cons is not None and not live_after[j]:
+                            if self._fused_cond_expr(prod, cons['cond'], 'A', 'B') is not None:
+                                found = (j, pc2, cons)
+                        break
+                    if w2:
+                        break
+                if found is not None:
+                    j, pc2, cons = found
+                    is_adj = (j == idx + 1)
+                    fc_id = -1 if is_adj else fc_counter
+                    if not is_adj:
+                        fc_counter += 1
+                    fused_prod[pc] = (pc2, prod, cons, is_adj, fc_id)
+                    fused_cons[pc2] = (pc, prod, cons, is_adj, fc_id)
+                    idx = j + 1
+                    continue
+                idx += 1
+
+        # Step 3: Exact GPR read/write, 32-bit pointer narrowing proof, register-budgeted promotion & CFG liveness
+        used_gprs = set()
+        written_gprs = set()
+        needs_64 = set()
+        sp_ok_u32 = True
+        has_arm_calls = False
+        has_ppc_calls = False
+        loop_uses = Counter()
+        nonloop_uses = Counter()
+        insn_gpr_rw = {}  # pc -> (reads, may_writes, is_call, must_writes)
+
+        # Detect non-adjacent ADRP + LDR Xd, [Xn, #uimm] loads from immutable RELRO .got pointer slots
+        nonadj_got_ld = {}  # pc -> (rd, got_addr)
+        for bi in range(nbb):
+            adrp_page = {}
+            for pc in bb_pcs[bi]:
+                if pc in adrp_fused:
+                    _, rd_a, _ = adrp_fused[pc]
+                    adrp_page.pop(rd_a, None)
+                    continue
+                w = self.word(pc)
+                if (w & 0x9F000000) == 0x90000000:  # ADRP
+                    d_a = w & 31
+                    if d_a < 31:
+                        imm_a = sext((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
+                        adrp_page[d_a] = ((pc & ~0xFFF) + (imm_a << 12)) & 0xFFFFFFFFFFFFFFFF
+                    continue
+                if (w & 0xFFC00000) == 0xF9400000:  # LDR Xd, [Xn, #uimm]
+                    rn_l, rd_l = bits(w, 5, 5), w & 31
+                    if rn_l in adrp_page and rd_l < 31:
+                        ga = (adrp_page[rn_l] + (bits(w, 10, 12) << 3)) & 0xFFFFFFFF
+                        if ga in self.got_ptr_slots:
+                            nonadj_got_ld[pc] = (rd_l, ga)
+                    adrp_page.pop(rd_l, None)
+                    continue
+                ins_g = self.lift(pc, turbo_mem=True)
+                if ins_g.kind in ('bl', 'blr') or (ins_g.kind == 'op' and 'rt_svc(' in ins_g.code):
+                    adrp_page.clear()
+                elif ins_g.kind == 'op':
+                    _, w_tmp = self._gpr_rw_from_code(ins_g.code)
+                    for rw_r in w_tmp:
+                        adrp_page.pop(rw_r, None)
+
+        # Detect exact prologue callee-save stores (BB 0, before any write/call) and epilogue restores (exit BBs)
+        # so saving/restoring caller's 64-bit x19..x30 uses c->x[r] directly and never pollutes needs_64!
+        prologue_save_regs = {}    # pc -> set of r in 19..30
+        epilogue_restore_regs = {} # pc -> set of r in 19..30
+        if not is_split_chunk and not all_labels and nbb > 0:
+            if not bb_pred[0]:
+                written_p0 = set()
+                for pc in bb_pcs[0]:
+                    if pc in adrp_fused:
+                        written_p0.add(adrp_fused[pc][1])
+                        continue
+                    ins_p = self.lift(pc, turbo_mem=True)
+                    if ins_p.kind in ('bl', 'blr') or (ins_p.kind == 'op' and 'rt_svc(' in ins_p.code):
+                        break
+                    if ins_p.kind != 'op':
+                        break
+                    w = self.word(pc)
+                    sl_p = self._decode_stp_ldp64(w)
+                    if sl_p is not None and sl_p['L'] == 0 and sl_p['rn'] == 31:
+                        sv = {r for r in (sl_p['rt'], sl_p['rt2']) if 19 <= r <= 30 and r not in written_p0}
+                        if sv:
+                            prologue_save_regs[pc] = sv
+                    elif (bits(w, 27, 3) == 0b111 and bits(w, 26, 1) == 0 and
+                          bits(w, 30, 2) == 3 and bits(w, 22, 2) == 0 and bits(w, 5, 5) == 31 and
+                          (bits(w, 24, 2) == 1 or (bits(w, 21, 1) == 0 and bits(w, 10, 2) in (0, 1, 3)))):
+                        rt_s = w & 31
+                        if 19 <= rt_s <= 30 and rt_s not in written_p0:
+                            prologue_save_regs[pc] = {rt_s}
+                    _, w_tmp = self._gpr_rw_from_code(ins_p.code)
+                    written_p0 |= w_tmp
+            for bi in range(nbb):
+                if bb_succ[bi] or not bb_pcs[bi]:
+                    continue
+                last_ins_e = self.lift(bb_pcs[bi][-1], turbo_mem=True)
+                if not (last_ins_e.kind == 'ret' or (last_ins_e.kind == 'b' and not (entry <= last_ins_e.target < end))):
+                    continue
+                blocked_e = set()
+                for pc in reversed(bb_pcs[bi][:-1]):
+                    if pc in adrp_fused:
+                        blocked_e.add(adrp_fused[pc][1])
+                        continue
+                    ins_e = self.lift(pc, turbo_mem=True)
+                    if ins_e.kind in ('bl', 'blr') or (ins_e.kind == 'op' and 'rt_svc(' in ins_e.code):
+                        break
+                    if ins_e.kind != 'op':
+                        break
+                    w = self.word(pc)
+                    r_tmp, w_tmp = self._gpr_rw_from_code(ins_e.code)
+                    sl_e = self._decode_stp_ldp64(w)
+                    if sl_e is not None and sl_e['L'] == 1 and sl_e['rn'] == 31:
+                        rs = {r for r in (sl_e['rt'], sl_e['rt2']) if 19 <= r <= 30 and r not in blocked_e}
+                        if rs:
+                            epilogue_restore_regs[pc] = rs
+                    elif (bits(w, 27, 3) == 0b111 and bits(w, 26, 1) == 0 and
+                          bits(w, 30, 2) == 3 and bits(w, 22, 2) == 1 and bits(w, 5, 5) == 31 and
+                          (bits(w, 24, 2) == 1 or (bits(w, 21, 1) == 0 and bits(w, 10, 2) in (0, 1, 3)))):
+                        rt_l = w & 31
+                        if 19 <= rt_l <= 30 and rt_l not in blocked_e:
+                            epilogue_restore_regs[pc] = {rt_l}
+                    blocked_e |= r_tmp | w_tmp
+
+        # Out-of-line C helper substrings that turn a leaf ARM64 fn into a PPC32 non-leaf caller
+        _PPC_CALL_TOKS = (
+            'v_fop_', 'v_fma_', 'v_fpair_', 'v_fidx_', 'v_fcmp_', 'v_faux_', 'v_frint_',
+            'v_ftoint_', 'v_ffromint_', 'v_bin_p(', 'v_un(', 'v_s3same64(', 'v_sun64(',
+            'v_copy_', 'v_permute(', 'v_ext(', 'v_modimm(', 'v_shift_imm', 'v_mul_idx(',
+            'v_ld(', 'v_st(', 'sl_', 'sv_', 'fp_', 'g_ld', 'g_st', 'g_add', 'g_mov', 'g_csel',
+            'udiv64(', 'sdiv64(', 'smulh64(', 'umulh64(', 'rbit64(', 'ldx', 'stx', 'lda', 'stl',
+            'adc', 'sbc', 'simd_crc32', 'rt_svc(', 'rt_ticks(', 'memset(', 'turbo_f32_sqrt(',
+            'turbo_f32_toint_fast(', 'turbo_fp_',
+        )
+
+        for bi in range(nbb):
+            is_lp = in_loop[bi]
+            for pc in bb_pcs[bi]:
+                if pc in adrp_fused:
+                    kind, d, addr = adrp_fused[pc]
+                    r_s, w_s, must_w = set(), {d}, {d}
+                    if kind == 'ld64' and addr == 0x029bc7d0:
+                        has_ppc_calls = True
+                    used_gprs.add(d)
+                    written_gprs.add(d)
+                    (loop_uses if is_lp else nonloop_uses)[d] += 1
+                    insn_gpr_rw[pc] = (r_s, w_s, False, must_w)
+                    continue
+                ins = self.lift(pc, turbo_mem=True)
+                k = ins.kind
+                if k == 'op':
+                    r_s, w_s = self._gpr_rw_from_code(ins.code)
+                    must_w = set(w_s)
+                    if 'g_ld64_r(' in ins.code:
+                        m_g = re.search(r'g_ld64_r\(c,\s*(\d+),', ins.code)
+                        if m_g:
+                            rg = int(m_g.group(1))
+                            w_s.add(rg)
+                            must_w.add(rg)
+                        has_ppc_calls = True
+                    pr_skip = prologue_save_regs.get(pc)
+                    if pr_skip:
+                        r_s -= pr_skip
+                    ep_skip = epilogue_restore_regs.get(pc)
+                    if ep_skip:
+                        w_s -= ep_skip
+                        must_w -= ep_skip
+                    is_c = 'rt_svc(' in ins.code
+                    if is_c:
+                        has_arm_calls = True
+                        has_ppc_calls = True
+                    elif not has_ppc_calls:
+                        # Check if op emits an out-of-line C call (note: scalar f32 promoted ops don't!)
+                        df_chk = decoded_f32.get(pc) if use_f32_fast else None
+                        if df_chk is not None and df_chk['op'].startswith('f32_'):
+                            if df_chk['op'] == 'f32_toint' or (df_chk['op'] == 'f32_dp1' and df_chk['opc'] == 3):
+                                has_ppc_calls = True
+                        elif any(tok in ins.code for tok in _PPC_CALL_TOKS):
+                            has_ppc_calls = True
+                    if pc in fused_prod and fused_prod[pc][1]['kind'] != 'fcmp_s' and 'sp' in (r_s | w_s):
+                        sp_ok_u32 = False
+                    # Check sp 32-bit safety
+                    if sp_ok_u32 and 'sp' in (r_s | w_s):
+                        w_raw = self.word(pc)
+                        op0_w = bits(w_raw, 25, 4)
+                        is_addsub_sp = ((op0_w & 0b1110) == 0b1000 and bits(w_raw, 23, 3) == 2 and
+                                        bits(w_raw, 29, 1) == 0 and bits(w_raw, 5, 5) == 31)
+                        is_ldst_sp = ((op0_w & 0b0101) == 0b0100 and bits(w_raw, 5, 5) == 31 and
+                                      not (bits(w_raw, 26, 1) == 1 and bits(w_raw, 31, 1) == 0 and
+                                           bits(w_raw, 24, 6) in (0b001100, 0b001101)))
+                        if not (is_addsub_sp or is_ldst_sp):
+                            sp_ok_u32 = False
+                elif k == 'bcond':
+                    r_s, w_s = self._gpr_rw_from_code(ins.cond)
+                    must_w = set()
+                    if 'sp' in r_s:
+                        sp_ok_u32 = False
+                    is_c = False
+                elif k == 'bl':
+                    t_bl = resolve_t(ins.target)
+                    plt_c = classify_plt(t_bl)
+                    leaf = None if plt_c else classify_leaf(t_bl)
+                    if plt_c and plt_c[0] in ('math_f1', 'math_f2', 'math_d1', 'math_d2'):
+                        r_s, w_s, must_w, is_c = set(), {30}, {30}, False
+                        has_ppc_calls = True
+                        has_arm_calls = True
+                    elif plt_c and plt_c[0] in ('tls_get', 'hk_tls_get'):
+                        r_s, w_s, must_w, is_c = {0}, {0}, {0}, False
+                    elif plt_c and plt_c[0] == 'tls_set':
+                        r_s, w_s, must_w, is_c = {0, 1}, set(), set(), False
+                    elif plt_c and plt_c[0] == 'sys_tick':
+                        r_s, w_s, must_w, is_c = set(), {0}, {0}, False
+                        has_ppc_calls = True
+                    elif plt_c and plt_c[0] == 'core_num':
+                        r_s, w_s, must_w, is_c = set(), {0}, {0}, False
+                        has_ppc_calls = True
+                    elif plt_c and plt_c[0] == 'noop_ret':
+                        r_s, w_s, must_w, is_c = set(), set(), set(), False
+                    elif plt_c and plt_c[0] == 'add_x0_24':
+                        r_s, w_s, must_w, is_c = {0}, {0}, {0}, False
+                    elif plt_c and plt_c[0] in ('u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5'):
+                        r_s, w_s, must_w, is_c = {0}, {0}, {0}, False
+                    elif plt_c and plt_c[0] == 'safe_str_term':
+                        r_s, w_s, must_w, is_c = {0}, set(), set(), False
+                    elif plt_c and plt_c[0] == 'cxa_guard_acquire':
+                        r_s, w_s, must_w, is_c = {0}, {0, 30}, {0, 30}, True
+                        has_ppc_calls = True
+                        has_arm_calls = True
+                    elif leaf is not None:
+                        r_s = set(leaf['r'])
+                        w_s = set(leaf['w'])
+                        must_w = set(leaf['must_w'])
+                        is_c = False
+                        if leaf['uses_sp']:
+                            sp_ok_u32 = False
+                    else:
+                        r_s, w_s, must_w, is_c = set(), {30}, {30}, True
+                        has_arm_calls = True
+                        has_ppc_calls = True
+                elif k == 'blr':
+                    rn = bits(self.word(pc), 5, 5)
+                    r_s = {rn} if rn != 31 else set()
+                    w_s, must_w = {30}, {30}
+                    is_c = True
+                    has_arm_calls = True
+                    has_ppc_calls = True
+                elif k == 'br':
+                    rn = bits(self.word(pc), 5, 5)
+                    r_s = {rn} if rn != 31 else set()
+                    w_s, must_w, is_c = set(), set(), False
+                else:
+                    r_s, w_s, must_w, is_c = set(), set(), set(), False
+                used_gprs |= r_s | w_s
+                written_gprs |= w_s
+                # Count real register uses/defs (exclude implicit call x30 write)
+                u_cnt = (r_s | (set() if is_c else w_s))
+                for r_u in u_cnt:
+                    (loop_uses if is_lp else nonloop_uses)[r_u] += 1
+                insn_gpr_rw[pc] = (r_s, w_s, is_c, must_w)
+
+        CALLER_SAVED_GPRS = set(range(19)) | {30}
+        CALLEE_SAVED_GPRS = set(range(19, 30)) | {'sp'}
+        CALL_INPUT_GPRS = set(range(9)) | CALLEE_SAVED_GPRS
+
+        def _call_input_mask(t, plt_c=None):
+            """Exact conservative GPR input mask for BL/tail-B to target t."""
+            if plt_c and plt_c[0] == 'libc':
+                return {0, 1, 2} | CALLEE_SAVED_GPRS
+            if plt_c and plt_c[0] == 'sead_cs':
+                return {0} | CALLEE_SAVED_GPRS
+            if plt_c is None and direct_ok(t) and t not in self.scratch_in_targets and t not in self.setjmp:
+                c_args = self.callee_arg_reads.get(t)
+                if c_args is not None:
+                    return c_args | CALLEE_SAVED_GPRS
+            return CALL_INPUT_GPRS
+
+        def _call_use_gprs(pc, ins, reg_set):
+            if ins.kind == 'op':  # rt_svc
+                return set(reg_set)
+            if ins.kind == 'bl':
+                t = resolve_t(ins.target)
+                plt_c = classify_plt(t)
+                if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                    return reg_set & ({0} | CALLEE_SAVED_GPRS)
+                if t in self.setjmp or t in self.scratch_in_targets:
+                    return set(reg_set)
+                return reg_set & _call_input_mask(t, plt_c)
+            if ins.kind == 'blr':
+                rn = bits(self.word(pc), 5, 5)
+                res = reg_set & CALL_INPUT_GPRS
+                if rn != 31 and rn in reg_set:
+                    res = res | {rn}
+                return res
+            return set(reg_set)
+
+        def _is_standard_call(ins):
+            if ins.kind == 'blr':
+                return True
+            if ins.kind == 'bl':
+                t = resolve_t(ins.target)
+                if t in self.setjmp or t in self.scratch_in_targets:
+                    return False
+                plt_c = classify_plt(t)
+                if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                    return False
+                return True
+            return False
+
+        def _run_gpr_liveness(reg_set, rfa, call_flushes=None, exit_flushes=None):
+            abi_ret = reg_set if rfa else (reg_set & (set(range(8)) | set(range(19, 31)) | {'sp'}))
+            b_use = [set() for _ in range(nbb)]
+            b_def = [set() for _ in range(nbb)]
+            b_exit = [set() for _ in range(nbb)]
+            for i in range(nbb):
+                u, d = set(), set()
+                for pc in bb_pcs[i]:
+                    r_s, w_s, is_c, must_w = insn_gpr_rw[pc]
+                    if is_c:
+                        ins_c = self.lift(pc, turbo_mem=True)
+                        if call_flushes is not None:
+                            cu = call_flushes.get(pc, set()) & reg_set
+                        else:
+                            cu = _call_use_gprs(pc, ins_c, reg_set)
+                        u |= (cu - d)
+                        if _is_standard_call(ins_c):
+                            d |= (CALLER_SAVED_GPRS & reg_set)
+                        else:
+                            d |= (must_w & reg_set)
+                    else:
+                        u |= ((r_s & reg_set) - d)
+                        d |= (must_w & reg_set)
+                b_use[i] = u
+                b_def[i] = d
+                if exit_flushes is not None:
+                    b_exit[i] = exit_flushes[i] & reg_set
+                elif bb_pcs[i]:
+                    last_ins = self.lift(bb_pcs[i][-1], turbo_mem=True)
+                    k = last_ins.kind
+                    if k == 'ret':
+                        b_exit[i] = set(abi_ret)
+                    elif k == 'b' and not (entry <= last_ins.target < end):
+                        t_e = resolve_t(last_ins.target)
+                        if direct_ok(t_e) and t_e not in self.scratch_in_targets and t_e not in self.setjmp and not rfa:
+                            b_exit[i] = reg_set & (_call_input_mask(t_e) | {30})
+                        else:
+                            b_exit[i] = set(reg_set)
+                    elif k == 'br':
+                        b_exit[i] = set(reg_set)
+                    elif k == 'bcond' and not (entry <= last_ins.target < end):
+                        b_exit[i] = set(reg_set)
+                    elif k == 'trap':
+                        b_exit[i] = set(reg_set)
+                    elif i == nbb - 1 and k not in ('b', 'br', 'ret', 'trap'):
+                        b_exit[i] = set(reg_set)
+            lv_in = [set() for _ in range(nbb)]
+            lv_out = [set(b_exit[i]) for i in range(nbb)]
+            ch = True
+            while ch:
+                ch = False
+                for i in range(nbb - 1, -1, -1):
+                    out_s = set(b_exit[i])
+                    for s in bb_succ[i]:
+                        out_s |= lv_in[s]
+                    in_s = b_use[i] | (out_s - b_def[i])
+                    if out_s != lv_out[i] or in_s != lv_in[i]:
+                        lv_out[i] = out_s
+                        lv_in[i] = in_s
+                        ch = True
+            c_la = {}
+            for i in range(nbb):
+                lv = set(lv_out[i])
+                for pc in reversed(bb_pcs[i]):
+                    r_s, w_s, is_c, must_w = insn_gpr_rw[pc]
+                    if is_c:
+                        ins_c = self.lift(pc, turbo_mem=True)
+                        c_la[pc] = set(lv)
+                        if call_flushes is not None:
+                            cu = call_flushes.get(pc, set()) & reg_set
+                        else:
+                            cu = _call_use_gprs(pc, ins_c, reg_set)
+                        if _is_standard_call(ins_c):
+                            lv = (lv - CALLER_SAVED_GPRS) | cu
+                        else:
+                            lv = (lv - (must_w & reg_set)) | cu
+                    else:
+                        lv = (lv - (must_w & reg_set)) | (r_s & reg_set)
+            return lv_in, lv_out, c_la, abi_ret
+
+        # Preliminary liveness over ALL used GPRs to detect outlined ret_flush_all & call_crossings
+        ret_flush_all = is_split_chunk or (entry in self.ret_flush_all_set)
+        if not all_labels and used_gprs:
+            raw_in, _, raw_cla, _ = _run_gpr_liveness(used_gprs, ret_flush_all)
+            if not ret_flush_all and nbb > 0 and any(r in raw_in[0] for r in range(9, 19)):
+                ret_flush_all = True
+                raw_in, _, raw_cla, _ = _run_gpr_liveness(used_gprs, True)
+
+            call_crossings = Counter()
+            for pc, la_s in raw_cla.items():
+                ins_c = self.lift(pc, turbo_mem=True)
+                if ins_c.kind == 'bl':
+                    plt_c = classify_plt(resolve_t(ins_c.target))
+                    if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                        continue
+                for r in la_s:
+                    if r in CALLER_SAVED_GPRS:
+                        call_crossings[r] += 1
+
+            # Wave 25 Exact Pointer-Only & 32-bit Narrowing Dataflow Pass (100% bit-exact!)
+            # Lattice: V_TOP=0 < V_SMALL=1 (<0x1000000) < V_PTR=2 (<0x50000000) < V_U32=3 (<2^32) < V_UNK=4
+            V_TOP, V_SMALL, V_PTR, V_U32, V_UNK = 0, 1, 2, 3, 4
+            pc_info = {}     # pc -> (deref_r, zero32_r, ptr_r, hard64_r, defs, prop_edges)
+            null_chk_bb = {} # bi -> (reg, nz_target_bi)
+            for bi in range(nbb):
+                pcs_b = bb_pcs[bi]
+                for p_i, pc in enumerate(pcs_b):
+                    deref_r, zero32_r, ptr_r, hard64_r = set(), set(), set(), set()
+                    defs = []        # (r, dkind, darg)
+                    prop_edges = []  # (rd, src, kind) where kind in ('mov', 'add_ptr', 'csel')
+                    if pc in adrp_fused:
+                        fk, d_a, addr_a = adrp_fused[pc]
+                        if fk == 'add':
+                            if addr_a < 0x50000000:
+                                defs.append((d_a, 'ptr', None))
+                            elif addr_a < 0x100000000:
+                                defs.append((d_a, 'u32', None))
+                            else:
+                                defs.append((d_a, 'hard64_w', None))
+                        elif fk == 'ld32':
+                            defs.append((d_a, 'u32', None))
+                        elif fk == 'ld64':
+                            if addr_a == 0x029bc7d0:
+                                defs.append((d_a, 'hard64_w', None))
+                            elif addr_a in self.got_ptr_slots:
+                                defs.append((d_a, 'ptr', None))
+                            else:
+                                defs.append((d_a, 'unknown_can_d1', None))
+                        pc_info[pc] = (deref_r, zero32_r, ptr_r, hard64_r, defs, prop_edges)
+                        continue
+                    w = self.word(pc)
+                    ins = self.lift(pc, turbo_mem=True)
+                    k = ins.kind
+                    r_s, w_s, is_c, _ = insn_gpr_rw[pc]
+                    pr_skip = prologue_save_regs.get(pc, ())
+                    ep_skip = epilogue_restore_regs.get(pc, ())
+
+                    # Any load/store class instruction (non-literal) dereferences base rn!
+                    op0_w = bits(w, 25, 4)
+                    if k == 'op' and (op0_w & 0b0101) == 0b0100 and bits(w, 27, 3) != 0b011:
+                        rn_ls = bits(w, 5, 5)
+                        if rn_ls < 31:
+                            deref_r.add(rn_ls)
+
+                    if k == 'op':
+                        bf_chk = self._decode_fast_bitfield(w)
+                        sl_chk = self._decode_stp_ldp64(w)
+                        if 'g_ld64_r(' in ins.code:
+                            m_g = re.search(r'g_ld64_r\(c,\s*(\d+),', ins.code)
+                            if m_g:
+                                defs.append((int(m_g.group(1)), 'hard64_w', None))
+                        elif pc in nonadj_got_ld:
+                            rd_g, _ = nonadj_got_ld[pc]
+                            if rd_g < 31:
+                                defs.append((rd_g, 'ptr', None))
+                        elif pc in fused_prod:
+                            prod = fused_prod[pc][1]
+                            if prod['kind'] != 'fcmp_s':
+                                if prod['sf']:
+                                    m_b32 = _RE_LIT64_CONST.match(prod['b']) if (prod['kind'] == 'ands' and not prod.get('inv_b')) else None
+                                    if m_b32 is not None and int(m_b32.group(1), 16) < 0x100000000:
+                                        if prod['rd'] < 31:
+                                            defs.append((prod['rd'], 'u32', None))
+                                    elif prod['kind'] == 'subs' and prod['rd'] == 31 and re.fullmatch(r'c->x\[\d+\]', prod['a'].strip()):
+                                        # CMP Xn, #imm or CMP Xn, Xm (exact when operands have upper32 == 0!)
+                                        ra = int(prod['a'].strip()[5:-1])
+                                        pb_s = prod['b'].strip()
+                                        m_pb_lit = _RE_LIT64_CONST.match(pb_s)
+                                        m_pb_reg = re.fullmatch(r'c->x\[(\d+)\]', pb_s)
+                                        if m_pb_lit is not None and int(m_pb_lit.group(1), 16) < 0x100000000:
+                                            zero32_r.add(ra)
+                                            # Check pure null-check CMP Xn, #0 fused with B.EQ/B.NE at BB end!
+                                            if int(m_pb_lit.group(1), 16) == 0:
+                                                cons_pc, _, cons_f, is_adj_f, _ = fused_prod[pc]
+                                                if cons_f['kind'] == 'bcond' and cons_f['cond'] in (0, 1) and cons_pc == pcs_b[-1]:
+                                                    tgt_bi = bb_idx.get(cons_f['target'])
+                                                    nz_bi = (bi + 1) if cons_f['cond'] == 0 else tgt_bi
+                                                    if nz_bi is not None and 0 <= nz_bi < nbb:
+                                                        null_chk_bb[bi] = (ra, nz_bi)
+                                        elif m_pb_reg is not None:
+                                            zero32_r.add(ra)
+                                            zero32_r.add(int(m_pb_reg.group(1)))
+                                        else:
+                                            self._check_code_gpr_64(prod['a'] + '; ' + prod['b'] + ';', hard64_r)
+                                    else:
+                                        self._check_code_gpr_64(prod['a'] + '; ' + prod['b'] + ';', hard64_r)
+                                        if prod['rd'] < 31:
+                                            defs.append((prod['rd'], 'hard64_w', None))
+                                else:
+                                    self._check_code_gpr_64(prod['a'] + '; ' + prod['b'] + ';', hard64_r)
+                                    if prod['rd'] < 31:
+                                        defs.append((prod['rd'], 'u32', None))
+                        elif pc in fused_cons:
+                            cons = fused_cons[pc][2]
+                            if cons['kind'] == 'csel':
+                                if cons['sf']:
+                                    rd_c, rn_c, rm_c = cons['rd'], cons['rn'], cons['rm']
+                                    if cons['op'] == 0 and cons['o2'] == 0 and rd_c < 31:
+                                        defs.append((rd_c, 'csel', (rn_c, rm_c)))
+                                        if rn_c < 31:
+                                            prop_edges.append((rd_c, rn_c, 'csel'))
+                                        if rm_c < 31:
+                                            prop_edges.append((rd_c, rm_c, 'csel'))
+                                    else:
+                                        for rx in (rd_c, rn_c, rm_c):
+                                            if rx < 31:
+                                                hard64_r.add(rx)
+                                        if rd_c < 31:
+                                            defs.append((rd_c, 'hard64_w', None))
+                                elif cons['rd'] < 31:
+                                    defs.append((cons['rd'], 'u32', None))
+                        elif use_f32_fast and pc in decoded_f32 and decoded_f32[pc]['op'].startswith('f32_'):
+                            df = decoded_f32[pc]
+                            op = df['op']
+                            if op in ('f32_ld_x', 'f32_st_x'):
+                                if df['rm'] < 31 and df['option'] not in (2, 6):
+                                    hard64_r.add(df['rm'])
+                            elif op in ('f32_ld_s', 'f32_st_s'):
+                                if df['kind'] in (1, 3) and df['rn'] < 31:
+                                    hard64_r.add(df['rn'])
+                            elif op in ('f32_ldp', 'f32_stp'):
+                                if df['mode'] in (1, 3) and df['rn'] < 31:
+                                    hard64_r.add(df['rn'])
+                            elif op == 'f32_fromint' and df['sf'] and df['n'] < 31:
+                                hard64_r.add(df['n'])
+                            elif op == 'f32_toint' and df['d'] < 31:
+                                defs.append((df['d'], 'hard64_w' if df['sf'] else 'u32', None))
+                            elif op == 'f32_to_gpr' and df['d'] < 31:
+                                defs.append((df['d'], 'u32', None))
+                        elif sl_chk is not None:
+                            if sl_chk['mode'] in (1, 3) and sl_chk['rn'] < 31:
+                                hard64_r.add(sl_chk['rn'])
+                            if sl_chk['L'] == 0:
+                                for rt_s in (sl_chk['rt'], sl_chk['rt2']):
+                                    if rt_s < 31 and rt_s not in pr_skip:
+                                        zero32_r.add(rt_s)
+                            else:
+                                for rt_l in (sl_chk['rt'], sl_chk['rt2']):
+                                    if rt_l < 31 and rt_l not in ep_skip:
+                                        defs.append((rt_l, 'unknown_can_d1', None))
+                        elif bf_chk is not None:
+                            if bf_chk['rn_needs_64'] and bf_chk['rn'] < 31:
+                                hard64_r.add(bf_chk['rn'])
+                            if bf_chk['rd'] < 31:
+                                defs.append((bf_chk['rd'], 'unknown_no_d1' if bf_chk['rd_needs_64'] else 'u32', None))
+                        elif (w & 0x9F000000) in (0x90000000, 0x10000000):  # ADRP / ADR
+                            rd_a = w & 31
+                            if rd_a < 31:
+                                imm_a = sext((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
+                                val_a = (((pc & ~0xFFF) + (imm_a << 12)) if (w & 0x80000000) else (pc + imm_a)) & 0xFFFFFFFFFFFFFFFF
+                                defs.append((rd_a, 'ptr' if val_a < 0x50000000 else ('u32' if val_a < 0x100000000 else 'hard64_w'), None))
+                        elif (w & 0xFFE0FFE0) == 0xAA0003E0 and (w & 31) < 31 and bits(w, 16, 5) < 31:  # MOV Xd, Xm
+                            rd_m, rm_m = w & 31, bits(w, 16, 5)
+                            defs.append((rd_m, 'mov', rm_m))
+                            prop_edges.append((rd_m, rm_m, 'mov'))
+                        elif (w & 0xFF800000) == 0x91000000 and (w & 31) < 31:  # ADD Xd, Xn/SP, #imm12
+                            rd_i, rn_i = w & 31, bits(w, 5, 5)
+                            if rn_i == 31:
+                                defs.append((rd_i, 'ptr' if sp_ok_u32 else 'hard64_w', None))
+                            else:
+                                ptr_r.add(rn_i)
+                                defs.append((rd_i, 'add_ptr', rn_i))
+                                prop_edges.append((rd_i, rn_i, 'add_ptr'))
+                        elif (w & 0xFFE0FC00) == 0x8B000000 and (w & 31) < 31 and bits(w, 5, 5) < 31 and bits(w, 16, 5) < 31:
+                            # ADD Xd, Xn, Xm (unshifted 64-bit reg+reg ADD: exact 32-bit when V_PTR + V_SMALL!)
+                            rd_a, rn_a, rm_a = w & 31, bits(w, 5, 5), bits(w, 16, 5)
+                            defs.append((rd_a, 'add_reg_ptr', (rn_a, rm_a)))
+                            prop_edges.append((rd_a, rn_a, 'add_reg_ptr'))
+                            prop_edges.append((rd_a, rm_a, 'add_reg_ptr'))
+                        elif (w & 0x7F800000) == 0x52800000 and (w & 31) < 31 and bits(w, 21, 2) == 0:  # MOVZ Wd/Xd, #imm16 (hw=0 -> < 0x10000)
+                            defs.append((w & 31, 'small', None))
+                        elif (w & 0xFF800000) == 0x72800000 and (w & 31) < 31 and bits(w, 21, 2) == 1 and bits(w, 5, 16) < 0x100:  # MOVK Wd, #imm<0x100, LSL #16
+                            defs.append((w & 31, 'movk_small', w & 31))
+                        elif (w & 0xFFC00000) == 0xF9400000 or (w & 0xFFE00C00) in (0xF8400000, 0xF8600800):  # non-wb LDR Xd
+                            rd_l = w & 31
+                            if rd_l < 31 and rd_l not in ep_skip:
+                                defs.append((rd_l, 'unknown_can_d1', None))
+                        elif (w & 0xFFE00400) == 0xF8400400 and bits(w, 10, 2) in (1, 3):  # wb LDR Xd
+                            rn_l, rd_l = bits(w, 5, 5), w & 31
+                            if rn_l < 31:
+                                hard64_r.add(rn_l)
+                            if rd_l < 31 and rd_l not in ep_skip:
+                                defs.append((rd_l, 'unknown_can_d1', None))
+                        elif (w & 0xFFC00000) == 0xF9000000 or (w & 0xFFE00C00) in (0xF8000000, 0xF8200800):  # non-wb STR Xt
+                            rt_s = w & 31
+                            if rt_s < 31 and rt_s not in pr_skip:
+                                zero32_r.add(rt_s)
+                        elif (w & 0xFFE00400) == 0xF8000400 and bits(w, 10, 2) in (1, 3):  # wb STR Xt
+                            rn_s, rt_s = bits(w, 5, 5), w & 31
+                            if rn_s < 31:
+                                hard64_r.add(rn_s)
+                            if rt_s < 31 and rt_s not in pr_skip:
+                                zero32_r.add(rt_s)
+                        elif _RE_TURBO_LDA.match(ins.code.strip()):
+                            m_lda = _RE_TURBO_LDA.match(ins.code.strip())
+                            rd_t = int(m_lda.group(1))
+                            if rd_t < 31:
+                                defs.append((rd_t, 'u32', None))
+                            if m_lda.group(4) is not None:
+                                deref_r.add(int(m_lda.group(4)))
+                        elif (bits(w, 25, 4) & 0b0111) == 0b0101 and bits(w, 28, 1) == 1 and bits(w, 21, 4) == 4 and bits(w, 31, 1) == 1 and bits(w, 30, 1) == 0 and bits(w, 10, 2) == 0:
+                            # Unfused CSEL Xd, Xn, Xm, cond (sf=1, op=0, o2=0)
+                            rd_c, rn_c, rm_c = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5)
+                            if rd_c < 31:
+                                defs.append((rd_c, 'csel', (rn_c, rm_c)))
+                                if rn_c < 31:
+                                    prop_edges.append((rd_c, rn_c, 'csel'))
+                                if rm_c < 31:
+                                    prop_edges.append((rd_c, rm_c, 'csel'))
+                        else:
+                            tmp_n64 = set()
+                            self._check_code_gpr_64(ins.code, tmp_n64)
+                            for rr in r_s:
+                                if isinstance(rr, int) and rr in tmp_n64:
+                                    hard64_r.add(rr)
+                            for ww in w_s:
+                                if isinstance(ww, int):
+                                    if ww in tmp_n64:
+                                        # Allow D1 pointer proof on 64-bit ADD/SUB/MADD pointer arithmetic (e.g. array indexing)!
+                                        can_d1 = (bits(w, 25, 4) & 0b0111) == 0b0101 and (bits(w, 24, 4) == 0b1011)
+                                        defs.append((ww, 'unknown_can_d1' if can_d1 else 'unknown_no_d1', None))
+                                    else:
+                                        defs.append((ww, 'u32', None))
+                    elif k == 'bcond':
+                        m_cbz = _RE_CBZ64.match(ins.cond.strip())
+                        if m_cbz:
+                            rc = int(m_cbz.group(1))
+                            zero32_r.add(rc)
+                            if p_i == len(pcs_b) - 1:
+                                tgt_bi = bb_idx.get(ins.target)
+                                nz_bi = (bi + 1) if m_cbz.group(2) == '==' else tgt_bi
+                                if nz_bi is not None and 0 <= nz_bi < nbb:
+                                    null_chk_bb[bi] = (rc, nz_bi)
+                        else:
+                            self._check_code_gpr_64(ins.cond, hard64_r)
+                    elif k == 'bl':
+                        t_bl = resolve_t(ins.target)
+                        plt_c = classify_plt(t_bl)
+                        leaf = None if plt_c else classify_leaf(t_bl)
+                        if plt_c:
+                            pk = plt_c[0]
+                            if pk in ('tls_get', 'hk_tls_get', 'sys_tick'):
+                                defs.append((0, 'hard64_w', None))
+                            elif pk == 'tls_set':
+                                hard64_r.add(1)
+                            elif pk in ('core_num', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5'):
+                                if pk != 'core_num':
+                                    deref_r.add(0)
+                                defs.append((0, 'u32', None))
+                            elif pk == 'safe_str_term':
+                                deref_r.add(0)
+                            elif pk == 'add_x0_24':
+                                ptr_r.add(0)
+                                defs.append((0, 'add_ptr', 0))
+                                prop_edges.append((0, 0, 'add_ptr'))
+                            elif pk == 'cxa_guard_acquire':
+                                deref_r.add(0)
+                                defs.append((0, 'u32', None))
+                        elif leaf is not None:
+                            hard64_r |= leaf['needs_64']
+                            for ww in leaf['w']:
+                                if isinstance(ww, int):
+                                    defs.append((ww, 'hard64_w' if ww in leaf['needs_64'] else 'u32', None))
+                    elif k in ('blr', 'br'):
+                        rn_b = bits(w, 5, 5)
+                        if rn_b < 31:
+                            deref_r.add(rn_b)
+                    pc_info[pc] = (deref_r, zero32_r, ptr_r, hard64_r, defs, prop_edges)
+
+            # Rule D1: Straight-line (or pure null-check) unconditional dereference proof
+            def _is_d1_ptr(bi_start, idx_start, reg0):
+                if is_split_chunk:
+                    return False
+                def _scan_bb(bi_s, i_s, aliases_in):
+                    al = set(aliases_in)
+                    pcs_s = bb_pcs[bi_s]
+                    for j in range(i_s, len(pcs_s)):
+                        pc_j = pcs_s[j]
+                        dr_j, _, _, _, defs_j, _ = pc_info[pc_j]
+                        if dr_j & al:
+                            return True, al
+                        r_j, w_j, is_c_j, _ = insn_gpr_rw[pc_j]
+                        if is_c_j:
+                            ins_j = self.lift(pc_j, turbo_mem=True)
+                            if _is_standard_call(ins_j):
+                                al -= CALLER_SAVED_GPRS
+                            else:
+                                al.clear()
+                        else:
+                            # Propagate MOV Xd, Xsrc into alias set before removing overwritten regs
+                            mov_add = set()
+                            for rd_d, dk_d, da_d in defs_j:
+                                if dk_d == 'mov' and da_d in al:
+                                    mov_add.add(rd_d)
+                            al -= w_j
+                            al -= epilogue_restore_regs.get(pc_j, set())
+                            al |= mov_add
+                        if not al:
+                            return False, al
+                    return False, al
+                hit, al_end = _scan_bb(bi_start, idx_start, {reg0})
+                if hit:
+                    return True
+                nc = null_chk_bb.get(bi_start)
+                if nc is not None and nc[0] in al_end:
+                    hit2, _ = _scan_bb(nc[1], 0, al_end)
+                    if hit2:
+                        return True
+                return False
+
+            d1_entry_ptr = {r for r in range(31) if r in raw_in[0] and _is_d1_ptr(0, 0, r)} if (nbb > 0 and not is_split_chunk) else set()
+            d1_def_ptr = set()
+            for bi in range(nbb):
+                pcs_b = bb_pcs[bi]
+                for p_i, pc in enumerate(pcs_b):
+                    _, _, _, _, defs_p, _ = pc_info[pc]
+                    _, _, is_c_p, _ = insn_gpr_rw[pc]
+                    if is_c_p:
+                        ins_c = self.lift(pc, turbo_mem=True)
+                        if _is_standard_call(ins_c) and _is_d1_ptr(bi, p_i + 1, 0):
+                            d1_def_ptr.add((pc, 0))
+                    else:
+                        for rd_d, dk_d, _ in defs_p:
+                            if dk_d in ('unknown_can_d1', 'add_ptr', 'add_reg_ptr', 'csel') and _is_d1_ptr(bi, p_i + 1, rd_d):
+                                d1_def_ptr.add((pc, rd_d))
+
+            # Forward lattice (val_in[bi][0..30], md_in[bi])
+            def _step_ptr_pc(pc, st, md):
+                _, _, _, _, defs_p, _ = pc_info[pc]
+                _, w_s_p, is_c_p, _ = insn_gpr_rw[pc]
+                if is_c_p:
+                    ins_c = self.lift(pc, turbo_mem=True)
+                    if ins_c.kind == 'bl':
+                        t_c = resolve_t(ins_c.target)
+                        plt_c = classify_plt(t_c)
+                        if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                            st[0] = V_U32
+                            md.add(0)
+                            return
+                        if t_c in self.setjmp or t_c in self.scratch_in_targets:
+                            for r_i in range(31):
+                                st[r_i] = V_UNK
+                            md.clear()
+                            return
+                        md -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
+                        for r_i in CALLER_SAVED_GPRS:
+                            st[r_i] = V_UNK
+                        if (pc, 0) in d1_def_ptr:
+                            st[0] = V_PTR
+                    elif ins_c.kind == 'blr':
+                        md -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
+                        for r_i in CALLER_SAVED_GPRS:
+                            st[r_i] = V_UNK
+                        if (pc, 0) in d1_def_ptr:
+                            st[0] = V_PTR
+                    else:  # rt_svc
+                        for r_i in range(31):
+                            st[r_i] = V_UNK
+                        md.clear()
+                    return
+                new_vals = []
+                for rd_d, dk_d, da_d in defs_p:
+                    if dk_d == 'small':
+                        nv = V_SMALL
+                    elif dk_d == 'movk_small':
+                        nv = V_SMALL if st[da_d] == V_SMALL else V_U32
+                    elif dk_d == 'ptr':
+                        nv = V_PTR
+                    elif dk_d == 'u32':
+                        nv = V_U32
+                    elif dk_d == 'mov':
+                        nv = st[da_d] if da_d < 31 else V_SMALL
+                    elif dk_d == 'add_ptr':
+                        nv = V_PTR if (st[da_d] <= V_PTR or (pc, rd_d) in d1_def_ptr) else V_UNK
+                    elif dk_d == 'add_reg_ptr':
+                        s1, s2 = st[da_d[0]], st[da_d[1]]
+                        if (s1 <= V_PTR and s2 == V_SMALL) or (s2 <= V_PTR and s1 == V_SMALL):
+                            nv = V_PTR
+                        elif (pc, rd_d) in d1_def_ptr:
+                            nv = V_PTR
+                        else:
+                            nv = V_UNK
+                    elif dk_d == 'csel':
+                        s1 = V_SMALL if da_d[0] == 31 else st[da_d[0]]
+                        s2 = V_SMALL if da_d[1] == 31 else st[da_d[1]]
+                        sv = s1 if s1 >= s2 else s2
+                        nv = V_PTR if (sv == V_UNK and (pc, rd_d) in d1_def_ptr) else sv
+                    elif dk_d == 'unknown_can_d1':
+                        nv = V_PTR if (pc, rd_d) in d1_def_ptr else V_UNK
+                    else:
+                        nv = V_UNK
+                    new_vals.append((rd_d, nv))
+                for rd_d, nv in new_vals:
+                    st[rd_d] = nv
+                for ww in w_s_p:
+                    if isinstance(ww, int):
+                        md.add(ww)
+                md -= epilogue_restore_regs.get(pc, set())
+
+            val_in = [[V_TOP] * 31 for _ in range(nbb)]
+            md_in = [set() for _ in range(nbb)]
+            vis_p = [False] * nbb
+            if nbb > 0:
+                seed_p = sorted({bb_idx[e] for e in (chunk_entry_pcs or (entry,)) if e in bb_idx} | {0})
+                q_p = list(seed_p)
+                for sb in seed_p:
+                    vis_p[sb] = True
+                    val_in[sb] = [V_PTR if (sb == 0 and r in d1_entry_ptr) else V_UNK for r in range(31)]
+                    md_in[sb] = set(range(31)) if is_split_chunk else set()
+                while q_p:
+                    bi = q_p.pop(0)
+                    st_b = list(val_in[bi])
+                    md_b = set(md_in[bi])
+                    for pc in bb_pcs[bi]:
+                        _step_ptr_pc(pc, st_b, md_b)
+                    for s in bb_succ[bi]:
+                        if not vis_p[s]:
+                            vis_p[s] = True
+                            val_in[s] = list(st_b)
+                            md_in[s] = set(md_b)
+                            q_p.append(s)
+                        else:
+                            ch_p = False
+                            vs = val_in[s]
+                            for r_i in range(31):
+                                if st_b[r_i] > vs[r_i]:
+                                    vs[r_i] = st_b[r_i]
+                                    ch_p = True
+                            if not md_b.issubset(md_in[s]):
+                                md_in[s] |= md_b
+                                ch_p = True
+                            if ch_p and s not in q_p:
+                                q_p.append(s)
+                for bi in range(nbb):
+                    if not vis_p[bi]:
+                        val_in[bi] = [V_UNK] * 31
+                        md_in[bi] = set(range(31))
+
+            # Verify every use, call flush, and exit flush against val_in -> exact final needs_64!
+            abi_ret_int = set(range(31)) if ret_flush_all else (set(range(8)) | set(range(19, 31)))
+            dep_if_rd_64 = []  # (rd, src)
+            for bi in range(nbb):
+                st_b = list(val_in[bi])
+                md_b = set(md_in[bi])
+                pcs_b = bb_pcs[bi]
+                for pc in pcs_b:
+                    dr_p, z32_p, ptr_p, h64_p, defs_p, pedges_p = pc_info[pc]
+                    _, _, is_c_p, _ = insn_gpr_rw[pc]
+                    needs_64 |= h64_p
+                    for rd_d, dk_d, _ in defs_p:
+                        if dk_d == 'hard64_w':
+                            needs_64.add(rd_d)
+                    for r_z in z32_p:
+                        if st_b[r_z] == V_UNK:
+                            needs_64.add(r_z)
+                    for r_p in ptr_p:
+                        if st_b[r_p] > V_PTR:
+                            needs_64.add(r_p)
+                    for rd_d, dk_d, da_d in defs_p:
+                        if dk_d == 'add_reg_ptr':
+                            s1, s2 = st_b[da_d[0]], st_b[da_d[1]]
+                            if not ((s1 <= V_PTR and s2 == V_SMALL) or (s2 <= V_PTR and s1 == V_SMALL)):
+                                needs_64.add(da_d[0])
+                                needs_64.add(da_d[1])
+                    for rd_e, src_e, ek_e in pedges_p:
+                        if st_b[src_e] == V_UNK or (ek_e == 'add_ptr' and st_b[src_e] > V_PTR):
+                            dep_if_rd_64.append((rd_e, src_e))
+                    if is_c_p:
+                        ins_c = self.lift(pc, turbo_mem=True)
+                        if ins_c.kind == 'bl':
+                            t_c = resolve_t(ins_c.target)
+                            plt_c = classify_plt(t_c)
+                            if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                                fmask = md_b - {30}
+                            elif t_c in self.setjmp or t_c in self.scratch_in_targets:
+                                fmask = md_b - {30}
+                            else:
+                                fmask = (md_b & _call_input_mask(t_c, plt_c)) - {30}
+                        elif ins_c.kind == 'blr':
+                            rn_c = bits(self.word(pc), 5, 5)
+                            if hot0_blr_mode in ('ic', 'local'):
+                                fmask = (md_b & CALL_INPUT_GPRS) - {30}
+                            else:
+                                mask_b = CALL_INPUT_GPRS | ({rn_c} if rn_c < 31 else set())
+                                fmask = (md_b & mask_b) - (set() if rn_c == 30 else {30})
+                        else:  # rt_svc
+                            fmask = set(md_b)
+                        for r_f in fmask:
+                            if isinstance(r_f, int) and st_b[r_f] == V_UNK:
+                                needs_64.add(r_f)
+                    _step_ptr_pc(pc, st_b, md_b)
+                    # Check exit flushes at block-terminating or conditional-external-branch instructions
+                    if not is_c_p and pc not in adrp_fused:
+                        ins_e = self.lift(pc, turbo_mem=True)
+                        ek = ins_e.kind
+                        emask = None
+                        if ek == 'ret':
+                            emask = md_b & abi_ret_int
+                        elif ek == 'b' and not (entry <= ins_e.target < end):
+                            t_e = resolve_t(ins_e.target)
+                            plt_e = classify_plt(t_e)
+                            if plt_e and plt_e[0] in ('tls_get', 'hk_tls_get', 'sys_tick', 'tls_set'):
+                                emask = md_b & abi_ret_int
+                                if plt_e[0] == 'tls_set':
+                                    needs_64.add(1)
+                                else:
+                                    needs_64.add(0)
+                            elif plt_e and plt_e[0] in ('noop_ret', 'core_num', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
+                                emask = md_b & abi_ret_int
+                            elif plt_e and plt_e[0] == 'add_x0_24':
+                                emask = md_b & abi_ret_int
+                                if st_b[0] > V_PTR:
+                                    needs_64.add(0)
+                            elif direct_ok(t_e) and t_e not in self.scratch_in_targets and t_e not in self.setjmp and not ret_flush_all:
+                                emask = md_b & (_call_input_mask(t_e) | {30})
+                            else:
+                                emask = md_b
+                        elif ek in ('br', 'trap'):
+                            emask = md_b
+                        elif ek == 'bcond' and not (entry <= ins_e.target < end):
+                            emask = md_b
+                        if emask:
+                            for r_f in emask:
+                                if isinstance(r_f, int) and st_b[r_f] == V_UNK:
+                                    needs_64.add(r_f)
+                if bi == nbb - 1 and pcs_b:
+                    lk_e = self.lift(pcs_b[-1], turbo_mem=True).kind
+                    if lk_e not in ('b', 'br', 'ret', 'trap'):
+                        for r_f in md_b:
+                            if isinstance(r_f, int) and st_b[r_f] == V_UNK:
+                                needs_64.add(r_f)
+            # Fixed-point backward propagation through MOV/CSEL/ADD where src was V_UNK and rd needs 64 bits
+            ch_dep = True
+            while ch_dep:
+                ch_dep = False
+                for rd_e, src_e in dep_if_rd_64:
+                    if rd_e in needs_64 and src_e not in needs_64:
+                        needs_64.add(src_e)
+                        ch_dep = True
+
+            # Register-budgeted GPR promotion (PPC750CL: u32=1 unit, u64=2 units; budget=10 w/ calls, 18 leaf)
+            budget = 10 if has_ppc_calls else 18
+            candidates = []
+            for r in used_gprs:
+                if r == 30 and has_arm_calls:
+                    continue
+                is_u32 = (r == 'sp' and sp_ok_u32) or (r != 'sp' and r not in needs_64)
+                cost = 1 if is_u32 else 2
+                wt = 3 * loop_uses[r] + nonloop_uses[r] - 2 * call_crossings[r]
+                if wt < 2 and loop_uses[r] == 0:
+                    continue
+                candidates.append((wt / cost, wt, -cost, 100 if r == 'sp' else r, r, cost))
+            candidates.sort(reverse=True)
+            promoted_gprs = set()
+            used_budget = 0
+            for _, _, _, _, r, cost in candidates:
+                if used_budget + cost <= budget:
+                    promoted_gprs.add(r)
+                    used_budget += cost
+        else:
+            promoted_gprs = set()
+
+        written_gprs &= promoted_gprs
+        narrow_u32_gprs = {r for r in promoted_gprs if r != 'sp' and r not in needs_64}
+        sp_narrow = ('sp' in promoted_gprs and sp_ok_u32)
+
+        # Final exact GPR liveness over the selected promoted_gprs set
+        gpr_live_in, gpr_live_out, call_live_after, abi_ret_gprs = _run_gpr_liveness(promoted_gprs, ret_flush_all)
+        entry_live_gprs = gpr_live_in[0] if nbb > 0 else set()
+        if is_split_chunk:
+            entry_live_gprs = set(promoted_gprs)
+
+        # Forward GPR dirty-set dataflow (eliminates redundant duplicate flushes & protects narrowed u32 upper bits!)
+        gpr_dirty_in = [set() for _ in range(nbb)]
+        edge_preflush = {}  # (src_bi, dst_bi) -> set of loop-invariant callee-saved GPRs to hoist onto entry edge
+        if promoted_gprs and nbb > 0:
+            def sim_block_dirty(bi, init_d):
+                d = set(init_d)
+                for pc in bb_pcs[bi]:
+                    if pc in adrp_fused:
+                        fk, rd_a, val_a = adrp_fused[pc]
+                        if fk == 'ld64' and val_a == 0x029bc7d0:
+                            d.discard(rd_a)
+                        elif rd_a in promoted_gprs:
+                            d.add(rd_a)
+                        continue
+                    r_s, w_s, is_c, _ = insn_gpr_rw[pc]
+                    if is_c:
+                        ins_c = self.lift(pc, turbo_mem=True)
+                        if ins_c.kind == 'bl':
+                            t_c = resolve_t(ins_c.target)
+                            plt_c = classify_plt(t_c)
+                            if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                                if 0 in promoted_gprs:
+                                    d.add(0)
+                            elif t_c in self.setjmp or t_c in self.scratch_in_targets:
+                                d.clear()
+                            else:
+                                d -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
+                        elif ins_c.kind == 'blr':
+                            d -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
+                        else:  # rt_svc
+                            d.clear()
+                    else:
+                        ins_n = self.lift(pc, turbo_mem=True)
+                        if ins_n.kind == 'op' and 'g_ld64_r(' in ins_n.code:
+                            m_g = re.search(r'g_ld64_r\(c,\s*(\d+),', ins_n.code)
+                            if m_g:
+                                d.discard(int(m_g.group(1)))
+                        else:
+                            d |= (w_s & promoted_gprs)
+                            ep_r = epilogue_restore_regs.get(pc)
+                            if ep_r:
+                                d -= ep_r
+                return d
+
+            seed_bbs = sorted({bb_idx[e] for e in (chunk_entry_pcs or (entry,)) if e in bb_idx} | {0})
+
+            def run_dirty_fp(preflush_map=None):
+                din = [set() for _ in range(nbb)]
+                q_d = list(seed_bbs)
+                vis_d = [False] * nbb
+                for sb in seed_bbs:
+                    vis_d[sb] = True
+                while q_d:
+                    bi = q_d.pop(0)
+                    out_d = sim_block_dirty(bi, din[bi])
+                    for s in bb_succ[bi]:
+                        edge_d = out_d - preflush_map.get((bi, s), set()) if preflush_map else out_d
+                        if not vis_d[s]:
+                            vis_d[s] = True
+                            din[s] = set(edge_d)
+                            q_d.append(s)
+                        elif not edge_d.issubset(din[s]):
+                            din[s] |= edge_d
+                            if s not in q_d:
+                                q_d.append(s)
+                # Conservative fallback: any BB unreachable from seeds assumes all written GPRs may be dirty
+                for bi in range(nbb):
+                    if not vis_d[bi]:
+                        din[bi] = set(written_gprs)
+                return din, vis_d
+
+            gpr_dirty_in, vis_d = run_dirty_fp()
+
+            # Loop-header pre-flush hoisting (100% bit-exact): when a full-width callee-saved GPR (x19..x29, sp)
+            # is dirty on entry to a loop header H, NEVER written in H's natural loop, and flushed by a call before
+            # every back-edge to H, hoist its c->x[r]/c->sp sync onto non-loop entry edges into H so the loop body
+            # executes ZERO redundant callee-saved stores per iteration!
+            if nbb > 1 and not is_split_chunk:
+                hoistable_pool = CALLEE_SAVED_GPRS & written_gprs
+                if hoistable_pool:
+                    bb_written = [set() for _ in range(nbb)]
+                    for bi in range(nbb):
+                        bw = set()
+                        for pc in bb_pcs[bi]:
+                            if pc in adrp_fused:
+                                _, rd_a, _ = adrp_fused[pc]
+                                if rd_a in promoted_gprs:
+                                    bw.add(rd_a)
+                            else:
+                                bw |= (insn_gpr_rw[pc][1] & promoted_gprs)
+                        bb_written[bi] = bw
+                    gpr_dirty_out = [sim_block_dirty(bi, gpr_dirty_in[bi]) for bi in range(nbb)]
+                    seed_set = set(seed_bbs)
+                    for h in range(1, nbb):
+                        if h in seed_set or not vis_d[h]:
+                            continue
+                        back_preds = [p for p in bb_pred[h] if p >= h and vis_d[p]]
+                        entry_preds = [p for p in bb_pred[h] if p < h and vis_d[p]]
+                        if not back_preds or not entry_preds:
+                            continue
+                        loop_bbs = {h}
+                        stack_lb = []
+                        for p in back_preds:
+                            if p not in loop_bbs:
+                                loop_bbs.add(p)
+                                stack_lb.append(p)
+                        while stack_lb:
+                            cur_lb = stack_lb.pop()
+                            for p in bb_pred[cur_lb]:
+                                if p not in loop_bbs:
+                                    loop_bbs.add(p)
+                                    stack_lb.append(p)
+                        loop_w = set()
+                        for lb in loop_bbs:
+                            loop_w |= bb_written[lb]
+                        cands = (gpr_dirty_in[h] & hoistable_pool) - loop_w
+                        hoist = {r for r in cands if all(r not in gpr_dirty_out[p] for p in back_preds)}
+                        if hoist:
+                            for ep in bb_pred[h]:
+                                if ep not in loop_bbs:
+                                    pf = hoist & gpr_dirty_out[ep]
+                                    if pf:
+                                        edge_preflush.setdefault((ep, h), set()).update(pf)
+                    if edge_preflush:
+                        gpr_dirty_in, vis_d = run_dirty_fp(edge_preflush)
+
+            # Exact flush-aware reload liveness: a call/exit ONLY reads local _x{r} if _x{r} is actually
+            # dirty (flushed) at that point! Eliminates dead `_x0 = c->x[0]; _x8 = c->x[8];` reloads between calls!
+            call_flushes = {}
+            exit_flushes = [set() for _ in range(nbb)]
+            for bi in range(nbb):
+                d = set(gpr_dirty_in[bi])
+                for pc in bb_pcs[bi]:
+                    if pc in adrp_fused:
+                        fk, rd_a, val_a = adrp_fused[pc]
+                        if fk == 'ld64' and val_a == 0x029bc7d0:
+                            d.discard(rd_a)
+                        elif rd_a in promoted_gprs:
+                            d.add(rd_a)
+                        continue
+                    r_s, w_s, is_c, _ = insn_gpr_rw[pc]
+                    if is_c:
+                        ins_c = self.lift(pc, turbo_mem=True)
+                        if ins_c.kind == 'bl':
+                            t_c = resolve_t(ins_c.target)
+                            plt_c = classify_plt(t_c)
+                            if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                                call_flushes[pc] = (d - {30}) | ({0} & promoted_gprs)
+                                if 0 in promoted_gprs:
+                                    d.add(0)
+                            elif t_c in self.setjmp or t_c in self.scratch_in_targets:
+                                call_flushes[pc] = set(d - {30})
+                                d.clear()
+                            else:
+                                call_flushes[pc] = (d & _call_input_mask(t_c, plt_c)) - {30}
+                                d -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
+                        elif ins_c.kind == 'blr':
+                            rn = bits(self.word(pc), 5, 5)
+                            if hot0_blr_mode in ('ic', 'local'):
+                                call_flushes[pc] = ((d & CALL_INPUT_GPRS) - {30}) | ({rn} & promoted_gprs)
+                            else:
+                                mask = CALL_INPUT_GPRS | ({rn} if rn < 31 else set())
+                                skip = set() if rn == 30 else {30}
+                                call_flushes[pc] = ((d & mask) - skip) | ({rn} & promoted_gprs)
+                            d -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
+                        else:  # rt_svc
+                            call_flushes[pc] = set(d)
+                            d.clear()
+                    else:
+                        ins_n = self.lift(pc, turbo_mem=True)
+                        if ins_n.kind == 'op' and 'g_ld64_r(' in ins_n.code:
+                            m_g = re.search(r'g_ld64_r\(c,\s*(\d+),', ins_n.code)
+                            if m_g:
+                                d.discard(int(m_g.group(1)))
+                        else:
+                            d |= (w_s & promoted_gprs)
+                            ep_r = epilogue_restore_regs.get(pc)
+                            if ep_r:
+                                d -= ep_r
+                        if ins_n.kind == 'ret':
+                            exit_flushes[bi] |= (d & abi_ret_gprs)
+                        elif ins_n.kind == 'b' and not (entry <= ins_n.target < end):
+                            t_e = resolve_t(ins_n.target)
+                            plt_e = classify_plt(t_e)
+                            if plt_e and plt_e[0] in ('tls_get', 'hk_tls_get', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
+                                exit_flushes[bi] |= (d & abi_ret_gprs) | ({0} & promoted_gprs)
+                            elif plt_e and plt_e[0] == 'noop_ret':
+                                exit_flushes[bi] |= (d & abi_ret_gprs)
+                            elif plt_e and plt_e[0] == 'tls_set':
+                                exit_flushes[bi] |= (d & abi_ret_gprs) | ({0, 1} & promoted_gprs)
+                            elif direct_ok(t_e) and t_e not in self.scratch_in_targets and t_e not in self.setjmp and not ret_flush_all:
+                                exit_flushes[bi] |= (d & (_call_input_mask(t_e) | {30}))
+                            else:
+                                exit_flushes[bi] |= set(d)
+                        elif ins_n.kind in ('br', 'trap'):
+                            exit_flushes[bi] |= set(d)
+                        elif ins_n.kind == 'bcond' and not (entry <= ins_n.target < end):
+                            t_e = resolve_t(ins_n.target)
+                            plt_e = classify_plt(t_e)
+                            if plt_e and plt_e[0] in ('tls_get', 'hk_tls_get', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
+                                exit_flushes[bi] |= (d & abi_ret_gprs) | ({0} & promoted_gprs)
+                            elif plt_e and plt_e[0] == 'noop_ret':
+                                exit_flushes[bi] |= (d & abi_ret_gprs)
+                            elif plt_e and plt_e[0] == 'tls_set':
+                                exit_flushes[bi] |= (d & abi_ret_gprs) | ({0, 1} & promoted_gprs)
+                            else:
+                                exit_flushes[bi] |= set(d)
+                for s in bb_succ[bi]:
+                    pf_e = edge_preflush.get((bi, s))
+                    if pf_e:
+                        exit_flushes[bi] |= (d & pf_e)
+                if bi == nbb - 1 and bb_pcs[bi]:
+                    lk = self.lift(bb_pcs[bi][-1], turbo_mem=True).kind
+                    if lk not in ('b', 'br', 'ret', 'trap'):
+                        exit_flushes[bi] |= set(d)
+            gpr_live_in, gpr_live_out, call_live_after, abi_ret_gprs = _run_gpr_liveness(
+                promoted_gprs, ret_flush_all, call_flushes=call_flushes, exit_flushes=exit_flushes
+            )
+            entry_live_gprs = gpr_live_in[0] if (nbb > 0 and not is_split_chunk) else set(promoted_gprs)
+
+        # Step 4: FTZ-safe Native-BE `float _s0.._s31` CFG dataflow (V_CANON=0, V_F32_CLEAN=1, V_F32_DIRTY=2)
+        # CRITICAL (PPC750CL FPSCR[NI]=1 / Cemu MXCSR FTZ=1):
+        #   Untyped 32-bit values (e.g. int32 1..8,388,607 loaded by LDR Sd / FMOV Sd, Wn) look like float32 subnormals
+        #   and get flushed to 0 by `lfs -> stfs`! We prove via exact CFG backward safety (`v_unsafe`) that:
+        #   (a) f32_ld_* / f32_from_gpr ONLY enter float _s{d} when EVERY reachable use is pure FP arithmetic/compare/toint
+        #       and NEVER reaches any store, bit-copy, canonical V-reg read, call, ret, or CFG join flush;
+        #   (b) raw-bit ops (f32_st_*, f32_stp, f32_to_gpr, f32_dp1 MOV/ABS/NEG, f32_csel, f32_scalar_dup) ONLY read _s{r}
+        #       when st[r] == V_DIRTY (proven true FP result) and stay pure integer when V_CANON/V_CLEAN!
+        V_CANON, V_CLEAN, V_DIRTY = 0, 1, 2
+        bb_v_in = [[V_CANON] * 32 for _ in range(nbb)]
+        bb_v_out = [[V_CANON] * 32 for _ in range(nbb)]
+        used_f32_regs = set()
+        v_live_in = [set(range(32)) for _ in range(nbb)]
+
+        if use_f32_fast and nbb > 0:
+            abi_ret_v = set(range(32)) if ret_flush_all else set(range(16))
+            _UNTYPED_F32_LOAD_OPS = ('f32_ld_lit', 'f32_ld_u', 'f32_ld_x', 'f32_ld_s', 'f32_ldp', 'f32_from_gpr')
+
+            def _v_unsafe_rw(pc):
+                if pc in adrp_fused:
+                    return set(), set()
+                w = self.word(pc)
+                ins = self.lift(pc, turbo_mem=True)
+                if ins.kind == 'bl':
+                    t_v = resolve_t(ins.target)
+                    plt_c = classify_plt(t_v)
+                    if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
+                        return set(), set()
+                    if not plt_c and classify_leaf(t_v) is not None:
+                        return set(), set()
+                    if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                        return set(), set(range(32))
+                    if plt_c and plt_c[0] == 'math_f1':
+                        return ({0}, set()) if 0 in allowed_f32_regs else ({0}, {0})
+                    if plt_c and plt_c[0] == 'math_f2':
+                        return ({0}, set()) if (0 in allowed_f32_regs and 1 in allowed_f32_regs) else ({0}, {0, 1})
+                    if plt_c and plt_c[0] == 'math_d1':
+                        return {0}, {0}
+                    if plt_c and plt_c[0] == 'math_d2':
+                        return {0}, {0, 1}
+                    if plt_c and plt_c[0] == 'setjmp':
+                        return set(), set(range(32))
+                    if t_v in self.scratch_in_targets:
+                        return set(), set(range(32))
+                    return set(range(8)) | set(range(16, 32)), set(range(16))
+                if ins.kind == 'blr':
+                    return set(range(8)) | set(range(16, 32)), set(range(16))
+                if ins.kind == 'trap' or (ins.kind == 'op' and 'rt_svc(' in ins.code):
+                    return set(), set(range(32))
+                if ins.kind in ('b', 'bcond', 'br', 'ret'):
+                    return set(), set()
+                df = decoded_f32.get(pc)
+                if df is not None:
+                    op = df['op']
+                    if op in ('f32_dp2', 'f32_fma', 'f32_imm', 'f32_fromint'):
+                        return {df['d']}, set()
+                    if op == 'f32_dp1':
+                        if df['opc'] == 3:  # FSQRT
+                            return {df['d']}, set()
+                        return {df['d']}, {df['n']}
+                    if op in ('f32_cmp', 'f32_toint'):
+                        return set(), set()
+                    if op in ('f32_s2d', 'f32_d2s', 'f32_scalar_fromint'):
+                        return {df['d']}, {df['n']}
+                    if op == 'f32_scalar_idx':
+                        return {df['d']}, {df['m']}
+                    if op in ('f32_ld_lit', 'f32_ld_u', 'f32_ld_x', 'f32_ld_s'):
+                        return {df['rt']}, set()
+                    if op == 'f32_from_gpr':
+                        return {df['d']}, set()
+                    if op == 'f32_ldp':
+                        return {df['rt'], df['rt2']}, set()
+                    if op in ('f32_st_u', 'f32_st_x', 'f32_st_s'):
+                        return set(), {df['rt']}
+                    if op == 'f32_stp':
+                        return set(), {df['rt'], df['rt2']}
+                    if op == 'f32_to_gpr':
+                        return set(), {df['n']}
+                    if op == 'f32_csel':
+                        return {df['d']}, {df['n'], df['m']}
+                    if op in ('f32_scalar_dup', 'v_mov128'):
+                        return {df['d']}, {df['n']}
+                    if op == 'canon_v_r':
+                        return set(), set(df['v_read'])
+                    if op == 'canon_v_w':
+                        return set(df['v_write']), set()
+                    if op == 'canon_v_rw':
+                        return set(df['v_write']), set(df['v_read'])
+                if self._touches_v_regs(w, ins.code):
+                    return set(), set(range(32))
+                return set(), set()
+
+            # Forward state transfer simulation for one basic block
+            def sim_block_v(bi, init_st):
+                st = list(init_st)
+                for pc in bb_pcs[bi]:
+                    if pc in adrp_fused:
+                        continue
+                    w = self.word(pc)
+                    ins = self.lift(pc, turbo_mem=True)
+                    if ins.kind == 'bl':
+                        t_sv = resolve_t(ins.target)
+                        plt_c = classify_plt(t_sv)
+                        if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'cxa_guard_acquire', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
+                            continue
+                        if not plt_c and classify_leaf(t_sv) is not None:
+                            continue
+                        if plt_c and plt_c[0] in ('math_f1', 'math_f2'):
+                            need_r = (0,) if plt_c[0] == 'math_f1' else (0, 1)
+                            if all(r in allowed_f32_regs for r in need_r):
+                                if plt_c[0] == 'math_f2' and st[1] == V_CANON:
+                                    st[1] = V_CLEAN
+                                st[0] = V_DIRTY
+                            else:
+                                for r in need_r:
+                                    if st[r] == V_DIRTY:
+                                        st[r] = V_CLEAN
+                                st[0] = V_CANON
+                            continue
+                        if plt_c and plt_c[0] in ('math_d1', 'math_d2'):
+                            if plt_c[0] == 'math_d2' and st[1] == V_DIRTY:
+                                st[1] = V_CLEAN
+                            st[0] = V_CANON
+                            continue
+                        if plt_c and plt_c[0] == 'setjmp':
+                            st = [V_CANON] * 32
+                            continue
+                        is_sc = (t_sv in self.scratch_in_targets)
+                        for r in range(32):
+                            if not is_sc and 8 <= r <= 15:
+                                if st[r] == V_DIRTY:
+                                    st[r] = V_CLEAN
+                            else:
+                                st[r] = V_CANON
+                        continue
+                    if ins.kind == 'blr':
+                        for r in range(32):
+                            if 8 <= r <= 15:
+                                if st[r] == V_DIRTY:
+                                    st[r] = V_CLEAN
+                            else:
+                                st[r] = V_CANON
+                        continue
+                    if ins.kind == 'trap' or (ins.kind == 'op' and 'rt_svc(' in ins.code):
+                        st = [V_CANON] * 32
+                        continue
+                    if ins.kind in ('b', 'bcond', 'br', 'ret'):
+                        continue
+                    df = decoded_f32.get(pc)
+                    if df is not None:
+                        op = df['op']
+                        if op == 'v_mov128':
+                            d, n = df['d'], df['n']
+                            st[d] = V_DIRTY if st[n] == V_DIRTY else V_CANON
+                            continue
+                        if op == 'canon_v_r':
+                            for r in df['v_read']:
+                                if st[r] == V_DIRTY:
+                                    st[r] = V_CLEAN
+                            continue
+                        if op == 'canon_v_w':
+                            for r in df['v_write']:
+                                st[r] = V_CANON
+                            continue
+                        if op == 'canon_v_rw':
+                            for r in df['v_read']:
+                                if st[r] == V_DIRTY:
+                                    st[r] = V_CLEAN
+                            for r in df['v_write']:
+                                st[r] = V_CANON
+                            continue
+                        if op in ('f32_st_u', 'f32_st_x', 'f32_st_s', 'f32_stp', 'f32_to_gpr'):
+                            # Uses _s{r} ONLY if already V_DIRTY; stays pure integer on V_CANON/V_CLEAN!
+                            continue
+                        if op == 'f32_dp1':
+                            opc, d, n = df['opc'], df['d'], df['n']
+                            if opc == 3:
+                                if st[n] == V_CANON:
+                                    st[n] = V_CLEAN
+                                st[d] = V_DIRTY
+                            elif st[n] == V_DIRTY:
+                                st[d] = V_DIRTY
+                            else:
+                                st[d] = V_CANON
+                            continue
+                        if op == 'f32_csel':
+                            d, n, m = df['d'], df['n'], df['m']
+                            if st[n] == V_DIRTY and st[m] == V_DIRTY:
+                                st[d] = V_DIRTY
+                            else:
+                                if st[n] == V_DIRTY:
+                                    st[n] = V_CLEAN
+                                if st[m] == V_DIRTY:
+                                    st[m] = V_CLEAN
+                                st[d] = V_CANON
+                            continue
+                        if op == 'f32_scalar_dup':
+                            n, d, idx_l = df['n'], df['d'], df['idx']
+                            if idx_l == 0 and st[n] == V_DIRTY:
+                                st[d] = V_DIRTY
+                            else:
+                                if st[n] == V_DIRTY:
+                                    st[n] = V_CLEAN
+                                st[d] = V_CANON
+                            continue
+                        if op == 'f32_scalar_fromint':
+                            n, d = df['n'], df['d']
+                            if st[n] == V_DIRTY:
+                                st[n] = V_CLEAN
+                            st[d] = V_DIRTY
+                            continue
+                        if op == 'f32_scalar_idx':
+                            d, n, m, idx_l = df['d'], df['n'], df['m'], df['idx']
+                            if idx_l == 0 and st[m] in (V_CLEAN, V_DIRTY):
+                                pass
+                            elif st[m] == V_DIRTY:
+                                st[m] = V_CLEAN
+                            for r in df['s_read']:
+                                if st[r] == V_CANON:
+                                    st[r] = V_CLEAN
+                            st[d] = V_DIRTY
+                            continue
+                        if op == 'f32_s2d':
+                            n, d = df['n'], df['d']
+                            if st[n] == V_CANON:
+                                st[n] = V_CLEAN
+                            st[d] = V_CANON
+                            continue
+                        if op == 'f32_d2s':
+                            n, d = df['n'], df['d']
+                            if st[n] == V_DIRTY:
+                                st[n] = V_CLEAN
+                            st[d] = V_DIRTY
+                            continue
+                        # Pure scalar f32 op (dp2, fma, imm, fromint, toint, cmp, or proven-safe ld/from_gpr)
+                        for r in df.get('s_read', ()):
+                            if st[r] == V_CANON:
+                                st[r] = V_CLEAN
+                        for r in df.get('s_write', ()):
+                            st[r] = V_DIRTY
+                        continue
+                    if self._touches_v_regs(w, ins.code):
+                        st = [V_CANON] * 32
+                return st
+
+            # Backward V-register liveness (fixed across passes since downgraded loads still def same reg)
+            bb_v_use = [set() for _ in range(nbb)]
+            bb_v_def = [set() for _ in range(nbb)]
+            bb_v_exit = [set() for _ in range(nbb)]
+            for i in range(nbb):
+                u, d = set(), set()
+                for pc in bb_pcs[i]:
+                    if pc in adrp_fused:
+                        continue
+                    ins = self.lift(pc, turbo_mem=True)
+                    if ins.kind == 'bl':
+                        t_vu = resolve_t(ins.target)
+                        plt_c = classify_plt(t_vu)
+                        if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
+                            continue
+                        if not plt_c and classify_leaf(t_vu) is not None:
+                            continue
+                        if plt_c and plt_c[0] in ('math_f1', 'math_d1'):
+                            if 0 not in d: u.add(0)
+                            d.add(0)
+                            continue
+                        if plt_c and plt_c[0] in ('math_f2', 'math_d2'):
+                            for r in (0, 1):
+                                if r not in d: u.add(r)
+                            d.add(0)
+                            continue
+                        u |= (set(range(32)) - d)
+                        continue
+                    if ins.kind in ('blr', 'trap') or (ins.kind == 'op' and 'rt_svc(' in ins.code):
+                        u |= (set(range(32)) - d)
+                        continue
+                    df = decoded_f32.get(pc)
+                    if df is not None:
+                        op = df['op']
+                        if op == 'v_mov128':
+                            if df['n'] not in d: u.add(df['n'])
+                            d.add(df['d'])
+                            continue
+                        for r in df.get('s_read', ()) + df.get('v_read', ()):
+                            if r not in d: u.add(r)
+                        for r in df.get('s_write', ()) + df.get('v_write', ()):
+                            d.add(r)
+                        continue
+                    if self._touches_v_regs(self.word(pc), ins.code):
+                        u |= (set(range(32)) - d)
+                bb_v_use[i] = u
+                bb_v_def[i] = d
+                if bb_pcs[i]:
+                    lk = self.lift(bb_pcs[i][-1], turbo_mem=True).kind
+                    if lk == 'ret':
+                        bb_v_exit[i] = set(abi_ret_v)
+                    elif lk in ('b', 'bcond') and not (entry <= self.lift(bb_pcs[i][-1], turbo_mem=True).target < end):
+                        bb_v_exit[i] = set(range(32))
+                    elif lk == 'br' or lk == 'trap' or (i == nbb - 1 and lk not in ('b', 'br', 'ret', 'trap')):
+                        bb_v_exit[i] = set(range(32))
+
+            v_live_in = [set() for _ in range(nbb)]
+            v_live_out = [set(bb_v_exit[i]) for i in range(nbb)]
+            changed = True
+            while changed:
+                changed = False
+                for i in range(nbb - 1, -1, -1):
+                    out_s = set(bb_v_exit[i])
+                    for s in bb_succ[i]:
+                        out_s |= v_live_in[s]
+                    in_s = bb_v_use[i] | (out_s - bb_v_def[i])
+                    if out_s != v_live_out[i] or in_s != v_live_in[i]:
+                        v_live_out[i] = out_s
+                        v_live_in[i] = in_s
+                        changed = True
+
+            # Iterative FTZ-safe proof + forward V state meet (eliminates ALL untyped lfs->stfs & join flushes!)
+            v_unsafe_edge = [set() for _ in range(nbb)]
+            for _ftz_pass in range(4):
+                u_in = [set() for _ in range(nbb)]
+                u_out = [set(bb_v_exit[i]) | v_unsafe_edge[i] for i in range(nbb)]
+                bb_u_gen = [set() for _ in range(nbb)]
+                bb_u_kill = [set() for _ in range(nbb)]
+                for i in range(nbb):
+                    g, kl = set(), set()
+                    for pc in bb_pcs[i]:
+                        p_k, p_ur = _v_unsafe_rw(pc)
+                        g |= (p_ur - kl)
+                        kl |= p_k
+                    bb_u_gen[i] = g
+                    bb_u_kill[i] = kl
+                ch_u = True
+                while ch_u:
+                    ch_u = False
+                    for i in range(nbb - 1, -1, -1):
+                        os_u = set(bb_v_exit[i]) | v_unsafe_edge[i]
+                        for s in bb_succ[i]:
+                            os_u |= u_in[s]
+                        is_u = bb_u_gen[i] | (os_u - bb_u_kill[i])
+                        if os_u != u_out[i] or is_u != u_in[i]:
+                            u_out[i] = os_u
+                            u_in[i] = is_u
+                            ch_u = True
+
+                # Downgrade any untyped f32_ld_* / f32_from_gpr whose output reaches ANY unsafe use or exit/join!
+                for i in range(nbb):
+                    un = set(u_out[i])
+                    for pc in reversed(bb_pcs[i]):
+                        df = decoded_f32.get(pc)
+                        if df is not None and df['op'] in _UNTYPED_F32_LOAD_OPS:
+                            if any(r in un for r in df['s_write']):
+                                decoded_f32[pc] = {'op': 'canon_v_w', 'v_write': df['s_write'], 'v_read': ()}
+                        p_k, p_ur = _v_unsafe_rw(pc)
+                        un = (un - p_k) | p_ur
+
+                # Re-run forward V state meet with downgraded loads
+                bb_v_in = [[V_CANON] * 32 for _ in range(nbb)]
+                bb_v_out = [[V_CANON] * 32 for _ in range(nbb)]
+                visited = [False] * nbb
+                visited[0] = True
+                q = [0]
+                while q:
+                    bi = q.pop(0)
+                    out_st = sim_block_v(bi, bb_v_in[bi])
+                    bb_v_out[bi] = out_st
+                    for s in bb_succ[bi]:
+                        if not visited[s]:
+                            visited[s] = True
+                            bb_v_in[s] = list(out_st)
+                            q.append(s)
+                        else:
+                            new_in = list(bb_v_in[s])
+                            diff = False
+                            for r in range(32):
+                                if new_in[r] != out_st[r] and new_in[r] != V_CANON:
+                                    new_in[r] = V_CANON
+                                    diff = True
+                            if diff:
+                                bb_v_in[s] = new_in
+                                if s not in q:
+                                    q.append(s)
+
+                # Check if any V_DIRTY reg gets flushed on a CFG join edge; if so mark unsafe at that edge & repeat!
+                added_edge = False
+                for bi in range(nbb):
+                    for s in bb_succ[bi]:
+                        for r in range(32):
+                            if bb_v_out[bi][r] == V_DIRTY and bb_v_in[s][r] == V_CANON and r in v_live_in[s]:
+                                if r not in v_unsafe_edge[bi]:
+                                    v_unsafe_edge[bi].add(r)
+                                    added_edge = True
+                if not added_edge:
+                    break
+
+        # Step 5: Emit function body!
+        body = []
+
+        def gpr_var(r):
+            if r == 'sp':
+                if 'sp' in promoted_gprs:
+                    return '_sp32' if sp_narrow else '_sp'
+                return 'c->sp'
+            if r in promoted_gprs:
+                return f'_w{r}' if r in narrow_u32_gprs else f'_x{r}'
+            return f'c->x[{r}]'
+
+        def rw(code):
+            return self._rewrite_gprs(code, promoted_gprs, narrow_u32_gprs, sp_narrow)
+
+        def rw_fp(code):
+            c_rw = rw(code)
+            if use_f32_fast:
+                if 'hot_fp_op_s(' in c_rw:
+                    c_rw = c_rw.replace('hot_fp_op_s(', 'hot_fp_op_s_fast(')
+                if 'hot_fp_cmp_s(' in c_rw:
+                    c_rw = c_rw.replace('hot_fp_cmp_s(', 'hot_fp_cmp_s_fast(')
+                if 'hot_fp_fma_s(' in c_rw:
+                    c_rw = c_rw.replace('hot_fp_fma_s(', 'hot_fp_fma_s_fast(')
+                if 'hot_fp_op_d(' in c_rw:
+                    c_rw = c_rw.replace('hot_fp_op_d(', 'hot_fp_op_d_fast(')
+                if 'hot_fp_cmp_d(' in c_rw:
+                    c_rw = c_rw.replace('hot_fp_cmp_d(', 'hot_fp_cmp_d_fast(')
+            return c_rw
+
+        def flush_gprs_code(regs, skip=()):
+            stmts = []
+            for r in sorted(regs, key=lambda x: (100 if x == 'sp' else x)):
+                if r in skip or r not in promoted_gprs or r not in written_gprs:
+                    continue
+                if r == 'sp':
+                    stmts.append('c->sp = (uint64_t)_sp32;' if sp_narrow else 'c->sp = _sp;')
+                elif r in narrow_u32_gprs:
+                    stmts.append(f'c->x[{r}] = (uint64_t)_w{r};')
+                else:
+                    stmts.append(f'c->x[{r}] = _x{r};')
+            return ' '.join(stmts)
+
+        def reload_gprs_code(regs):
+            stmts = []
+            for r in sorted(regs, key=lambda x: (100 if x == 'sp' else x)):
+                if r not in promoted_gprs:
+                    continue
+                if r == 'sp':
+                    stmts.append('_sp32 = (uint32_t)c->sp;' if sp_narrow else '_sp = c->sp;')
+                elif r in narrow_u32_gprs:
+                    stmts.append(f'_w{r} = (uint32_t)c->x[{r}];')
+                else:
+                    stmts.append(f'_x{r} = c->x[{r}];')
+            return ' '.join(stmts)
+
+        def ensure_s_read(st, r, stmts):
+            used_f32_regs.add(r)
+            if st[r] == V_CANON:
+                stmts.append(f'_s{r} = v_getf32(&c->v[{r}], 0);')
+                st[r] = V_CLEAN
+
+        def flush_v_regs(st, regs, stmts, mark_clean=True):
+            for r in sorted(regs):
+                if st[r] == V_DIRTY:
+                    stmts.append(f'hot_v_setf32(c, {r}, _s{r});')
+                    if mark_clean:
+                        st[r] = V_CLEAN
+
+        def edge_sync_code(st, dirty_set, target_pc, is_ext=False, is_ret=False, ext_mask=None, from_bi=None):
+            stmts = []
+            if is_ret:
+                if use_f32_fast:
+                    ret_v = range(32) if ret_flush_all else range(16)
+                    for r in ret_v:
+                        if st[r] == V_DIRTY:
+                            stmts.append(f'hot_v_setf32(c, {r}, _s{r});')
+                fg = flush_gprs_code(dirty_set & abi_ret_gprs)
+                if fg:
+                    stmts.append(fg)
+                return ' '.join(stmts)
+            if is_ext:
+                if use_f32_fast:
+                    for r in range(32):
+                        if st[r] == V_DIRTY:
+                            stmts.append(f'hot_v_setf32(c, {r}, _s{r});')
+                fg = flush_gprs_code(dirty_set if ext_mask is None else (dirty_set & ext_mask))
+                if fg:
+                    stmts.append(fg)
+                return ' '.join(stmts)
+            if target_pc in bb_idx:
+                ti = bb_idx[target_pc]
+                if from_bi is not None:
+                    pf = edge_preflush.get((from_bi, ti))
+                    if pf:
+                        fg = flush_gprs_code(dirty_set & pf)
+                        if fg:
+                            stmts.append(fg)
+                if use_f32_fast:
+                    tgt_in = bb_v_in[ti]
+                    tgt_lv = v_live_in[ti]
+                    for r in range(32):
+                        if st[r] == V_DIRTY and tgt_in[r] == V_CANON and r in tgt_lv:
+                            stmts.append(f'hot_v_setf32(c, {r}, _s{r});')
+            return ' '.join(stmts)
+
+        def emit_jump_stmt(st, dirty_set, t, from_pc=None, from_bi=None):
+            if entry <= t < end:
+                es = edge_sync_code(st, dirty_set, t, from_bi=from_bi)
+                mb = '__asm__ volatile("" ::: "memory"); ' if (from_pc is not None and t <= from_pc) else ''
+                return (es + ' ' if es else '') + mb + jump(t)
+            # External tail jump (check SDK fontll PLT direct + PLT bypass too!)
+            dt = self.sdk_fontll_plt_direct.get(t)
+            if dt is not None and direct_ok(dt):
+                es = edge_sync_code(st, dirty_set, dt, is_ext=True)
+                refs.add(dt)
+                return (es + ' ' if es else '') + f'TAIL_CALL({fname(dt)}(c));'
+            plt_c = classify_plt(t)
+            if plt_c:
+                pk, sym, got = plt_c
+                if pk == 'tls_get':
+                    self.stats['cold_tls_get'] += 1
+                    d_copy = set(dirty_set)
+                    x0_v = gpr_var(0)
+                    s_pre = [f'{{ uint32_t _tp = HLD32((uint32_t)c->tpidrro + 0x1f8u); {x0_v} = HLD64(_tp + 0x80u + ((uint32_t){x0_v} << 3)); }}']
+                    if 0 in promoted_gprs:
+                        d_copy.add(0)
+                    es = edge_sync_code(st, d_copy, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'hk_tls_get':
+                    self.stats['cold_hk_tls_get'] += 1
+                    d_copy = set(dirty_set)
+                    x0_v = gpr_var(0)
+                    s_pre = [f'{{ uint32_t _tp = HLD32((uint32_t)c->tpidrro + 0x1f8u); uint32_t _ha = HLD32(_tp + 0x80u + (HLD32(0x4aa4094u) << 3)); {x0_v} = HLD64(_ha + (((uint32_t){x0_v} & 0xffffu) << 3)); }}']
+                    if 0 in promoted_gprs:
+                        d_copy.add(0)
+                    es = edge_sync_code(st, d_copy, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'tls_set':
+                    self.stats['cold_tls_set'] += 1
+                    x0_v, x1_v = gpr_var(0), gpr_var(1)
+                    s_pre = [f'{{ uint32_t _tp = HLD32((uint32_t)c->tpidrro + 0x1f8u); HST64(_tp + 0x80u + ((uint32_t){x0_v} << 3), {x1_v}); }}']
+                    es = edge_sync_code(st, dirty_set, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'sys_tick':
+                    d_copy = set(dirty_set)
+                    x0_v = gpr_var(0)
+                    s_pre = [f'{x0_v} = rt_ticks();']
+                    if 0 in promoted_gprs:
+                        d_copy.add(0)
+                    es = edge_sync_code(st, d_copy, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'core_num':
+                    d_copy = set(dirty_set)
+                    x0_v = gpr_var(0)
+                    cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
+                    s_pre = [f'{x0_v} = {cast}rt_current_core(c);']
+                    if 0 in promoted_gprs:
+                        d_copy.add(0)
+                    es = edge_sync_code(st, d_copy, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'noop_ret':
+                    self.stats['cold_noop_ret'] += 1
+                    es = edge_sync_code(st, dirty_set, t, is_ret=True)
+                    return (es + ' ' if es else '') + 'return;'
+                if pk == 'add_x0_24':
+                    self.stats['cold_add_x0_24'] += 1
+                    d_copy = set(dirty_set)
+                    x0_v = gpr_var(0)
+                    s_pre = [f'{x0_v} = {x0_v} + 0x24u;' if 0 in narrow_u32_gprs else f'{x0_v} = (uint64_t)({x0_v} + 0x24ull);']
+                    if 0 in promoted_gprs:
+                        d_copy.add(0)
+                    es = edge_sync_code(st, d_copy, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'u8_lt8':
+                    self.stats['cold_u8_lt8'] += 1
+                    d_copy = set(dirty_set)
+                    x0_v = gpr_var(0)
+                    cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
+                    s_pre = [f'{x0_v} = {cast}(HLD8((uint32_t){x0_v}) < 8u);']
+                    if 0 in promoted_gprs:
+                        d_copy.add(0)
+                    es = edge_sync_code(st, d_copy, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'u16_ne_glob_42d2598':
+                    self.stats['cold_u16_ne_glob_42d2598'] += 1
+                    d_copy = set(dirty_set)
+                    x0_v = gpr_var(0)
+                    cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
+                    s_pre = [f'{x0_v} = {cast}(HLD16((uint32_t){x0_v}) != HLD16((uint32_t)HLD64(0x42d2598u)));']
+                    if 0 in promoted_gprs:
+                        d_copy.add(0)
+                    es = edge_sync_code(st, d_copy, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'u32_eq5':
+                    self.stats['cold_u32_eq5'] += 1
+                    d_copy = set(dirty_set)
+                    x0_v = gpr_var(0)
+                    cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
+                    s_pre = [f'{x0_v} = {cast}(HLD32((uint32_t){x0_v}) == 5u);']
+                    if 0 in promoted_gprs:
+                        d_copy.add(0)
+                    es = edge_sync_code(st, d_copy, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'safe_str_term':
+                    self.stats['cold_safe_str_term'] += 1
+                    x0_v = gpr_var(0)
+                    s_pre = [f'{{ uint32_t _s = (uint32_t){x0_v}; HST8(HLD32(_s + 8u) + HLD32(_s + 0x10u) - 1u, 0u); }}']
+                    es = edge_sync_code(st, dirty_set, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'libc':
+                    es = edge_sync_code(st, dirty_set, t, is_ext=True)
+                    return (es + ' ' if es else '') + f'TAIL_CALL(hle_{sym}(c));'
+                if pk == 'sead_cs':
+                    self.stats[f'cold_sead_cs_{sym}'] += 1
+                    es = edge_sync_code(st, dirty_set, t, is_ext=True)
+                    return (es + ' ' if es else '') + f'TAIL_CALL(rt_sead_cs_{sym}(c));'
+                if pk == 'math_f1':
+                    st_copy = list(st)
+                    s_pre = []
+                    if use_f32_fast and 0 in allowed_f32_regs:
+                        ensure_s_read(st_copy, 0, s_pre)
+                        s_pre.append(f'_s0 = {sym}(_s0);')
+                        st_copy[0] = V_DIRTY
+                        es = edge_sync_code(st_copy, dirty_set, t, is_ret=True)
+                    else:
+                        if use_f32_fast:
+                            flush_v_regs(st_copy, (0,), s_pre)
+                            st_copy[0] = V_CANON
+                        es = edge_sync_code(st_copy, dirty_set, t, is_ret=True)
+                        s_pre.append(f'hot_v_setf32(c, 0, {sym}(v_getf32(&c->v[0], 0)));')
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk == 'math_f2':
+                    st_copy = list(st)
+                    s_pre = []
+                    if use_f32_fast and 0 in allowed_f32_regs and 1 in allowed_f32_regs:
+                        ensure_s_read(st_copy, 0, s_pre)
+                        ensure_s_read(st_copy, 1, s_pre)
+                        s_pre.append(f'_s0 = {sym}(_s0, _s1);')
+                        st_copy[0] = V_DIRTY
+                        es = edge_sync_code(st_copy, dirty_set, t, is_ret=True)
+                    else:
+                        if use_f32_fast:
+                            flush_v_regs(st_copy, (0, 1), s_pre)
+                            st_copy[0] = V_CANON
+                        es = edge_sync_code(st_copy, dirty_set, t, is_ret=True)
+                        s_pre.append(f'hot_v_setf32(c, 0, {sym}(v_getf32(&c->v[0], 0), v_getf32(&c->v[1], 0)));')
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk in ('math_d1', 'math_d2'):
+                    st_copy = list(st)
+                    s_pre = []
+                    if use_f32_fast:
+                        flush_v_regs(st_copy, (0,) if pk == 'math_d1' else (0, 1), s_pre)
+                        st_copy[0] = V_CANON
+                    if pk == 'math_d1':
+                        s_pre.append(f'hot_v_setf64(c, 0, {sym}(v_getf64(&c->v[0], 0)));')
+                    else:
+                        s_pre.append(f'hot_v_setf64(c, 0, {sym}(v_getf64(&c->v[0], 0), v_getf64(&c->v[1], 0)));')
+                    es = edge_sync_code(st_copy, dirty_set, t, is_ret=True)
+                    return ' '.join(s_pre + ([es] if es else []) + ['return;'])
+                if pk in ('got', 'cxa_guard_acquire'):
+                    es = edge_sync_code(st, dirty_set, t, is_ext=True)
+                    if got is not None:
+                        return (es + ' ' if es else '') + f'TAIL_CALL(rt_tail(c, (uint32_t)HLD64(0x{got:x}u)));'
+                    if rtcache_targets is not None and _is_rtcache_target(t):
+                        rtcache_targets.add(t)
+                        self.stats['hot0_tc_tails'] += 1
+                        return (es + ' ' if es else '') + f'TAIL_CALL(_tc_{t:08x}(c));'
+                    return (es + ' ' if es else '') + f'TAIL_CALL(rt_tail(c, 0x{t:x}u));'
+            t_ext = resolve_t(t)
+            ext_m = (_call_input_mask(t_ext) | {30}) if (direct_ok(t_ext) and t_ext not in self.scratch_in_targets and t_ext not in self.setjmp and not ret_flush_all) else None
+            es = edge_sync_code(st, dirty_set, t, is_ext=True, ext_mask=ext_m)
+            return (es + ' ' if es else '') + jump(t)
+
+        def f32_hex_lit(val):
+            fval = struct.unpack('<f', struct.pack('<I', val))[0]
+            return fval.hex() + 'f'
+
+        def emit_scalar_f32_op(df, st):
+            op = df['op']
+            stmts = []
+            if op == 'f32_ld_lit':
+                rt = df['rt']
+                used_f32_regs.add(rt)
+                stmts.append(f'_s{rt} = HLDF32(0x{df["addr"]:x}u);')
+                st[rt] = V_DIRTY
+                return ' '.join(stmts)
+            if op in ('f32_ld_u', 'f32_st_u'):
+                rt, rn, off = df['rt'], df['rn'], df['off']
+                base = gpr_var('sp' if rn == 31 else rn)
+                ea = f'(uint32_t){base} + 0x{off:x}u' if off else f'(uint32_t){base}'
+                if op == 'f32_ld_u':
+                    used_f32_regs.add(rt)
+                    stmts.append(f'_s{rt} = HLDF32({ea});')
+                    st[rt] = V_DIRTY
+                elif st[rt] == V_DIRTY:
+                    used_f32_regs.add(rt)
+                    stmts.append(f'HSTF32({ea}, _s{rt});')
+                else:
+                    stmts.append(f'turbo_v_st_m(c, mem, 2, {rt}, {ea});')
+                return ' '.join(stmts)
+            if op in ('f32_ld_x', 'f32_st_x'):
+                rt, rn, rm, opt, S = df['rt'], df['rn'], df['rm'], df['option'], df['S']
+                base = 'c->sp' if rn == 31 else f'c->x[{rn}]'
+                ea = rw(f'(uint32_t)({base} + {extend_expr(rm, opt, 2 if S else 0)})')
+                if op == 'f32_ld_x':
+                    used_f32_regs.add(rt)
+                    stmts.append(f'_s{rt} = HLDF32({ea});')
+                    st[rt] = V_DIRTY
+                elif st[rt] == V_DIRTY:
+                    used_f32_regs.add(rt)
+                    stmts.append(f'HSTF32({ea}, _s{rt});')
+                else:
+                    stmts.append(f'turbo_v_st_m(c, mem, 2, {rt}, {ea});')
+                return ' '.join(stmts)
+            if op in ('f32_ld_s', 'f32_st_s'):
+                rt, rn, kind, imm9_raw = df['rt'], df['rn'], df['kind'], df['imm9']
+                imm9 = sext(imm9_raw, 9)
+                imm9_u = imm9 & ones(64)
+                imm9_32 = imm9 & 0xFFFFFFFF
+                post = (kind == 1)
+                wb = kind in (1, 3)
+                base = gpr_var('sp' if rn == 31 else rn)
+                def _st_f32_lane(r_l, ea_l):
+                    if st[r_l] == V_DIRTY:
+                        used_f32_regs.add(r_l)
+                        return f'HSTF32({ea_l}, _s{r_l});'
+                    return f'turbo_v_st_m(c, mem, 2, {r_l}, {ea_l});'
+                if not wb:
+                    ea = f'(uint32_t){base} + 0x{imm9_32:x}u' if imm9 else f'(uint32_t){base}'
+                    if op == 'f32_ld_s':
+                        used_f32_regs.add(rt)
+                        stmts.append(f'_s{rt} = HLDF32({ea});')
+                        st[rt] = V_DIRTY
+                    else:
+                        stmts.append(_st_f32_lane(rt, ea))
+                    return ' '.join(stmts)
+                if rn == 31 and sp_narrow:
+                    ea_e = 'b_' if post else f'b_ + 0x{imm9_32:x}u'
+                    nb_e = f'b_ + 0x{imm9_32:x}u' if post else 'ea_'
+                    if op == 'f32_ld_s':
+                        used_f32_regs.add(rt)
+                        st[rt] = V_DIRTY
+                        return f'{{ uint32_t b_ = _sp32; uint32_t ea_ = {ea_e}; _s{rt} = HLDF32(ea_); _sp32 = {nb_e}; }}'
+                    stmts.append(f'{{ uint32_t b_ = _sp32; uint32_t ea_ = {ea_e}; {_st_f32_lane(rt, "ea_")} _sp32 = {nb_e}; }}')
+                    return ' '.join(stmts)
+                ea_e = 'b_' if post else f'b_ + {hx(imm9_u)}'
+                nb_e = f'b_ + {hx(imm9_u)}' if post else 'ea_'
+                if op == 'f32_ld_s':
+                    used_f32_regs.add(rt)
+                    st[rt] = V_DIRTY
+                    return f'{{ uint64_t b_ = {base}; uint64_t ea_ = {ea_e}; _s{rt} = HLDF32(ea_); {base} = {nb_e}; }}'
+                stmts.append(f'{{ uint64_t b_ = {base}; uint64_t ea_ = {ea_e}; {_st_f32_lane(rt, "(uint32_t)ea_")} {base} = {nb_e}; }}')
+                return ' '.join(stmts)
+            if op in ('f32_ldp', 'f32_stp'):
+                rt, rt2, rn, mode, imm7_raw = df['rt'], df['rt2'], df['rn'], df['mode'], df['imm7']
+                off = sext(imm7_raw, 7) << 2
+                off_u = off & ones(64)
+                off_32 = off & 0xFFFFFFFF
+                post = (mode == 1)
+                wb = mode in (1, 3)
+                base = gpr_var('sp' if rn == 31 else rn)
+                def _st_pair_lanes(ea0, ea1):
+                    s0 = (f'HSTF32({ea0}, _s{rt});' if (st[rt] == V_DIRTY and (used_f32_regs.add(rt) or True))
+                          else f'turbo_v_st_m(c, mem, 2, {rt}, {ea0});')
+                    s1 = (f'HSTF32({ea1}, _s{rt2});' if (st[rt2] == V_DIRTY and (used_f32_regs.add(rt2) or True))
+                          else f'turbo_v_st_m(c, mem, 2, {rt2}, {ea1});')
+                    return f'{s0} {s1}'
+                if not wb:
+                    ea_e = f'(uint32_t){base} + 0x{off_32:x}u' if off else f'(uint32_t){base}'
+                    if op == 'f32_ldp':
+                        used_f32_regs.add(rt)
+                        used_f32_regs.add(rt2)
+                        st[rt] = V_DIRTY
+                        st[rt2] = V_DIRTY
+                        return f'{{ uint32_t ea_ = {ea_e}; float f0_ = HLDF32(ea_), f1_ = HLDF32(ea_ + 4u); _s{rt} = f0_; _s{rt2} = f1_; }}'
+                    stmts.append(f'{{ uint32_t ea_ = {ea_e}; {_st_pair_lanes("ea_", "ea_ + 4u")} }}')
+                    return ' '.join(stmts)
+                if rn == 31 and sp_narrow:
+                    ea_e = 'b_' if post else f'b_ + 0x{off_32:x}u'
+                    nb_e = f'b_ + 0x{off_32:x}u' if post else 'ea_'
+                    if op == 'f32_ldp':
+                        used_f32_regs.add(rt)
+                        used_f32_regs.add(rt2)
+                        st[rt] = V_DIRTY
+                        st[rt2] = V_DIRTY
+                        return f'{{ uint32_t b_ = _sp32; uint32_t ea_ = {ea_e}; float f0_ = HLDF32(ea_), f1_ = HLDF32(ea_ + 4u); _s{rt} = f0_; _s{rt2} = f1_; _sp32 = {nb_e}; }}'
+                    stmts.append(f'{{ uint32_t b_ = _sp32; uint32_t ea_ = {ea_e}; {_st_pair_lanes("ea_", "ea_ + 4u")} _sp32 = {nb_e}; }}')
+                    return ' '.join(stmts)
+                ea_e = 'b_' if post else (f'b_ + {hx(off_u)}' if off else 'b_')
+                wb_s = f' {base} = {"ea_ + " + hx(off_u) if post else "ea_"};'
+                if op == 'f32_ldp':
+                    used_f32_regs.add(rt)
+                    used_f32_regs.add(rt2)
+                    st[rt] = V_DIRTY
+                    st[rt2] = V_DIRTY
+                    return f'{{ uint64_t b_ = {base}; uint64_t ea_ = {ea_e}; float f0_ = HLDF32(ea_), f1_ = HLDF32((uint32_t)ea_ + 4u); _s{rt} = f0_; _s{rt2} = f1_;{wb_s} }}'
+                stmts.append(f'{{ uint64_t b_ = {base}; uint64_t ea_ = {ea_e}; {_st_pair_lanes("(uint32_t)ea_", "(uint32_t)ea_ + 4u")}{wb_s} }}')
+                return ' '.join(stmts)
+            if op == 'f32_dp2':
+                opc, d, n, m = df['opc'], df['d'], df['n'], df['m']
+                ensure_s_read(st, n, stmts)
+                ensure_s_read(st, m, stmts)
+                used_f32_regs.add(d)
+                expr = {
+                    0: f'_s{n} * _s{m}',
+                    1: f'_s{n} / _s{m}',
+                    2: f'_s{n} + _s{m}',
+                    3: f'_s{n} - _s{m}',
+                    4: f'turbo_f32_max(_s{n}, _s{m})',
+                    5: f'turbo_f32_min(_s{n}, _s{m})',
+                    6: f'turbo_f32_maxnm(_s{n}, _s{m})',
+                    7: f'turbo_f32_minnm(_s{n}, _s{m})',
+                    8: f'-(_s{n} * _s{m})',
+                }[opc]
+                stmts.append(f'_s{d} = {expr};')
+                st[d] = V_DIRTY
+                return ' '.join(stmts)
+            if op == 'f32_fma':
+                na, nn, d, n, m, a = df['na'], df['nn'], df['d'], df['n'], df['m'], df['a']
+                ensure_s_read(st, n, stmts)
+                ensure_s_read(st, m, stmts)
+                ensure_s_read(st, a, stmts)
+                used_f32_regs.add(d)
+                xn = f'-_s{n}' if nn else f'_s{n}'
+                xa = f'-_s{a}' if na else f'_s{a}'
+                stmts.append(f'_s{d} = __builtin_fmaf({xn}, _s{m}, {xa});')
+                st[d] = V_DIRTY
+                return ' '.join(stmts)
+            if op == 'f32_dp1':
+                opc, d, n = df['opc'], df['d'], df['n']
+                if opc == 3:
+                    ensure_s_read(st, n, stmts)
+                    used_f32_regs.add(d)
+                    stmts.append(f'_s{d} = turbo_f32_sqrt(_s{n});')
+                    st[d] = V_DIRTY
+                elif st[n] == V_DIRTY:
+                    used_f32_regs.add(n)
+                    used_f32_regs.add(d)
+                    expr = {0: f'_s{n}', 1: f'fabsf(_s{n})', 2: f'-_s{n}'}[opc]
+                    stmts.append(f'_s{d} = {expr};')
+                    st[d] = V_DIRTY
+                else:
+                    stmts.append(f'hot_fp_un_s(c, {opc}, {d}, {n});')
+                    st[d] = V_CANON
+                return ' '.join(stmts)
+            if op == 'f32_imm':
+                d, val = df['d'], df['val']
+                used_f32_regs.add(d)
+                stmts.append(f'_s{d} = {f32_hex_lit(val)};')
+                st[d] = V_DIRTY
+                return ' '.join(stmts)
+            if op == 'f32_from_gpr':
+                d, n = df['d'], df['n']
+                used_f32_regs.add(d)
+                src = '0u' if n == 31 else f'(uint32_t){gpr_var(n)}'
+                stmts.append(f'_s{d} = turbo_u32_f32({src});')
+                st[d] = V_DIRTY
+                return ' '.join(stmts)
+            if op == 'f32_to_gpr':
+                d, n = df['d'], df['n']
+                if d != 31:
+                    dst = gpr_var(d)
+                    cast = '' if d in narrow_u32_gprs else '(uint64_t)'
+                    if st[n] == V_DIRTY:
+                        used_f32_regs.add(n)
+                        stmts.append(f'{dst} = {cast}turbo_f32_u32(_s{n});')
+                    else:
+                        stmts.append(f'{dst} = {cast}v_get32(&c->v[{n}], 0);')
+                return ' '.join(stmts)
+            if op == 'f32_fromint':
+                sf, uns, d, n = df['sf'], df['uns'], df['d'], df['n']
+                used_f32_regs.add(d)
+                src = ('0ull' if n == 31 else gpr_var(n)) if sf else ('0u' if n == 31 else f'(uint32_t){gpr_var(n)}')
+                stmts.append(f'_s{d} = turbo_f32_fromint_fast({src}, {64 if sf else 32}, {uns});')
+                st[d] = V_DIRTY
+                return ' '.join(stmts)
+            if op == 'f32_scalar_fromint':
+                d, n, uns = df['d'], df['n'], df['uns']
+                flush_v_regs(st, (n,), stmts)
+                used_f32_regs.add(d)
+                stmts.append(f'_s{d} = turbo_f32_fromint_fast(v_get32(&c->v[{n}], 0), 32, {uns});')
+                st[d] = V_DIRTY
+                return ' '.join(stmts)
+            if op == 'f32_toint':
+                sf, uns, rm, d, n = df['sf'], df['uns'], df['rm'], df['d'], df['n']
+                ensure_s_read(st, n, stmts)
+                if d != 31:
+                    dst = gpr_var(d)
+                    cast = '' if sf else '(uint32_t)'
+                    stmts.append(f'{dst} = {cast}turbo_f32_toint_fast(_s{n}, {rm}, {64 if sf else 32}, {uns});')
+                return ' '.join(stmts)
+            if op == 'f32_cmp':
+                n, m, zero = df['n'], df['m'], df['zero']
+                ensure_s_read(st, n, stmts)
+                if not zero:
+                    ensure_s_read(st, m, stmts)
+                b = '0.0f' if zero else f'_s{m}'
+                stmts.append(f'c->nzcv = turbo_f32_cmp(_s{n}, {b});')
+                return ' '.join(stmts)
+            if op == 'f32_csel':
+                d, n, m, cnd = df['d'], df['n'], df['m'], df['cond']
+                ce = f'COND_{COND_NAMES[cnd].upper()}(c)' if cnd < 14 else '1'
+                if st[n] == V_DIRTY and st[m] == V_DIRTY:
+                    used_f32_regs.add(n)
+                    used_f32_regs.add(m)
+                    used_f32_regs.add(d)
+                    stmts.append(f'_s{d} = ({ce}) ? _s{n} : _s{m};')
+                    st[d] = V_DIRTY
+                else:
+                    flush_v_regs(st, (n, m), stmts)
+                    stmts.append(f'hot_fp_csel_s(c, ({ce}), {d}, {n}, {m});')
+                    st[d] = V_CANON
+                return ' '.join(stmts)
+            if op == 'f32_s2d':
+                d, n = df['d'], df['n']
+                was_dirty = (st[n] == V_DIRTY)
+                ensure_s_read(st, n, stmts)
+                nan_fb = f'hot_v_setf32(c, {n}, _s{n}); fp_dp1_s(c, 4, {d}, {n});' if was_dirty else f'fp_dp1_s(c, 4, {d}, {n});'
+                stmts.append(
+                    f'if (__builtin_expect(_s{n} == _s{n}, 1)) hot_v_setf64(c, {d}, (double)_s{n}); '
+                    f'else {{ {nan_fb} }}'
+                )
+                st[d] = V_CANON
+                return ' '.join(stmts)
+            if op == 'f32_d2s':
+                d, n = df['d'], df['n']
+                flush_v_regs(st, (n,), stmts)
+                used_f32_regs.add(d)
+                stmts.append(
+                    f'{{ double _d = v_getf64(&c->v[{n}], 0); '
+                    f'if (__builtin_expect(_d == _d, 1)) _s{d} = (float)_d; '
+                    f'else {{ fp_dp1_d(c, 4, {d}, {n}); _s{d} = v_getf32(&c->v[{d}], 0); }} }}'
+                )
+                st[d] = V_DIRTY
+                return ' '.join(stmts)
+            if op == 'f32_scalar_dup':
+                d, n, idx_l = df['d'], df['n'], df['idx']
+                if idx_l == 0 and st[n] == V_DIRTY:
+                    used_f32_regs.add(d)
+                    used_f32_regs.add(n)
+                    stmts.append(f'_s{d} = _s{n};')
+                    st[d] = V_DIRTY
+                else:
+                    flush_v_regs(st, (n,), stmts)
+                    stmts.append(f'turbo_v_copy_scalar_dup(c, 2, {d}, {n}, {idx_l});')
+                    st[d] = V_CANON
+                return ' '.join(stmts)
+            if op == 'f32_scalar_idx':
+                opc, d, n, m, idx_l = df['opc'], df['d'], df['n'], df['m'], df['idx']
+                if idx_l == 0 and st[m] in (V_CLEAN, V_DIRTY):
+                    used_f32_regs.add(m)
+                    el_e = f'_s{m}'
+                else:
+                    flush_v_regs(st, (m,), stmts)
+                    el_e = f'v_getf32(&c->v[{m}], {idx_l})'
+                ensure_s_read(st, n, stmts)
+                if opc != 9:
+                    ensure_s_read(st, d, stmts)
+                used_f32_regs.add(d)
+                if opc == 9:
+                    stmts.append(f'_s{d} = _s{n} * {el_e};')
+                else:
+                    xn = f'-_s{n}' if opc != 1 else f'_s{n}'
+                    stmts.append(f'_s{d} = __builtin_fmaf({xn}, {el_e}, _s{d});')
+                st[d] = V_DIRTY
+                return ' '.join(stmts)
+            return None
+
+        def emit_fused_consumer(cons, cond_expr_s, st, dirty_set, from_pc=None, from_bi=None):
+            ck = cons['kind']
+            if ck == 'bcond':
+                return f'if ({cond_expr_s}) {{ {emit_jump_stmt(st, dirty_set, cons["target"], from_pc=from_pc, from_bi=from_bi)} }}'
+            if ck == 'csel':
+                sf, op, o2, rd, rn, rm = cons['sf'], cons['op'], cons['o2'], cons['rd'], cons['rn'], cons['rm']
+                if rd == 31:
+                    return f'(void)({cond_expr_s});'
+                a = ('0ull' if rn == 31 else gpr_var(rn)) if sf else ('0u' if rn == 31 else f'(uint32_t){gpr_var(rn)}')
+                b = ('0ull' if rm == 31 else gpr_var(rm)) if sf else ('0u' if rm == 31 else f'(uint32_t){gpr_var(rm)}')
+                if (op, o2) == (0, 1):
+                    b = f'({b} + {"1ull" if sf else "1u"})'
+                elif (op, o2) == (1, 0):
+                    b = f'(~{b})'
+                elif (op, o2) == (1, 1):
+                    b = f'({"0ull" if sf else "0u"} - {b})'
+                dst = gpr_var(rd)
+                if sf and rd in narrow_u32_gprs:
+                    if (op, o2) == (0, 0) and (rn == 31 or rn in narrow_u32_gprs) and (rm == 31 or rm in narrow_u32_gprs):
+                        a32 = '0u' if rn == 31 else gpr_var(rn)
+                        b32 = '0u' if rm == 31 else gpr_var(rm)
+                        return f'{dst} = ({cond_expr_s}) ? {a32} : {b32};'
+                    return f'{dst} = (uint32_t)(({cond_expr_s}) ? {a} : {b});'
+                cast = '(uint64_t)' if sf else '(uint32_t)'
+                return f'{dst} = {cast}(({cond_expr_s}) ? {a} : {b});'
+            if ck == 'fcsel':
+                t, rd, rn, rm = cons['t'], cons['rd'], cons['rn'], cons['rm']
+                if (t == 0 and use_f32_fast and rd in allowed_f32_regs and rn in allowed_f32_regs
+                        and rm in allowed_f32_regs and st[rn] == V_DIRTY and st[rm] == V_DIRTY):
+                    stmts = []
+                    used_f32_regs.add(rn)
+                    used_f32_regs.add(rm)
+                    used_f32_regs.add(rd)
+                    stmts.append(f'_s{rd} = ({cond_expr_s}) ? _s{rn} : _s{rm};')
+                    st[rd] = V_DIRTY
+                    return ' '.join(stmts)
+                stmts = []
+                if use_f32_fast:
+                    flush_v_regs(st, (rn, rm), stmts)
+                    st[rd] = V_CANON
+                stmts.append(f'hot_fp_csel_{"d" if t else "s"}(c, ({cond_expr_s}), {rd}, {rn}, {rm});')
+                return ' '.join(stmts)
+            raise RuntimeError(f'unexpected consumer {ck}')
+
+        # Emit each basic block in order
+        for bi in range(nbb):
+            pcs = bb_pcs[bi]
+            st = list(bb_v_in[bi])
+            dirty = set(gpr_dirty_in[bi])
+            if bb_starts[bi] in labels:
+                body.append(f'L_{bb_starts[bi]:x}:;')
+            idx = 0
+            while idx < len(pcs):
+                pc = pcs[idx]
+                if pc != bb_starts[bi] and pc in labels:
+                    body.append(f'L_{pc:x}:;')
+
+                # 1. ADRP peephole
+                if pc in adrp_fused:
+                    fk, d, val = adrp_fused[pc]
+                    dst = gpr_var(d)
+                    if fk == 'add':
+                        lit_v = f'0x{val:x}u' if d in narrow_u32_gprs else hx(val)
+                        body.append(f'    {dst} = {lit_v};')
+                        if d in promoted_gprs:
+                            dirty.add(d)
+                    elif fk == 'ld64':
+                        if val != 0x029bc7d0:
+                            if val in self.got_ptr_slots or d in narrow_u32_gprs:
+                                cast = '' if d in narrow_u32_gprs else '(uint64_t)'
+                                body.append(f'    {dst} = {cast}HLD32(0x{val:x}u);')
+                            else:
+                                body.append(f'    {dst} = HLD64(0x{val:x}u);')
+                            if d in promoted_gprs:
+                                dirty.add(d)
+                        else:
+                            if d in promoted_gprs:
+                                body.append(f'    g_ld64_r(c, {d}, 0x{val:x}u); {dst} = c->x[{d}];')
+                                dirty.discard(d)
+                            else:
+                                body.append(f'    g_ld64_r(c, {d}, 0x{val:x}u);')
+                    else:
+                        cast = '' if d in narrow_u32_gprs else '(uint64_t)'
+                        body.append(f'    {dst} = {cast}HLD32(0x{val:x}u);')
+                        if d in promoted_gprs:
+                            dirty.add(d)
+                    idx += 1
+                    continue
+
+                # 2. Fused flag producer!
+                if pc in fused_prod:
+                    cons_pc, prod, cons, is_adj, fc_id = fused_prod[pc]
+                    pk = prod['kind']
+                    stmts = []
+                    if pk == 'fcmp_s':
+                        ensure_s_read(st, prod['rn'], stmts)
+                        if not prod['zero']:
+                            ensure_s_read(st, prod['rm'], stmts)
+                        fa = f'_s{prod["rn"]}'
+                        fb = '0.0f' if prod['zero'] else f'_s{prod["rm"]}'
+                        ce = self._fused_cond_expr(prod, cons['cond'], fa, fb)
+                        if is_adj:
+                            stmts.append(emit_fused_consumer(cons, ce, st, dirty, from_pc=cons_pc, from_bi=bi))
+                            body.append('    ' + ' '.join(stmts))
+                            if cons['kind'] == 'csel' and cons['rd'] in promoted_gprs:
+                                dirty.add(cons['rd'])
+                            idx += 2
+                            continue
+                        stmts.append(f'int _fc{fc_id} = ({ce});')
+                        body.append('    ' + ' '.join(stmts))
+                        idx += 1
+                        continue
+                    # Integer producer (subs / adds / ands)
+                    sf, rd = prod['sf'], prod['rd']
+                    ut = f'uint{64 if sf else 32}_t'
+                    a_e = rw(prod['a'])
+                    b_e = rw(prod['b'])
+                    if pk == 'ands' and prod.get('inv_b'):
+                        b_e = f'({ut})~({b_e})'
+                    if rd == 31:
+                        ce = self._fused_cond_expr(prod, cons['cond'], f'({ut})({a_e})', f'({ut})({b_e})')
+                        if is_adj:
+                            body.append('    ' + emit_fused_consumer(cons, ce, st, dirty, from_pc=cons_pc, from_bi=bi))
+                            if cons['kind'] == 'csel' and cons['rd'] in promoted_gprs:
+                                dirty.add(cons['rd'])
+                            idx += 2
+                            continue
+                        body.append(f'    int _fc{fc_id} = ({ce});')
+                        idx += 1
+                        continue
+                    # Producer writes rd != 31: capture operands in locals before writing rd!
+                    dst = gpr_var(rd)
+                    op_sym = '-' if pk == 'subs' else ('+' if pk == 'adds' else '&')
+                    ce = self._fused_cond_expr(prod, cons['cond'], '_fa', '_fb', '_fr')
+                    if rd in promoted_gprs:
+                        dirty.add(rd)
+                    if is_adj:
+                        body.append(
+                            f'    {{ {ut} _fa = ({ut})({a_e}), _fb = ({ut})({b_e}), _fr = ({ut})(_fa {op_sym} _fb); '
+                            f'{dst} = _fr; {emit_fused_consumer(cons, ce, st, dirty, from_pc=cons_pc, from_bi=bi)} }}'
+                        )
+                        if cons['kind'] == 'csel' and cons['rd'] in promoted_gprs:
+                            dirty.add(cons['rd'])
+                        idx += 2
+                        continue
+                    body.append(
+                        f'    int _fc{fc_id}; {{ {ut} _fa = ({ut})({a_e}), _fb = ({ut})({b_e}), _fr = ({ut})(_fa {op_sym} _fb); '
+                        f'{dst} = _fr; _fc{fc_id} = ({ce}); }}'
+                    )
+                    idx += 1
+                    continue
+
+                # 3. Deferred fused flag consumer!
+                if pc in fused_cons:
+                    _, _, cons, is_adj, fc_id = fused_cons[pc]
+                    assert not is_adj
+                    body.append('    ' + emit_fused_consumer(cons, f'_fc{fc_id}', st, dirty, from_pc=pc, from_bi=bi))
+                    if cons['kind'] == 'csel' and cons['rd'] in promoted_gprs:
+                        dirty.add(cons['rd'])
+                    idx += 1
+                    continue
+
+                ins = self.lift(pc, turbo_mem=True)
+                k = ins.kind
+
+                # 4. Control flow & calls
+                if k == 'b':
+                    if ins.target == pc:
+                        es = edge_sync_code(st, dirty, 0, is_ext=True)
+                        body.append(f'    {es + " " if es else ""}rt_udf(c, {hx(pc)}); /* literal b . */')
+                    else:
+                        body.append('    ' + emit_jump_stmt(st, dirty, ins.target, from_pc=pc, from_bi=bi))
+                    idx += 1
+                    continue
+                if k == 'bcond':
+                    c_e = rw(ins.cond)
+                    body.append(f'    if ({c_e}) {{ {emit_jump_stmt(st, dirty, ins.target, from_pc=pc, from_bi=bi)} }}')
+                    idx += 1
+                    continue
+                if k == 'ret':
+                    es = edge_sync_code(st, dirty, 0, is_ret=True)
+                    body.append('    ' + (es + ' ' if es else '') + 'return;')
+                    idx += 1
+                    continue
+                if k == 'bl':
+                    t = resolve_t(ins.target)
+                    plt_c = classify_plt(t)
+                    if plt_c and plt_c[0] == 'tls_get':
+                        self.stats['cold_tls_get'] += 1
+                        x0_v = gpr_var(0)
+                        body.append(
+                            f'    {{ uint32_t _tp = HLD32((uint32_t)c->tpidrro + 0x1f8u); '
+                            f'{x0_v} = HLD64(_tp + 0x80u + ((uint32_t){x0_v} << 3)); }}'
+                        )
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'hk_tls_get':
+                        self.stats['cold_hk_tls_get'] += 1
+                        x0_v = gpr_var(0)
+                        body.append(
+                            f'    {{ uint32_t _tp = HLD32((uint32_t)c->tpidrro + 0x1f8u); '
+                            f'uint32_t _ha = HLD32(_tp + 0x80u + (HLD32(0x4aa4094u) << 3)); '
+                            f'{x0_v} = HLD64(_ha + (((uint32_t){x0_v} & 0xffffu) << 3)); }}'
+                        )
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'tls_set':
+                        self.stats['cold_tls_set'] += 1
+                        x0_v, x1_v = gpr_var(0), gpr_var(1)
+                        body.append(
+                            f'    {{ uint32_t _tp = HLD32((uint32_t)c->tpidrro + 0x1f8u); '
+                            f'HST64(_tp + 0x80u + ((uint32_t){x0_v} << 3), {x1_v}); }}'
+                        )
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'sys_tick':
+                        x0_v = gpr_var(0)
+                        body.append(f'    {x0_v} = rt_ticks();')
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'core_num':
+                        x0_v = gpr_var(0)
+                        cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
+                        body.append(f'    {x0_v} = {cast}rt_current_core(c);')
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'noop_ret':
+                        self.stats['cold_noop_ret'] += 1
+                        body.append(f'    /* inline noop {plt_c[1]} */')
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'add_x0_24':
+                        self.stats['cold_add_x0_24'] += 1
+                        x0_v = gpr_var(0)
+                        body.append(f'    {x0_v} = {x0_v} + 0x24u;' if 0 in narrow_u32_gprs else f'    {x0_v} = (uint64_t)({x0_v} + 0x24ull);')
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'u8_lt8':
+                        self.stats['cold_u8_lt8'] += 1
+                        x0_v = gpr_var(0)
+                        cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
+                        body.append(f'    {x0_v} = {cast}(HLD8((uint32_t){x0_v}) < 8u);')
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'u16_ne_glob_42d2598':
+                        self.stats['cold_u16_ne_glob_42d2598'] += 1
+                        x0_v = gpr_var(0)
+                        cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
+                        body.append(f'    {x0_v} = {cast}(HLD16((uint32_t){x0_v}) != HLD16((uint32_t)HLD64(0x42d2598u)));')
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'u32_eq5':
+                        self.stats['cold_u32_eq5'] += 1
+                        x0_v = gpr_var(0)
+                        cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
+                        body.append(f'    {x0_v} = {cast}(HLD32((uint32_t){x0_v}) == 5u);')
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'safe_str_term':
+                        self.stats['cold_safe_str_term'] += 1
+                        x0_v = gpr_var(0)
+                        body.append(f'    {{ uint32_t _s = (uint32_t){x0_v}; HST8(HLD32(_s + 8u) + HLD32(_s + 0x10u) - 1u, 0u); }}')
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                        _, _, got = plt_c
+                        x0_v = gpr_var(0)
+                        slow_stmts = []
+                        if use_f32_fast:
+                            flush_v_regs(st, range(32), slow_stmts, mark_clean=False)
+                        fg = flush_gprs_code(dirty, skip=(30,))
+                        if fg:
+                            slow_stmts.append(fg)
+                        if got is not None:
+                            slow_stmts.append(f'rt_call(c, (uint32_t)HLD64(0x{got:x}u), 0x{pc + 4:x}u);')
+                        elif rtcache_targets is not None and _is_rtcache_target(t):
+                            rtcache_targets.add(t)
+                            self.stats['hot0_tc_calls'] += 1
+                            slow_stmts.append(f'c->x[30] = 0x{pc + 4:x}u; _tc_{t:08x}(c);')
+                        else:
+                            slow_stmts.append(f'rt_call(c, 0x{t:x}u, 0x{pc + 4:x}u);')
+                        la = call_live_after.get(pc, promoted_gprs)
+                        to_reload = (la & CALLER_SAVED_GPRS) | ({0} if 0 in promoted_gprs else set())
+                        rl = reload_gprs_code(to_reload)
+                        if rl:
+                            slow_stmts.append(rl)
+                        if use_f32_fast:
+                            for r_v in range(32):
+                                if st[r_v] != V_CANON:
+                                    used_f32_regs.add(r_v)
+                                    slow_stmts.append(f'_s{r_v} = v_getf32(&c->v[{r_v}], 0);')
+                        zero_lit = '0u' if 0 in narrow_u32_gprs else '0ull'
+                        body.append(
+                            f'    if (__builtin_expect(HLD8((uint32_t){x0_v}) != 0u, 1)) {{ turbo_isync(); {x0_v} = {zero_lit}; }} '
+                            f'else {{ {" ".join(slow_stmts)} }}'
+                        )
+                        if 0 in promoted_gprs:
+                            dirty.add(0)
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] == 'setjmp':
+                        stmts = []
+                        if use_f32_fast:
+                            flush_v_regs(st, range(32), stmts)
+                            st = [V_CANON] * 32
+                        fg = flush_gprs_code(dirty, skip=(30,))
+                        if fg:
+                            stmts.append(fg)
+                        dirty.clear()
+                        stmts.append(setjmp_call(pc))
+                        rl = reload_gprs_code(call_live_after.get(pc, promoted_gprs))
+                        if rl:
+                            stmts.append(rl)
+                        body.append('    ' + ' '.join(stmts))
+                        idx += 1
+                        continue
+                    if plt_c and plt_c[0] in ('math_f1', 'math_f2', 'math_d1', 'math_d2'):
+                        pk, sym, _ = plt_c
+                        stmts = []
+                        if 30 in promoted_gprs:
+                            stmts.append(f'{gpr_var(30)} = {hx(pc + 4)};')
+                            dirty.add(30)
+                        else:
+                            stmts.append(f'c->x[30] = {hx(pc + 4)};')
+                        if pk == 'math_f1':
+                            if use_f32_fast and 0 in allowed_f32_regs:
+                                ensure_s_read(st, 0, stmts)
+                                stmts.append(f'_s0 = {sym}(_s0);')
+                                st[0] = V_DIRTY
+                            else:
+                                if use_f32_fast:
+                                    flush_v_regs(st, (0,), stmts)
+                                    st[0] = V_CANON
+                                stmts.append(f'hot_v_setf32(c, 0, {sym}(v_getf32(&c->v[0], 0)));')
+                        elif pk == 'math_f2':
+                            if use_f32_fast and 0 in allowed_f32_regs and 1 in allowed_f32_regs:
+                                ensure_s_read(st, 0, stmts)
+                                ensure_s_read(st, 1, stmts)
+                                stmts.append(f'_s0 = {sym}(_s0, _s1);')
+                                st[0] = V_DIRTY
+                            else:
+                                if use_f32_fast:
+                                    flush_v_regs(st, (0, 1), stmts)
+                                    st[0] = V_CANON
+                                stmts.append(f'hot_v_setf32(c, 0, {sym}(v_getf32(&c->v[0], 0), v_getf32(&c->v[1], 0)));')
+                        elif pk == 'math_d1':
+                            if use_f32_fast:
+                                flush_v_regs(st, (0,), stmts)
+                                st[0] = V_CANON
+                            stmts.append(f'hot_v_setf64(c, 0, {sym}(v_getf64(&c->v[0], 0)));')
+                        else:  # math_d2
+                            if use_f32_fast:
+                                flush_v_regs(st, (0, 1), stmts)
+                                st[0] = V_CANON
+                            stmts.append(f'hot_v_setf64(c, 0, {sym}(v_getf64(&c->v[0], 0), v_getf64(&c->v[1], 0)));')
+                        body.append('    ' + ' '.join(stmts))
+                        idx += 1
+                        continue
+                    leaf = None if plt_c else classify_leaf(t)
+                    if leaf is not None:
+                        lpcs = leaf['pcs']
+                        llabs = leaf['labels']
+                        lst = [f'/* inline f_{t:x} */']
+                        can_fuse_leaf = (pc in nzcv_dead_after_pc)
+                        li = 0
+                        while li < len(lpcs):
+                            lpc = lpcs[li]
+                            if lpc != t and lpc in llabs:
+                                lst.append(f'L_inl_{pc:x}_{lpc:x}:;')
+                            lins = self.lift(lpc, turbo_mem=True)
+                            # Fuse adjacent flag producer + bcond inside inlined tiny leaf when NZCV is dead after BL!
+                            if (can_fuse_leaf and li + 1 < len(lpcs) and lpcs[li + 1] not in llabs
+                                    and lins.kind == 'op'):
+                                lprod = self._decode_flag_producer(self.word(lpc))
+                                lcons = self._decode_flag_consumer(self.word(lpcs[li + 1]), lpcs[li + 1])
+                                if (lprod is not None and lprod['kind'] != 'fcmp_s' and lprod['rd'] == 31
+                                        and lcons is not None and lcons['kind'] == 'bcond'):
+                                    # Verify no later insn in leaf reads NZCV
+                                    later_reads_f = any(
+                                        self._nzcv_rw(self.word(lpcs[k2]), self.lift(lpcs[k2], turbo_mem=True).kind)[0]
+                                        for k2 in range(li + 2, len(lpcs))
+                                    )
+                                    if not later_reads_f:
+                                        lut = f'uint{64 if lprod["sf"] else 32}_t'
+                                        la_e = rw(lprod['a'])
+                                        lb_e = rw(lprod['b'])
+                                        if lprod['kind'] == 'ands' and lprod.get('inv_b'):
+                                            lb_e = f'({lut})~({lb_e})'
+                                        lce = self._fused_cond_expr(lprod, lcons['cond'], f'({lut})({la_e})', f'({lut})({lb_e})')
+                                        if lce is not None:
+                                            lst.append(f'if ({lce}) goto L_inl_{pc:x}_{lcons["target"]:x};')
+                                            li += 2
+                                            continue
+                            if lins.kind == 'ret':
+                                if li + 1 < len(lpcs):
+                                    lst.append(f'goto L_inl_{pc:x}_ret;')
+                            elif lins.kind == 'b':
+                                lst.append(f'goto L_inl_{pc:x}_{lins.target:x};')
+                            elif lins.kind == 'bcond':
+                                lst.append(f'if ({rw(lins.cond)}) goto L_inl_{pc:x}_{lins.target:x};')
+                            else:
+                                lbf = self._decode_fast_bitfield(self.word(lpc))
+                                if lbf is not None:
+                                    lst.append(lbf['emit'](gpr_var, narrow_u32_gprs))
+                                else:
+                                    lst.append(rw(lins.code))
+                            li += 1
+                        if leaf['early_ret']:
+                            lst.append(f'L_inl_{pc:x}_ret:;')
+                        body.append('    { ' + ' '.join(lst) + ' }')
+                        dirty |= (leaf['w'] & promoted_gprs)
+                        idx += 1
+                        continue
+                    # General call (direct, libc HLE, 1-hop PLT GOT, or rt_call)
+                    stmts = []
+                    is_scratch_callee = (t in self.scratch_in_targets)
+                    if use_f32_fast:
+                        flush_v_regs(st, range(32) if is_scratch_callee else range(16), stmts)
+                        for r_v in range(32):
+                            if not is_scratch_callee and 8 <= r_v <= 15:
+                                if st[r_v] == V_DIRTY:
+                                    st[r_v] = V_CLEAN
+                            else:
+                                st[r_v] = V_CANON
+                    to_flush = dirty if is_scratch_callee else (dirty & _call_input_mask(t, plt_c))
+                    fg = flush_gprs_code(to_flush, skip=(30,))
+                    if fg:
+                        stmts.append(fg)
+                    if is_scratch_callee:
+                        dirty.clear()
+                    else:
+                        dirty -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
+                    if plt_c and plt_c[0] == 'libc':
+                        stmts.append(f'c->x[30] = {hx(pc + 4)}; hle_{plt_c[1]}(c);')
+                    elif plt_c and plt_c[0] == 'sead_cs':
+                        self.stats[f'cold_sead_cs_{plt_c[1]}'] += 1
+                        stmts.append(f'c->x[30] = {hx(pc + 4)}; rt_sead_cs_{plt_c[1]}(c);')
+                    elif plt_c and plt_c[0] == 'got':
+                        stmts.append(f'rt_call(c, (uint32_t)HLD64(0x{plt_c[2]:x}u), 0x{pc + 4:x}u);')
+                    elif direct_ok(t):
+                        refs.add(t)
+                        stmts.append(f'c->x[30] = {hx(pc + 4)}; {fname(t)}(c);')
+                    elif rtcache_targets is not None and _is_rtcache_target(t) and (pc + 4) < 0x100000000:
+                        rtcache_targets.add(t)
+                        self.stats['hot0_tc_calls'] += 1
+                        stmts.append(f'c->x[30] = 0x{pc + 4:x}u; _tc_{t:08x}(c);')
+                    elif t < 0x100000000 and (pc + 4) < 0x100000000:
+                        stmts.append(f'rt_call(c, 0x{t:x}u, 0x{pc + 4:x}u);')
+                    else:
+                        stmts.append(f'c->x[30] = {hx(pc + 4)}; c->pc = {hx(t)}; rt_dispatch(c);')
+                    la = call_live_after.get(pc, promoted_gprs)
+                    to_reload = la if is_scratch_callee else (la & CALLER_SAVED_GPRS)
+                    rl = reload_gprs_code(to_reload)
+                    if rl:
+                        stmts.append(rl)
+                    dirty -= to_reload
+                    body.append('    ' + ' '.join(stmts))
+                    idx += 1
+                    continue
+                if k == 'blr':
+                    rn = bits(self.word(pc), 5, 5)
+                    stmts = []
+                    if use_f32_fast:
+                        flush_v_regs(st, range(16), stmts)
+                        for r_v in range(32):
+                            if 8 <= r_v <= 15:
+                                if st[r_v] == V_DIRTY:
+                                    st[r_v] = V_CLEAN
+                            else:
+                                st[r_v] = V_CANON
+                    if hot0_blr_mode in ('ic', 'local') and (pc + 4) < 0x100000000:
+                        to_flush = dirty & CALL_INPUT_GPRS
+                        fg = flush_gprs_code(to_flush, skip=(30,))
+                    else:
+                        to_flush = dirty & (CALL_INPUT_GPRS | ({rn} if rn < 31 else set()))
+                        fg = flush_gprs_code(to_flush, skip=() if rn == 30 else (30,))
+                    if fg:
+                        stmts.append(fg)
+                    dirty -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
+                    if hot0_blr_mode == 'ic' and (pc + 4) < 0x100000000:
+                        expr = '0u' if rn == 31 else gpr_var(rn)
+                        ic_id = f'_ic_{pc:x}'
+                        self.stats['hot0_blr_ic'] += 1
+                        stmts.append(
+                            f'{{ static HotIC {ic_id}; uint32_t _t = (uint32_t)({expr}); c->x[30] = 0x{pc + 4:x}u; '
+                            f'if (__builtin_expect({ic_id}.pc == _t, 1)) {ic_id}.fn(c); '
+                            f'else hot0_blr_ic(c, _t, &{ic_id}); }}'
+                        )
+                    elif hot0_blr_mode == 'local' and (pc + 4) < 0x100000000:
+                        expr = '0u' if rn == 31 else gpr_var(rn)
+                        self.stats['hot0_blr_local'] += 1
+                        stmts.append(f'{{ uint32_t _t = (uint32_t)({expr}); c->x[30] = 0x{pc + 4:x}u; hot0_blr(c, _t); }}')
+                    elif (pc + 4) < 0x100000000:
+                        stmts.append(f'rt_blr(c, {rn}, 0x{pc + 4:x}u);')
+                    else:
+                        tgt = rw(ins.target)
+                        stmts.append(f'c->pc = {tgt}; c->x[30] = {hx(pc + 4)}; rt_dispatch(c);')
+                    la = call_live_after.get(pc, promoted_gprs)
+                    to_reload = la & CALLER_SAVED_GPRS
+                    rl = reload_gprs_code(to_reload)
+                    if rl:
+                        stmts.append(rl)
+                    dirty -= to_reload
+                    body.append('    ' + ' '.join(stmts))
+                    idx += 1
+                    continue
+                if k == 'br':
+                    jt = tables.get(pc)
+                    tgt = rw(ins.target)
+                    if jt == 'all':
+                        es = edge_sync_code(st, dirty, 0, is_ext=True)
+                        body.append(f'    {es + " " if es else ""}c->pc = {tgt}; {disp_jump}')
+                        idx += 1
+                        continue
+                    if jt:
+                        if split_large_jt and len(jt) > 200:
+                            es = edge_sync_code(st, dirty, 0, is_ext=True)
+                            body.append(f'    {es + " " if es else ""}c->pc = {tgt}; TAIL_CALL({disp_fn}(c));')
+                        else:
+                            cases = ' '.join(f'case 0x{t:x}u: {emit_jump_stmt(st, dirty, t, from_pc=pc, from_bi=bi)}' for t in jt)
+                            es_fb = edge_sync_code(st, dirty, 0, is_ext=True)
+                            fallback = disp_jump if all_labels else 'TAIL_CALL(rt_dispatch(c));'
+                            body.append(f'    {{ uint64_t jt_ = {tgt}; '
+                                        f'if (!(jt_ >> 32)) switch ((uint32_t)jt_) {{ {cases} default: break; }} '
+                                        f'{es_fb + " " if es_fb else ""}c->pc = jt_; {fallback} }}')
+                        idx += 1
+                        continue
+                    rn = bits(self.word(pc), 5, 5)
+                    es = edge_sync_code(st, dirty, 0, is_ext=True)
+                    if hot0_blr_mode == 'ic' and rn < 31:
+                        expr = gpr_var(rn)
+                        ic_id = f'_ic_{pc:x}'
+                        self.stats['hot0_br_ic'] += 1
+                        body.append(
+                            f'    {es + " " if es else ""}{{ static HotIC {ic_id}; uint32_t _t = (uint32_t)({expr}); '
+                            f'if (__builtin_expect({ic_id}.pc == _t, 1)) TAIL_CALL({ic_id}.fn(c)); '
+                            f'TAIL_CALL(hot0_blr_ic(c, _t, &{ic_id})); }}'
+                        )
+                    elif hot0_blr_mode == 'local' and rn < 31:
+                        expr = gpr_var(rn)
+                        self.stats['hot0_br_local'] += 1
+                        body.append(f'    {es + " " if es else ""}TAIL_CALL(hot0_blr(c, (uint32_t)({expr})));')
+                    else:
+                        body.append(f'    {es + " " if es else ""}TAIL_CALL(rt_br(c, {rn}));')
+                    idx += 1
+                    continue
+                if k == 'trap':
+                    es = edge_sync_code(st, dirty, 0, is_ext=True)
+                    body.append(f'    {es + " " if es else ""}{ins.code}')
+                    idx += 1
+                    continue
+
+                # Track GPR writes for dirty set
+                _, w_ins, _, _ = insn_gpr_rw[pc]
+                dirty |= (w_ins & promoted_gprs)
+                ep_cur = epilogue_restore_regs.get(pc)
+                if ep_cur:
+                    dirty -= ep_cur
+
+                # 5. Scalar f32 / canonical V-reg handling (when use_f32_fast)
+                if use_f32_fast:
+                    df = decoded_f32.get(pc)
+                    if df is not None:
+                        op = df['op']
+                        if op == 'v_mov128':
+                            d, n = df['d'], df['n']
+                            if st[n] == V_DIRTY:
+                                used_f32_regs.add(d)
+                                used_f32_regs.add(n)
+                                body.append(f'    _s{d} = _s{n};')
+                                st[d] = V_DIRTY
+                            else:
+                                body.append(f'    hot_v_mov128(c, {d}, {n});')
+                                st[d] = V_CANON
+                            idx += 1
+                            continue
+                        if op == 'canon_v_r':
+                            stmts = []
+                            flush_v_regs(st, df['v_read'], stmts)
+                            stmts.append(rw_fp(ins.code))
+                            body.append('    ' + ' '.join(stmts))
+                            idx += 1
+                            continue
+                        if op == 'canon_v_w':
+                            body.append('    ' + rw_fp(ins.code))
+                            for r in df['v_write']:
+                                st[r] = V_CANON
+                            idx += 1
+                            continue
+                        if op == 'canon_v_rw':
+                            stmts = []
+                            flush_v_regs(st, df['v_read'], stmts)
+                            stmts.append(rw_fp(ins.code))
+                            for r in df['v_write']:
+                                st[r] = V_CANON
+                            body.append('    ' + ' '.join(stmts))
+                            idx += 1
+                            continue
+                        # Pure scalar f32 op!
+                        body.append('    ' + emit_scalar_f32_op(df, st))
+                        idx += 1
+                        continue
+                    if self._touches_v_regs(self.word(pc), ins.code):
+                        stmts = []
+                        flush_v_regs(st, range(32), stmts)
+                        st = [V_CANON] * 32
+                        stmts.append(rw_fp(ins.code))
+                        body.append('    ' + ' '.join(stmts))
+                        idx += 1
+                        continue
+
+                # 6. Normal integer / memory / system op
+                # 6a. Contiguous 64-bit GPR STP/LDP stepping chains (eliminates GCC -O2 address-CSE callee-save blowup!)
+                sl0 = self._decode_stp_ldp64(self.word(pc))
+                if sl0 is not None:
+                    rn0 = sl0['rn']
+                    base_r = 'sp' if rn0 == 31 else rn0
+                    base_v = gpr_var(base_r)
+                    if sl0['L'] == 0:  # STP64 chain
+                        # Allow mode==3 (pre-index) on first only if rn0 is not stored; mode==2 on single/chain
+                        if (sl0['mode'] == 2 or (sl0['mode'] == 3 and (rn0 == 31 or rn0 not in (sl0['rt'], sl0['rt2'])))):
+                            chain = [(sl0, pc)]
+                            eff_off0 = 0 if sl0['mode'] == 3 else sl0['off']
+                            cur_off = eff_off0
+                            j = idx + 1
+                            while j < len(pcs):
+                                pc_j = pcs[j]
+                                if pc_j in labels or pc_j in adrp_fused or pc_j in fused_prod or pc_j in fused_cons:
+                                    break
+                                slj = self._decode_stp_ldp64(self.word(pc_j))
+                                if slj is None or slj['L'] != 0 or slj['mode'] != 2 or slj['rn'] != rn0 or slj['off'] != cur_off + 16:
+                                    break
+                                chain.append((slj, pc_j))
+                                cur_off = slj['off']
+                                j += 1
+                            stmts = []
+                            if sl0['mode'] == 3:
+                                off_u = sl0['off'] & ones(64)
+                                off32 = sl0['off'] & 0xFFFFFFFF
+                                if rn0 == 31 and sp_narrow:
+                                    stmts.append(f'_sp32 = _sp32 + 0x{off32:x}u;')
+                                else:
+                                    stmts.append(f'{base_v} = (uint64_t)({base_v} + {hx(off_u)});')
+                            off0_32 = eff_off0 & 0xFFFFFFFF
+                            ea0 = f'(uint32_t){base_v} + 0x{off0_32:x}u' if off0_32 else f'(uint32_t){base_v}'
+                            stmts.append(f'uint8_t *p_ = mem + ({ea0});')
+                            vals = []
+                            for slk, pc_slk in chain:
+                                pr_s = prologue_save_regs.get(pc_slk, ())
+                                for rt_s in (slk['rt'], slk['rt2']):
+                                    if rt_s == 31:
+                                        vals.append('0ull')
+                                    elif rt_s in pr_s:
+                                        vals.append(f'c->x[{rt_s}]')
+                                    elif rt_s in narrow_u32_gprs:
+                                        vals.append(f'(uint64_t){gpr_var(rt_s)}')
+                                    else:
+                                        vals.append(gpr_var(rt_s))
+                            for vi, v_e in enumerate(vals):
+                                if vi + 1 < len(vals):
+                                    stmts.append(f'p_ = hot_st64_step(p_, {v_e});')
+                                else:
+                                    stmts.append(f'le_st64(p_, {v_e});')
+                            body.append('    { ' + ' '.join(stmts) + ' }')
+                            for _, pc_c in chain:
+                                dirty |= (insn_gpr_rw[pc_c][1] & promoted_gprs)
+                            idx += len(chain)
+                            continue
+                    else:  # LDP64 chain
+                        if sl0['mode'] in (1, 2):
+                            chain = [(sl0, pc)]
+                            if sl0['mode'] == 2:
+                                j = idx + 1
+                                direction = 0  # +16 ascending, -16 descending
+                                cur_off = sl0['off']
+                                seen_dst = {r for r in (sl0['rt'], sl0['rt2']) if r != 31}
+                                bad_rn = (rn0 != 31 and rn0 in seen_dst)
+                                while not bad_rn and j < len(pcs):
+                                    pc_j = pcs[j]
+                                    if pc_j in labels or pc_j in adrp_fused or pc_j in fused_prod or pc_j in fused_cons:
+                                        break
+                                    slj = self._decode_stp_ldp64(self.word(pc_j))
+                                    if slj is None or slj['L'] != 1 or slj['rn'] != rn0 or slj['mode'] not in (1, 2):
+                                        break
+                                    j_off = 0 if slj['mode'] == 1 else slj['off']
+                                    diff = j_off - cur_off
+                                    if direction == 0:
+                                        if diff not in (16, -16):
+                                            break
+                                        direction = diff
+                                    elif diff != direction:
+                                        break
+                                    jdst = [r for r in (slj['rt'], slj['rt2']) if r != 31]
+                                    if rn0 != 31 and rn0 in jdst:
+                                        break
+                                    if direction == -16 and (len(jdst) != len(set(jdst)) or any(r in seen_dst for r in jdst)):
+                                        break
+                                    seen_dst.update(jdst)
+                                    chain.append((slj, pc_j))
+                                    cur_off = j_off
+                                    j += 1
+                                    if slj['mode'] == 1:
+                                        break
+                            # Order pairs ascending in memory address
+                            ordered = list(reversed(chain)) if (len(chain) > 1 and (0 if chain[-1][0]['mode'] == 1 else chain[-1][0]['off']) < chain[0][0]['off']) else chain
+                            min_off = 0 if ordered[0][0]['mode'] == 1 else ordered[0][0]['off']
+                            min_off32 = min_off & 0xFFFFFFFF
+                            ea0 = f'(uint32_t){base_v} + 0x{min_off32:x}u' if min_off32 else f'(uint32_t){base_v}'
+                            stmts = [f'const uint8_t *p_ = mem + ({ea0});']
+                            nv = len(ordered) * 2
+                            stmts.append('uint64_t ' + ', '.join(f'v{vi}_' for vi in range(nv)) + ';')
+                            for vi in range(nv):
+                                if vi + 1 < nv:
+                                    stmts.append(f'p_ = hot_ld64_step(p_, &v{vi}_);')
+                                else:
+                                    stmts.append(f'v{vi}_ = le_ld64(p_);')
+                            if chain[-1][0]['mode'] == 1:
+                                off_u = chain[-1][0]['off'] & ones(64)
+                                off32 = chain[-1][0]['off'] & 0xFFFFFFFF
+                                if rn0 == 31 and sp_narrow:
+                                    stmts.append(f'_sp32 = _sp32 + 0x{off32:x}u;')
+                                else:
+                                    stmts.append(f'{base_v} = (uint64_t)({base_v} + {hx(off_u)});')
+                            for pi, (slk, pc_slk) in enumerate(ordered):
+                                ep_s = epilogue_restore_regs.get(pc_slk, ())
+                                for off_v, rt_l in ((0, slk['rt']), (1, slk['rt2'])):
+                                    if rt_l == 31:
+                                        continue
+                                    if rt_l in ep_s:
+                                        stmts.append(f'c->x[{rt_l}] = v{pi * 2 + off_v}_;')
+                                    elif rt_l in narrow_u32_gprs:
+                                        stmts.append(f'{gpr_var(rt_l)} = (uint32_t)v{pi * 2 + off_v}_;')
+                                    else:
+                                        stmts.append(f'{gpr_var(rt_l)} = v{pi * 2 + off_v}_;')
+                            body.append('    { ' + ' '.join(stmts) + ' }')
+                            for _, pc_c in chain:
+                                dirty |= (insn_gpr_rw[pc_c][1] & promoted_gprs)
+                                ep_c = epilogue_restore_regs.get(pc_c)
+                                if ep_c:
+                                    dirty -= ep_c
+                            idx += len(chain)
+                            continue
+
+                # 6b. Fast exact UBFM/SBFM bitfield lowering (LSL/LSR/ASR/SXTB/SXTH/SXTW/UBFX/SBFX/UBFIZ/SBFIZ)
+                bf_op = self._decode_fast_bitfield(self.word(pc))
+                if bf_op is not None:
+                    body.append('    ' + bf_op['emit'](gpr_var, narrow_u32_gprs))
+                    idx += 1
+                    continue
+
+                if 'rt_svc(' in ins.code:
+                    stmts = []
+                    if use_f32_fast:
+                        flush_v_regs(st, range(32), stmts)
+                        st = [V_CANON] * 32
+                    fg = flush_gprs_code(dirty)
+                    if fg:
+                        stmts.append(fg)
+                    dirty.clear()
+                    stmts.append(ins.code)
+                    rl = reload_gprs_code(call_live_after.get(pc, promoted_gprs))
+                    if rl:
+                        stmts.append(rl)
+                    body.append('    ' + ' '.join(stmts))
+                elif 'g_ld64_r(' in ins.code:
+                    m_g = re.search(r'g_ld64_r\(c,\s*(\d+),', ins.code)
+                    rt_g = int(m_g.group(1))
+                    if rt_g in promoted_gprs:
+                        body.append(f'    {ins.code} {gpr_var(rt_g)} = c->x[{rt_g}];')
+                        dirty.discard(rt_g)
+                    else:
+                        body.append(f'    {ins.code}')
+                elif pc in prologue_save_regs or pc in epilogue_restore_regs:
+                    skip_pe = prologue_save_regs.get(pc, set()) | epilogue_restore_regs.get(pc, set())
+                    body.append('    ' + self._rewrite_gprs(ins.code, promoted_gprs - skip_pe, narrow_u32_gprs - skip_pe, sp_narrow))
+                elif pc in nonadj_got_ld:
+                    code_g = ins.code.replace('HLD64(', 'HLD32(')
+                    body.append('    ' + rw(code_g))
+                else:
+                    body.append('    ' + rw(ins.code))
+                idx += 1
+
+            # Fallthrough sync to next block or out of function end
+            last_k = self.lift(pcs[-1], turbo_mem=True).kind if pcs else None
+            if last_k not in ('b', 'br', 'ret', 'trap'):
+                if bi + 1 < nbb:
+                    es = edge_sync_code(st, dirty, bb_starts[bi + 1], from_bi=bi)
+                    if es:
+                        body.append('    ' + es)
+                else:
+                    if end < self.hi:
+                        body.append('    ' + emit_jump_stmt(st, dirty, end))
+                    else:
+                        es = edge_sync_code(st, dirty, 0, is_ext=True)
+                        body.append(f'    {es + " " if es else ""}rt_udf(c, {hx(end)});')
+
+        # Step 6: Assemble final C function (emit _slow separately into -Os zzz_slow file if collector attached)
+        out = []
+        if use_f32_fast:
+            slow_lines = [f'void {fname(entry)}_slow(Cpu *c) {{']
+            slow_refs = set()
+            def slow_jump(t):
+                if entry <= t < end:
+                    return f'goto L_{t:x};'
+                if direct_ok(t):
+                    slow_refs.add(t)
+                    return f'TAIL_CALL({fname(t)}(c));'
+                if t < 0x100000000:
+                    return f'TAIL_CALL(rt_tail(c, 0x{t:x}u));'
+                return f'c->pc = {hx(t)}; TAIL_CALL(rt_dispatch(c));'
+            slow_last = self._emit_range(entry, end, labels, tables, all_labels, direct_ok, slow_jump, disp_jump,
+                                         slow_refs, slow_lines, split_large_jt=False, disp_fn=None, inline_mode=False)
+            if slow_last not in ('b', 'br', 'ret', 'trap'):
+                slow_lines.append('    ' + slow_jump(end) if end < self.hi else f'    rt_udf(c, {hx(end)});')
+            if all_labels:
+                slow_lines.append('L_dispatch:')
+                cases = ' '.join(f'case 0x{t:x}u: goto L_{t:x};' for t in range(entry, end, 4))
+                slow_lines.append(f'    if (!(c->pc >> 32)) switch ((uint32_t)c->pc) {{ {cases} default: break; }}')
+                slow_lines.append('    TAIL_CALL(rt_dispatch(c));')
+            slow_lines.append('}')
+            if getattr(self, '_slow_sink', None) is not None:
+                self._slow_sink.append((slow_lines, slow_refs))
+                out.append(f'void {fname(entry)}_slow(Cpu *c);')
+            else:
+                refs |= slow_refs
+                slow_lines[0] = f'static __attribute__((noinline, cold)) void {fname(entry)}_slow(Cpu *c) {{'
+                out.extend(slow_lines)
+
+        if chunk_header is not None:
+            out.append(chunk_header[0])
+        else:
+            out.append(f'void {fname(entry)}(Cpu * __restrict c) {{')
+            out.append(f'    FN_ENTER({hx(entry)});')
+            if entry in HOOKS:
+                out.append(f'    if (rt_hook(c, {hx(entry)})) return;')
+        if use_f32_fast:
+            out.append(f'    if (__builtin_expect((c->fpcr & 0x07C00000ull) != 0ull, 0)) {{ {fname(entry)}_slow(c); return; }}')
+
+        # Declare hoisted mem (if used in body)
+        need_mem = any(tok in line for line in body for tok in ('HLD', 'HST', 'hot_st64_step', 'hot_ld64_step', 'le_st64', 'le_ld64', 'turbo_v_ld_m', 'turbo_v_st_m', 'turbo_v_ld1_m', 'turbo_v_st1_m', 'turbo_lda', 'memset(mem'))
+        if need_mem:
+            out.append('    uint8_t * __restrict const mem = c->mem;')
+
+        # Declare promoted 64-bit and narrowed 32-bit GPR locals
+        gpr64_decls = []
+        gpr32_decls = []
+        for r in sorted(promoted_gprs, key=lambda x: (100 if x == 'sp' else x)):
+            if r == 'sp':
+                if sp_narrow:
+                    gpr32_decls.append('_sp32 = (uint32_t)c->sp' if 'sp' in entry_live_gprs else '_sp32 = 0u')
+                else:
+                    gpr64_decls.append('_sp = c->sp' if 'sp' in entry_live_gprs else '_sp = 0ull')
+            elif r in narrow_u32_gprs:
+                gpr32_decls.append(f'_w{r} = (uint32_t)c->x[{r}]' if r in entry_live_gprs else f'_w{r} = 0u')
+            else:
+                gpr64_decls.append(f'_x{r} = c->x[{r}]' if r in entry_live_gprs else f'_x{r} = 0ull')
+        if gpr64_decls:
+            out.append('    uint64_t ' + ', '.join(gpr64_decls) + ';')
+        if gpr32_decls:
+            out.append('    uint32_t ' + ', '.join(gpr32_decls) + ';')
+
+        # Declare promoted scalar float locals (capped <= 10!)
+        if used_f32_regs:
+            f_decls = [f'_s{r} = 0.0f' for r in sorted(used_f32_regs)]
+            out.append('    float ' + ', '.join(f_decls) + ';')
+
+        # Split-chunk entry switch/goto MUST come AFTER local mem/_x*/_s* initializations
+        # so jumping into a mid-chunk label never skips initializing mem or GPR locals!
+        if chunk_header is not None and len(chunk_header) > 1:
+            out.extend(chunk_header[1:])
+
+        out.extend(body)
+        if not is_split_chunk and all_labels:
+            out.append('L_dispatch:')
+            cases = ' '.join(f'case 0x{t:x}u: goto L_{t:x};' for t in range(entry, end, 4))
+            out.append(f'    if (!(c->pc >> 32)) switch ((uint32_t)c->pc) {{ {cases} default: break; }}')
+            out.append('    TAIL_CALL(rt_dispatch(c));')
+        out.append('}')
+        return out
+
+    def _emit_range(self, lo, hi, labels, tables, all_labels, direct_ok, jump, disp_jump,
+                    refs, out, split_large_jt=False, disp_fn=None, inline_mode=False):
+        last = None
+        a = lo
+        while a < hi:
+            if a in labels:
+                out.append(f'L_{a:x}:;')
+            # Peephole fuse ADRP Xd, page + {ADD Xd, Xd, #imm | LDR Xd/Wd, [Xd, #uimm]} when next insn is unlabeled
+            if a + 4 < hi and (a + 4) not in labels:
+                w0 = self.word(a)
+                if (w0 & 0x9F000000) == 0x90000000:  # ADRP
+                    d = w0 & 31
+                    if d != 31:
+                        imm = sext((bits(w0, 5, 19) << 2) | bits(w0, 29, 2), 21)
+                        page = ((a & ~0xFFF) + (imm << 12)) & 0xFFFFFFFFFFFFFFFF
+                        w1 = self.word(a + 4)
+                        if (w1 & 0xFF800000) == 0x91000000 and (w1 & 31) == d and bits(w1, 5, 5) == d:
+                            off = bits(w1, 10, 12) << (12 if bits(w1, 22, 1) else 0)
+                            val = (page + off) & 0xFFFFFFFFFFFFFFFF
+                            out.append(f'    c->x[{d}] = {hx(val)};')
+                            last = 'op'
+                            a += 8
+                            continue
+                        if (w1 & 0xFFC00000) == 0xF9400000 and (w1 & 31) == d and bits(w1, 5, 5) == d:
+                            addr = (page + (bits(w1, 10, 12) << 3)) & 0xFFFFFFFF
+                            if inline_mode and addr != 0x029bc7d0:
+                                out.append(f'    c->x[{d}] = LD64(0x{addr:x}u);')
+                            else:
+                                out.append(f'    g_ld64_r(c, {d}, 0x{addr:x}u);')
+                            last = 'op'
+                            a += 8
+                            continue
+                        if (w1 & 0xFFC00000) == 0xB9400000 and (w1 & 31) == d and bits(w1, 5, 5) == d:
+                            addr = (page + (bits(w1, 10, 12) << 2)) & 0xFFFFFFFF
+                            if inline_mode:
+                                out.append(f'    c->x[{d}] = (uint64_t)LD32(0x{addr:x}u);')
+                            else:
+                                out.append(f'    g_ld32_r(c, {d}, 0x{addr:x}u);')
+                            last = 'op'
+                            a += 8
+                            continue
+            ins = self.lift(a, inline_mode=inline_mode)
+            k = ins.kind
+            if k == 'op' or k == 'trap':
+                out.append('    ' + ins.code)
+            elif k == 'b':
+                if ins.target == a:
+                    out.append(f'    rt_udf(c, {hx(a)}); /* literal b . */')
+                else:
+                    mb = '__asm__ volatile("" ::: "memory"); ' if lo <= ins.target < a else ''
+                    out.append('    ' + mb + jump(ins.target))
+            elif k == 'bcond':
+                mb = '__asm__ volatile("" ::: "memory"); ' if lo <= ins.target <= a else ''
+                out.append(f'    if ({ins.cond}) {{ {mb}{jump(ins.target)} }}')
+            elif k == 'bl' and ins.target in self.setjmp:
+                out.append('    ' + setjmp_call(a))
+            elif k == 'bl':
+                t = ins.target
+                cb = self.cold_bypass.get(t)
+                if cb is not None:
+                    ck, sym = cb
+                    if ck == 'tls_get':
+                        self.stats['cold_tls_get'] += 1
+                        out.append('    { uint32_t _tp = LD32((uint32_t)c->tpidrro + 0x1f8u); c->x[0] = LD64(_tp + 0x80u + ((uint32_t)c->x[0] << 3)); }')
+                    elif ck == 'hk_tls_get':
+                        self.stats['cold_hk_tls_get'] += 1
+                        out.append('    { uint32_t _tp = LD32((uint32_t)c->tpidrro + 0x1f8u); uint32_t _ha = LD32(_tp + 0x80u + (LD32(0x4aa4094u) << 3)); c->x[0] = LD64(_ha + (((uint32_t)c->x[0] & 0xffffu) << 3)); }')
+                    elif ck == 'tls_set':
+                        self.stats['cold_tls_set'] += 1
+                        out.append('    { uint32_t _tp = LD32((uint32_t)c->tpidrro + 0x1f8u); ST64(_tp + 0x80u + ((uint32_t)c->x[0] << 3), c->x[1]); }')
+                    elif ck == 'sys_tick':
+                        self.stats['cold_sys_tick'] += 1
+                        out.append('    c->x[0] = rt_ticks();')
+                    elif ck == 'core_num':
+                        self.stats['cold_core_num'] += 1
+                        out.append('    c->x[0] = (uint64_t)rt_current_core(c);')
+                    elif ck == 'noop_ret':
+                        self.stats['cold_noop_ret'] += 1
+                        out.append(f'    /* inline noop {sym} */')
+                    elif ck == 'add_x0_24':
+                        self.stats['cold_add_x0_24'] += 1
+                        out.append('    c->x[0] = (uint64_t)(c->x[0] + 0x24ull);')
+                    elif ck == 'u8_lt8':
+                        self.stats['cold_u8_lt8'] += 1
+                        out.append('    c->x[0] = (uint64_t)(LD8((uint32_t)c->x[0]) < 8u);')
+                    elif ck == 'u16_ne_glob_42d2598':
+                        self.stats['cold_u16_ne_glob_42d2598'] += 1
+                        out.append('    c->x[0] = (uint64_t)(LD16((uint32_t)c->x[0]) != LD16((uint32_t)LD64(0x42d2598u)));')
+                    elif ck == 'u32_eq5':
+                        self.stats['cold_u32_eq5'] += 1
+                        out.append('    c->x[0] = (uint64_t)(LD32((uint32_t)c->x[0]) == 5u);')
+                    elif ck == 'safe_str_term':
+                        self.stats['cold_safe_str_term'] += 1
+                        out.append('    { uint32_t _s = (uint32_t)c->x[0]; ST8(LD32(_s + 8u) + LD32(_s + 0x10u) - 1u, 0u); }')
+                    elif ck == 'cxa_guard_acquire':
+                        self.stats['cold_cxa_guard'] += 1
+                        if t < 0x100000000 and (a + 4) < 0x100000000:
+                            slow_c = f'rt_call(c, 0x{t:x}u, 0x{a + 4:x}u);'
+                        else:
+                            slow_c = f'c->x[30] = {hx(a + 4)}; c->pc = {hx(t)}; rt_dispatch(c);'
+                        out.append(f'    if (__builtin_expect(LD8((uint32_t)c->x[0]) != 0u, 1)) {{ cold_isync(); c->x[0] = 0ull; }} else {{ {slow_c} }}')
+                    elif ck == 'libc':
+                        self.stats[f'cold_libc_{sym}'] += 1
+                        out.append(f'    hle_{sym}(c);')
+                    elif ck == 'fast_math':
+                        self.stats[f'cold_math_{sym}'] += 1
+                        out.append(f'    rt_fast_{sym}(c);')
+                    elif ck == 'sead_cs':
+                        self.stats[f'cold_sead_cs_{sym}'] += 1
+                        out.append(f'    rt_sead_cs_{sym}(c);')
+                else:
+                    dt = self.sdk_fontll_plt_direct.get(t)
+                    if dt is not None and direct_ok(dt):
+                        t = dt
+                    if direct_ok(t):
+                        refs.add(t)
+                        out.append(f'    c->x[30] = {hx(a + 4)}; {fname(t)}(c);')
+                    elif t < 0x100000000 and (a + 4) < 0x100000000:
+                        out.append(f'    rt_call(c, 0x{t:x}u, 0x{a + 4:x}u);')
+                    else:
+                        out.append(f'    c->x[30] = {hx(a + 4)}; c->pc = {hx(t)}; rt_dispatch(c);')
+            elif k == 'blr':
+                rn = bits(self.word(a), 5, 5)
+                if (a + 4) < 0x100000000:
+                    out.append(f'    rt_blr(c, {rn}, 0x{a + 4:x}u);')
+                else:
+                    out.append(f'    c->pc = {ins.target}; c->x[30] = {hx(a + 4)}; rt_dispatch(c);')
+            elif k == 'br':
+                jt = tables.get(a)
+                if jt == 'all':
+                    out.append(f'    c->pc = {ins.target}; {disp_jump}')
+                    last = k
+                    a += 4
+                    continue
+                if jt:
+                    if split_large_jt and len(jt) > 200:
+                        out.append(f'    c->pc = {ins.target}; TAIL_CALL({disp_fn}(c));')
+                    else:
+                        cases = ' '.join(f'case 0x{t:x}u: {jump(t)}' for t in jt)
+                        fallback = disp_jump if all_labels else 'TAIL_CALL(rt_dispatch(c));'
+                        out.append(f'    {{ uint64_t jt_ = {ins.target}; '
+                                   f'if (!(jt_ >> 32)) switch ((uint32_t)jt_) {{ {cases} default: break; }} '
+                                   f'c->pc = jt_; {fallback} }}')
+                    last = k
+                    a += 4
+                    continue
+                rn = bits(self.word(a), 5, 5)
+                out.append(f'    TAIL_CALL(rt_br(c, {rn}));')
+            elif k == 'ret':
+                out.append('    return;')
+            last = k
+            a += 4
+        return last
+
+    def _emit_split_function(self, entry, end, labels, tables, all_labels, direct_ok, ext_jump, refs,
+                             inline_mode=False, rtcache_targets=None, hot0_blr_mode=None):
+        """Split a large CFG into tail-calling static noinline chunks (<= 600 insns, <= 220 labels each)."""
+        MAX_CHUNK_INSNS = 600
+        MAX_CHUNK_LABELS = 220
+        chunks = []
+        cur_lo = entry
+        cur_ins = 0
+        cur_lbl = 0
+        for a in range(entry, end, 4):
+            is_lbl = a in labels
+            if cur_ins > 0 and (cur_ins >= MAX_CHUNK_INSNS or (is_lbl and cur_lbl >= MAX_CHUNK_LABELS)):
+                chunks.append((cur_lo, a))
+                cur_lo = a
+                cur_ins = 0
+                cur_lbl = 0
+            cur_ins += 1
+            if is_lbl:
+                cur_lbl += 1
+            # Prefer clean break after unconditional terminator when close to limit
+            if (a + 4) < end and (cur_ins >= MAX_CHUNK_INSNS - 32 or cur_lbl >= MAX_CHUNK_LABELS - 16):
+                if self.lift(a).kind in ('b', 'br', 'ret', 'trap'):
+                    chunks.append((cur_lo, a + 4))
+                    cur_lo = a + 4
+                    cur_ins = 0
+                    cur_lbl = 0
+        if cur_lo < end:
+            chunks.append((cur_lo, end))
+
+        chunk_starts = [lo for lo, _ in chunks]
+        nchunks = len(chunks)
+        base_fn = fname(entry)
+
+        def cname(k):
+            return f'{base_fn}_c{k}'
+
+        def chunk_of(t):
+            return bisect.bisect_right(chunk_starts, t) - 1
+
+        need_disp = all_labels or any(v != 'all' and len(v) > 200 for v in tables.values())
+        disp_fn = f'{base_fn}_disp'
+
+        # Compute exact cross-chunk entry points for every chunk
+        chunk_entries = [set() for _ in range(nchunks)]
+        chunk_entries[0].add(entry)
+        if all_labels:
+            for k, (lo, hi) in enumerate(chunks):
+                chunk_entries[k].update(range(lo, hi, 4))
+        else:
+            for m, (lo, hi) in enumerate(chunks):
+                for a in range(lo, hi, 4):
+                    ins = self.lift(a)
+                    if ins.kind in ('b', 'bcond') and entry <= ins.target < end:
+                        tk = chunk_of(ins.target)
+                        if tk != m:
+                            chunk_entries[tk].add(ins.target)
+                    elif ins.kind == 'br':
+                        jt = tables.get(a)
+                        if jt and jt != 'all':
+                            force_all = len(jt) > 200
+                            for t in jt:
+                                if entry <= t < end:
+                                    tk = chunk_of(t)
+                                    if force_all or tk != m:
+                                        chunk_entries[tk].add(t)
+                if m + 1 < nchunks and self.lift(hi - 4).kind not in ('b', 'br', 'ret', 'trap'):
+                    chunk_entries[m + 1].add(chunks[m + 1][0])
+
+        sorted_entries = [sorted(s) for s in chunk_entries]
+        for s in sorted_entries:
+            labels.update(s)
+
+        use_u32 = end < 0x100000000
+        pc_expr = '(uint32_t)c->pc' if use_u32 else 'c->pc'
+        lit = (lambda t: f'0x{t:x}u') if use_u32 else hx
+        chunk_needs_pc = [len(s) > 1 or (need_disp and len(s) == 1) for s in sorted_entries]
+
+        out = []
+        for k in range(nchunks):
+            out.append(f'static __attribute__((noinline, unused)) void {cname(k)}(Cpu *c);')
+        if need_disp:
+            out.append(f'static __attribute__((noinline)) void {disp_fn}(Cpu *c);')
+
+        if need_disp:
+            out.append(f'static __attribute__((noinline)) void {disp_fn}(Cpu *c) {{')
+            out.append('    uint64_t pc64 = c->pc;')
+            out.append(f'    if (pc64 < {hx(entry)} || pc64 >= {hx(end)} || (pc64 & 3ull)) TAIL_CALL(rt_dispatch(c));')
+            if use_u32:
+                out.append('    uint32_t pc = (uint32_t)pc64;')
+            else:
+                out.append('    uint64_t pc = pc64;')
+
+            def emit_disp_tree(lo_i, hi_i, indent):
+                if lo_i == hi_i:
+                    if not sorted_entries[lo_i]:
+                        return [f'{indent}TAIL_CALL(rt_dispatch(c));']
+                    return [f'{indent}TAIL_CALL({cname(lo_i)}(c));']
+                mid = (lo_i + hi_i) // 2
+                split_pc = chunks[mid + 1][0]
+                lines = [f'{indent}if (pc < {lit(split_pc)}) {{']
+                lines += emit_disp_tree(lo_i, mid, indent + '    ')
+                lines.append(f'{indent}}} else {{')
+                lines += emit_disp_tree(mid + 1, hi_i, indent + '    ')
+                lines.append(f'{indent}}}')
+                return lines
+
+            out.extend(emit_disp_tree(0, nchunks - 1, '    '))
+            out.append('}')
+
+        disp_jump = f'TAIL_CALL({disp_fn}(c));' if need_disp else 'TAIL_CALL(rt_dispatch(c));'
+        for m, (lo, hi) in enumerate(chunks):
+            c_arg = 'Cpu * __restrict c' if inline_mode else 'Cpu *c'
+            hdr = [f'static __attribute__((noinline, unused)) void {cname(m)}({c_arg}) {{']
+            ents = sorted_entries[m]
+            if chunk_needs_pc[m]:
+                if len(ents) == 1:
+                    t0 = ents[0]
+                    hdr.append(f'    if ({pc_expr} != {lit(t0)}) TAIL_CALL(rt_dispatch(c));')
+                    if t0 != lo:
+                        hdr.append(f'    goto L_{t0:x};')
+                elif ents[0] == lo:
+                    cases = ' '.join(f'case {lit(t)}: goto L_{t:x};' for t in ents[1:])
+                    hdr.append(f'    if ({pc_expr} != {lit(lo)}) {{ switch ({pc_expr}) {{ {cases} default: TAIL_CALL(rt_dispatch(c)); }} }}')
+                else:
+                    cases = ' '.join(f'case {lit(t)}: goto L_{t:x};' for t in ents)
+                    hdr.append(f'    switch ({pc_expr}) {{ {cases} default: TAIL_CALL(rt_dispatch(c)); }}')
+            elif len(ents) == 1 and ents[0] != lo:
+                hdr.append(f'    goto L_{ents[0]:x};')
+
+            def jump_from(t, _lo=lo, _hi=hi):
+                if _lo <= t < _hi:
+                    return f'goto L_{t:x};'
+                if entry <= t < end:
+                    tk = chunk_of(t)
+                    if chunk_needs_pc[tk]:
+                        return f'c->pc = {lit(t)}; TAIL_CALL({cname(tk)}(c));'
+                    return f'TAIL_CALL({cname(tk)}(c));'
+                return ext_jump(t)
+
+            if inline_mode:
+                chunk_out = self._emit_hot_turbo_function(
+                    lo, hi, labels, tables, all_labels, direct_ok, jump_from, ext_jump, refs,
+                    is_split_chunk=True, chunk_header=hdr, split_large_jt=True, disp_fn=disp_fn,
+                    chunk_entry_pcs=ents, rtcache_targets=rtcache_targets, hot0_blr_mode=hot0_blr_mode,
+                )
+                out.extend(chunk_out)
+                continue
+
+            out.extend(hdr)
+            last = self._emit_range(lo, hi, labels, tables, all_labels, direct_ok, jump_from, disp_jump,
+                                    refs, out, split_large_jt=True, disp_fn=disp_fn, inline_mode=inline_mode)
+            if last not in ('b', 'br', 'ret', 'trap'):
+                if m + 1 < nchunks:
+                    out.append('    ' + jump_from(chunks[m + 1][0]))
+                elif end < self.hi:
+                    out.append('    ' + jump_from(end))
+                else:
+                    out.append(f'    rt_udf(c, {hx(end)});')
+            out.append('}')
+
+        out.append(f'void {base_fn}(Cpu *c) {{')
+        out.append(f'    FN_ENTER({hx(entry)});')
+        if entry in HOOKS:
+            out.append(f'    if (rt_hook(c, {hx(entry)})) return;')
+        if chunk_needs_pc[0]:
+            out.append(f'    c->pc = {lit(entry)};')
+        out.append(f'    TAIL_CALL({cname(0)}(c));')
+        out.append('}')
+        return out
+
+
+def discover_entries(m):
+    starts = m.boundaries()
+    start_set = set(starts)
+    for i, w in enumerate(m.words):
+        if (w & 0xFC000000) == 0x94000000:
+            t = m.lo + i * 4 + sext26(w) * 4
+            if m.in_text(t):
+                start_set.add(t)
+    fde = eh_frame_ranges(m.nso)
+    fde_starts = sorted(fde)
+
+    def inside_fde(t):
+        i = bisect.bisect_right(fde_starts, t - m.base) - 1
+        return i >= 0 and fde_starts[i] < t - m.base < fde[fde_starts[i]]
+
+    def code_ref(t):
+        if m.in_text(t) and not inside_fde(t):
+            start_set.add(t)
+
+    adrp_regs = {}
+    for i, w in enumerate(m.words):
+        pc = m.lo + i * 4
+        if (w & 0x9F000000) == 0x10000000:  # ADR
+            imm = ((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            code_ref(pc + imm)
+        elif (w & 0x9F000000) == 0x90000000:  # ADRP
+            imm = ((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            adrp_regs[w & 31] = ((pc & ~0xFFF) + (imm << 12), i)
+        elif (w & 0xFFC00000) == 0x91000000:  # ADD (imm, 64-bit)
+            rn = (w >> 5) & 31
+            if rn in adrp_regs and i - adrp_regs[rn][1] <= 8:
+                code_ref(adrp_regs[rn][0] + ((w >> 10) & 0xFFF))
+
+    scanned = {}
+    rounds = 0
+    while True:
+        rounds += 1
+        order = sorted(start_set)
+        new = set()
+        for i, a in enumerate(order):
+            end = order[i + 1] if i + 1 < len(order) else m.hi
+            key = (a, end)
+            if key not in scanned:
+                scanned[key] = m.scan(a, end)
+            new |= scanned[key][1] - start_set
+        if not new:
+            break
+        start_set |= new
+    entries = {}
+    for i, a in enumerate(order):
+        end = order[i + 1] if i + 1 < len(order) else m.hi
+        labels, ext, tables = scanned[(a, end)]
+        entries[a] = (end, labels, tables, ext)
+    return entries, len(starts), len(fde), rounds
+
+
+def write_if_changed(path, text):
+    try:
+        with open(path) as f:
+            if f.read() == text:
+                return
+    except FileNotFoundError:
+        pass
+    with open(path, 'w') as f:
+        f.write(text)
+
+
+def _is_rtcache_target(t):
+    """Static rt_call/rt_tail target eligible for hot_0 direct pointer caching (_tc_XXXXXXXX)."""
+    return (
+        t != 0x02967710
+        and t != 0x02967940
+        and 0 < t < 0x10000000
+        and not (0x04AC0000 <= t < 0x04B40000)
+    )
+
+
+HOT_0_PS_C = r'''// Local intra-RPL Espresso PPC750CL Paired-Single fast-path helpers for acnh_hot_0.rpl.
+// Eliminates .fimport_acnh_rt trampoline hops on all hot Q=1/Q=0 vector FP ops while tail-calling
+// acnh_rt.rpl's v_fop_s/v_fma_s/v_fidx_s on FPCR_SLOW != 0 or NaN edge cases (zero slow-path bloat!).
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+#include "cpu.h"
+#include "simd.h"
+
+static inline int32_t hot0_f32_ord_key(uint32_t u) {
+    uint32_t m = (uint32_t)((int32_t)u >> 31) & 0x7FFFFFFFu;
+    return (int32_t)(u ^ m);
+}
+
+#ifdef __WIIU__
+static inline void hot0_ppc_stage4_le(uint32_t *dst, const uint8_t *src, uint32_t xor_mask) {
+    uint32_t t, o;
+    if (__builtin_constant_p(xor_mask) && xor_mask == 0u) {
+        __asm__ (
+            "lwbrx %[t], 0, %[s]\n\t"
+            "li    %[o], 4\n\t"
+            "stw   %[t], 0(%[d])\n\t"
+            "lwbrx %[t], %[s], %[o]\n\t"
+            "li    %[o], 8\n\t"
+            "stw   %[t], 4(%[d])\n\t"
+            "lwbrx %[t], %[s], %[o]\n\t"
+            "li    %[o], 12\n\t"
+            "stw   %[t], 8(%[d])\n\t"
+            "lwbrx %[t], %[s], %[o]\n\t"
+            "stw   %[t], 12(%[d])"
+            : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[4])dst)
+            : [s]"b"(src), [d]"b"(dst), "m"(*(const uint32_t (*)[4])src)
+        );
+    } else {
+        __asm__ (
+            "lwbrx %[t], 0, %[s]\n\t"
+            "li    %[o], 4\n\t"
+            "xor   %[t], %[t], %[x]\n\t"
+            "stw   %[t], 0(%[d])\n\t"
+            "lwbrx %[t], %[s], %[o]\n\t"
+            "li    %[o], 8\n\t"
+            "xor   %[t], %[t], %[x]\n\t"
+            "stw   %[t], 4(%[d])\n\t"
+            "lwbrx %[t], %[s], %[o]\n\t"
+            "li    %[o], 12\n\t"
+            "xor   %[t], %[t], %[x]\n\t"
+            "stw   %[t], 8(%[d])\n\t"
+            "lwbrx %[t], %[s], %[o]\n\t"
+            "xor   %[t], %[t], %[x]\n\t"
+            "stw   %[t], 12(%[d])"
+            : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[4])dst)
+            : [s]"b"(src), [d]"b"(dst), [x]"r"(xor_mask), "m"(*(const uint32_t (*)[4])src)
+        );
+    }
+}
+
+static inline void hot0_ppc_stage2_le(uint32_t *dst, const uint8_t *src, uint32_t xor_mask) {
+    uint32_t t, o;
+    if (__builtin_constant_p(xor_mask) && xor_mask == 0u) {
+        __asm__ (
+            "lwbrx %[t], 0, %[s]\n\t"
+            "li    %[o], 4\n\t"
+            "stw   %[t], 0(%[d])\n\t"
+            "lwbrx %[t], %[s], %[o]\n\t"
+            "stw   %[t], 4(%[d])"
+            : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[2])dst)
+            : [s]"b"(src), [d]"b"(dst), "m"(*(const uint32_t (*)[2])src)
+        );
+    } else {
+        __asm__ (
+            "lwbrx %[t], 0, %[s]\n\t"
+            "li    %[o], 4\n\t"
+            "xor   %[t], %[t], %[x]\n\t"
+            "stw   %[t], 0(%[d])\n\t"
+            "lwbrx %[t], %[s], %[o]\n\t"
+            "xor   %[t], %[t], %[x]\n\t"
+            "stw   %[t], 4(%[d])"
+            : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[2])dst)
+            : [s]"b"(src), [d]"b"(dst), [x]"r"(xor_mask), "m"(*(const uint32_t (*)[2])src)
+        );
+    }
+}
+#endif
+
+void hot0_v_fadd4(Cpu *c, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[12] __attribute__((aligned(16)));
+        hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0u);
+        hot0_ppc_stage4_le(buf + 4, c->v[m].b, 0u);
+        double fa0, fa1, fb0, fb1;
+        __asm__ (
+            "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+            "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
+            "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+            "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
+            "ps_add %[fa0], %[fa0], %[fb0]\n\t"
+            "ps_add %[fa1], %[fa1], %[fb1]\n\t"
+            "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
+            "psq_st %[fa1], 40(%[p]), 0, 0"
+            : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
+            : [p]"b"(buf)
+        );
+        uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0,  r0);
+            le_st32(vd + 4,  r1);
+            le_st32(vd + 8,  r2);
+            le_st32(vd + 12, r3);
+            return;
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, FOP_ADD, 1, d, n, m));
+}
+
+void hot0_v_fsub4(Cpu *c, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[12] __attribute__((aligned(16)));
+        hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0u);
+        hot0_ppc_stage4_le(buf + 4, c->v[m].b, 0u);
+        double fa0, fa1, fb0, fb1;
+        __asm__ (
+            "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+            "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
+            "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+            "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
+            "ps_sub %[fa0], %[fa0], %[fb0]\n\t"
+            "ps_sub %[fa1], %[fa1], %[fb1]\n\t"
+            "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
+            "psq_st %[fa1], 40(%[p]), 0, 0"
+            : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
+            : [p]"b"(buf)
+        );
+        uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0,  r0);
+            le_st32(vd + 4,  r1);
+            le_st32(vd + 8,  r2);
+            le_st32(vd + 12, r3);
+            return;
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, FOP_SUB, 1, d, n, m));
+}
+
+void hot0_v_fmul4(Cpu *c, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[12] __attribute__((aligned(16)));
+        hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0u);
+        hot0_ppc_stage4_le(buf + 4, c->v[m].b, 0u);
+        double fa0, fa1, fb0, fb1;
+        __asm__ (
+            "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+            "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
+            "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+            "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
+            "ps_mul %[fa0], %[fa0], %[fb0]\n\t"
+            "ps_mul %[fa1], %[fa1], %[fb1]\n\t"
+            "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
+            "psq_st %[fa1], 40(%[p]), 0, 0"
+            : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
+            : [p]"b"(buf)
+        );
+        uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0,  r0);
+            le_st32(vd + 4,  r1);
+            le_st32(vd + 8,  r2);
+            le_st32(vd + 12, r3);
+            return;
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, FOP_MUL, 1, d, n, m));
+}
+
+void hot0_v_fadd2(Cpu *c, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[12] __attribute__((aligned(16)));
+        hot0_ppc_stage2_le(buf + 0, c->v[n].b, 0u);
+        hot0_ppc_stage2_le(buf + 4, c->v[m].b, 0u);
+        double fa0, fb0;
+        __asm__ (
+            "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+            "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+            "ps_add %[fa0], %[fa0], %[fb0]\n\t"
+            "psq_st %[fa0], 32(%[p]), 0, 0"
+            : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
+            : [p]"b"(buf)
+        );
+        uint32_t r0 = buf[8], r1 = buf[9];
+        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0, r0);
+            le_st32(vd + 4, r1);
+            ((acnh_u32u *)vd)[2] = 0u;
+            ((acnh_u32u *)vd)[3] = 0u;
+            return;
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, FOP_ADD, 0, d, n, m));
+}
+
+void hot0_v_fsub2(Cpu *c, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[12] __attribute__((aligned(16)));
+        hot0_ppc_stage2_le(buf + 0, c->v[n].b, 0u);
+        hot0_ppc_stage2_le(buf + 4, c->v[m].b, 0u);
+        double fa0, fb0;
+        __asm__ (
+            "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+            "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+            "ps_sub %[fa0], %[fa0], %[fb0]\n\t"
+            "psq_st %[fa0], 32(%[p]), 0, 0"
+            : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
+            : [p]"b"(buf)
+        );
+        uint32_t r0 = buf[8], r1 = buf[9];
+        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0, r0);
+            le_st32(vd + 4, r1);
+            ((acnh_u32u *)vd)[2] = 0u;
+            ((acnh_u32u *)vd)[3] = 0u;
+            return;
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, FOP_SUB, 0, d, n, m));
+}
+
+void hot0_v_fmul2(Cpu *c, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[12] __attribute__((aligned(16)));
+        hot0_ppc_stage2_le(buf + 0, c->v[n].b, 0u);
+        hot0_ppc_stage2_le(buf + 4, c->v[m].b, 0u);
+        double fa0, fb0;
+        __asm__ (
+            "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+            "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+            "ps_mul %[fa0], %[fa0], %[fb0]\n\t"
+            "psq_st %[fa0], 32(%[p]), 0, 0"
+            : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
+            : [p]"b"(buf)
+        );
+        uint32_t r0 = buf[8], r1 = buf[9];
+        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0, r0);
+            le_st32(vd + 4, r1);
+            ((acnh_u32u *)vd)[2] = 0u;
+            ((acnh_u32u *)vd)[3] = 0u;
+            return;
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, FOP_MUL, 0, d, n, m));
+}
+
+void hot0_v_fmin4(Cpu *c, int d, int n, int m) {
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        const uint8_t *vn = c->v[n].b;
+        const uint8_t *vm = c->v[m].b;
+        uint32_t a0 = le_ld32(vn + 0),  b0 = le_ld32(vm + 0);
+        uint32_t a1 = le_ld32(vn + 4),  b1 = le_ld32(vm + 4);
+        uint32_t a2 = le_ld32(vn + 8),  b2 = le_ld32(vm + 8);
+        uint32_t a3 = le_ld32(vn + 12), b3 = le_ld32(vm + 12);
+        if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (b0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (a1 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (a2 & 0x7FFFFFFFu) <= 0x7F800000u && (b2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (a3 & 0x7FFFFFFFu) <= 0x7F800000u && (b3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint32_t r0 = hot0_f32_ord_key(a0) <= hot0_f32_ord_key(b0) ? a0 : b0;
+            uint32_t r1 = hot0_f32_ord_key(a1) <= hot0_f32_ord_key(b1) ? a1 : b1;
+            uint32_t r2 = hot0_f32_ord_key(a2) <= hot0_f32_ord_key(b2) ? a2 : b2;
+            uint32_t r3 = hot0_f32_ord_key(a3) <= hot0_f32_ord_key(b3) ? a3 : b3;
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+            le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+            return;
+        }
+    }
+    TAIL_CALL(v_fop_s(c, FOP_MIN, 1, d, n, m));
+}
+
+void hot0_v_fmax4(Cpu *c, int d, int n, int m) {
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        const uint8_t *vn = c->v[n].b;
+        const uint8_t *vm = c->v[m].b;
+        uint32_t a0 = le_ld32(vn + 0),  b0 = le_ld32(vm + 0);
+        uint32_t a1 = le_ld32(vn + 4),  b1 = le_ld32(vm + 4);
+        uint32_t a2 = le_ld32(vn + 8),  b2 = le_ld32(vm + 8);
+        uint32_t a3 = le_ld32(vn + 12), b3 = le_ld32(vm + 12);
+        if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (b0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (a1 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (a2 & 0x7FFFFFFFu) <= 0x7F800000u && (b2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (a3 & 0x7FFFFFFFu) <= 0x7F800000u && (b3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint32_t r0 = hot0_f32_ord_key(a0) >= hot0_f32_ord_key(b0) ? a0 : b0;
+            uint32_t r1 = hot0_f32_ord_key(a1) >= hot0_f32_ord_key(b1) ? a1 : b1;
+            uint32_t r2 = hot0_f32_ord_key(a2) >= hot0_f32_ord_key(b2) ? a2 : b2;
+            uint32_t r3 = hot0_f32_ord_key(a3) >= hot0_f32_ord_key(b3) ? a3 : b3;
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+            le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+            return;
+        }
+    }
+    TAIL_CALL(v_fop_s(c, FOP_MAX, 1, d, n, m));
+}
+
+void hot0_v_frecps(Cpu *c, int Q, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[16] __attribute__((aligned(16)));
+        buf[12] = 0x40000000u; // 2.0f
+        buf[13] = 0x40000000u; // 2.0f
+        if (Q) {
+            hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0x80000000u);
+            hot0_ppc_stage4_le(buf + 4, c->v[m].b, 0u);
+            double fa0, fa1, fb0, fb1, fc;
+            __asm__ (
+                "psq_l   %[fa0],  0(%[p]), 0, 0\n\t"
+                "psq_l   %[fa1],  8(%[p]), 0, 0\n\t"
+                "psq_l   %[fb0], 16(%[p]), 0, 0\n\t"
+                "psq_l   %[fb1], 24(%[p]), 0, 0\n\t"
+                "psq_l   %[fc],  48(%[p]), 0, 0\n\t"
+                "ps_madd %[fa0], %[fa0], %[fb0], %[fc]\n\t"
+                "ps_madd %[fa1], %[fa1], %[fb1], %[fc]\n\t"
+                "psq_st  %[fa0], 32(%[p]), 0, 0\n\t"
+                "psq_st  %[fa1], 40(%[p]), 0, 0"
+                : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), [fc]"=&f"(fc), "+m"(buf)
+                : [p]"b"(buf)
+            );
+            uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+            if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                return;
+            }
+        } else {
+            hot0_ppc_stage2_le(buf + 0, c->v[n].b, 0x80000000u);
+            hot0_ppc_stage2_le(buf + 4, c->v[m].b, 0u);
+            double fa0, fb0, fc;
+            __asm__ (
+                "psq_l   %[fa0],  0(%[p]), 0, 0\n\t"
+                "psq_l   %[fb0], 16(%[p]), 0, 0\n\t"
+                "psq_l   %[fc],  48(%[p]), 0, 0\n\t"
+                "ps_madd %[fa0], %[fa0], %[fb0], %[fc]\n\t"
+                "psq_st  %[fa0], 32(%[p]), 0, 0"
+                : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), [fc]"=&f"(fc), "+m"(buf)
+                : [p]"b"(buf)
+            );
+            uint32_t r0 = buf[8], r1 = buf[9];
+            if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                ((acnh_u32u *)vd)[2] = 0u;
+                ((acnh_u32u *)vd)[3] = 0u;
+                return;
+            }
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, FOP_RECPS, Q, d, n, m));
+}
+
+void hot0_v_frsqrts(Cpu *c, int Q, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[16] __attribute__((aligned(16)));
+        buf[12] = 0x40400000u; // 3.0f
+        buf[13] = 0x40400000u; // 3.0f
+        buf[14] = 0x3F000000u; // 0.5f
+        buf[15] = 0x3F000000u; // 0.5f
+        if (Q) {
+            hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0x80000000u);
+            hot0_ppc_stage4_le(buf + 4, c->v[m].b, 0u);
+            double fa0, fa1, fb0, fb1, fc3, fh;
+            __asm__ (
+                "psq_l   %[fa0],  0(%[p]), 0, 0\n\t"
+                "psq_l   %[fa1],  8(%[p]), 0, 0\n\t"
+                "psq_l   %[fb0], 16(%[p]), 0, 0\n\t"
+                "psq_l   %[fb1], 24(%[p]), 0, 0\n\t"
+                "psq_l   %[fc3], 48(%[p]), 0, 0\n\t"
+                "psq_l   %[fh],  56(%[p]), 0, 0\n\t"
+                "ps_madd %[fa0], %[fa0], %[fb0], %[fc3]\n\t"
+                "ps_madd %[fa1], %[fa1], %[fb1], %[fc3]\n\t"
+                "ps_mul  %[fa0], %[fa0], %[fh]\n\t"
+                "ps_mul  %[fa1], %[fa1], %[fh]\n\t"
+                "psq_st  %[fa0], 32(%[p]), 0, 0\n\t"
+                "psq_st  %[fa1], 40(%[p]), 0, 0"
+                : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1),
+                  [fc3]"=&f"(fc3), [fh]"=&f"(fh), "+m"(buf)
+                : [p]"b"(buf)
+            );
+            uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+            if (__builtin_expect((r0 & 0x7FFFFFFFu) < 0x7F800000u &&
+                                 (r1 & 0x7FFFFFFFu) < 0x7F800000u &&
+                                 (r2 & 0x7FFFFFFFu) < 0x7F800000u &&
+                                 (r3 & 0x7FFFFFFFu) < 0x7F800000u, 1)) {
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                return;
+            }
+        } else {
+            hot0_ppc_stage2_le(buf + 0, c->v[n].b, 0x80000000u);
+            hot0_ppc_stage2_le(buf + 4, c->v[m].b, 0u);
+            double fa0, fb0, fc3, fh;
+            __asm__ (
+                "psq_l   %[fa0],  0(%[p]), 0, 0\n\t"
+                "psq_l   %[fb0], 16(%[p]), 0, 0\n\t"
+                "psq_l   %[fc3], 48(%[p]), 0, 0\n\t"
+                "psq_l   %[fh],  56(%[p]), 0, 0\n\t"
+                "ps_madd %[fa0], %[fa0], %[fb0], %[fc3]\n\t"
+                "ps_mul  %[fa0], %[fa0], %[fh]\n\t"
+                "psq_st  %[fa0], 32(%[p]), 0, 0"
+                : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), [fc3]"=&f"(fc3), [fh]"=&f"(fh), "+m"(buf)
+                : [p]"b"(buf)
+            );
+            uint32_t r0 = buf[8], r1 = buf[9];
+            if (__builtin_expect((r0 & 0x7FFFFFFFu) < 0x7F800000u &&
+                                 (r1 & 0x7FFFFFFFu) < 0x7F800000u, 1)) {
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                ((acnh_u32u *)vd)[2] = 0u;
+                ((acnh_u32u *)vd)[3] = 0u;
+                return;
+            }
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, FOP_RSQRTS, Q, d, n, m));
+}
+
+void hot0_v_fidx_mul4(Cpu *c, int d, int n, int m, int idx) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[16] __attribute__((aligned(16)));
+        buf[12] = le_ld32(c->v[m].b + (idx << 2));
+        hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0u);
+        double fa0, fa1, fel;
+        __asm__ (
+            "lfs      %[fel], 48(%[p])\n\t"
+            "psq_l    %[fa0],  0(%[p]), 0, 0\n\t"
+            "psq_l    %[fa1],  8(%[p]), 0, 0\n\t"
+            "ps_muls0 %[fa0], %[fa0], %[fel]\n\t"
+            "ps_muls0 %[fa1], %[fa1], %[fel]\n\t"
+            "psq_st   %[fa0], 32(%[p]), 0, 0\n\t"
+            "psq_st   %[fa1], 40(%[p]), 0, 0"
+            : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fel]"=&f"(fel), "+m"(buf)
+            : [p]"b"(buf)
+        );
+        uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0,  r0);
+            le_st32(vd + 4,  r1);
+            le_st32(vd + 8,  r2);
+            le_st32(vd + 12, r3);
+            return;
+        }
+    }
+#endif
+    TAIL_CALL(v_fidx_s(c, 9, 0, 1, d, n, m, idx));
+}
+
+void hot0_v_fidx_mla4(Cpu *c, int d, int n, int m, int idx) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[16] __attribute__((aligned(16)));
+        buf[12] = le_ld32(c->v[m].b + (idx << 2));
+        hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0u);
+        hot0_ppc_stage4_le(buf + 4, c->v[d].b, 0u);
+        double fa0, fa1, fc0, fc1, fel;
+        __asm__ (
+            "lfs       %[fel], 48(%[p])\n\t"
+            "psq_l     %[fa0],  0(%[p]), 0, 0\n\t"
+            "psq_l     %[fa1],  8(%[p]), 0, 0\n\t"
+            "psq_l     %[fc0], 16(%[p]), 0, 0\n\t"
+            "psq_l     %[fc1], 24(%[p]), 0, 0\n\t"
+            "ps_madds0 %[fa0], %[fa0], %[fel], %[fc0]\n\t"
+            "ps_madds0 %[fa1], %[fa1], %[fel], %[fc1]\n\t"
+            "psq_st    %[fa0], 32(%[p]), 0, 0\n\t"
+            "psq_st    %[fa1], 40(%[p]), 0, 0"
+            : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1),
+              [fc0]"=&f"(fc0), [fc1]"=&f"(fc1),
+              [fel]"=&f"(fel), "+m"(buf)
+            : [p]"b"(buf)
+        );
+        uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            uint8_t *vd = c->v[d].b;
+            le_st32(vd + 0,  r0);
+            le_st32(vd + 4,  r1);
+            le_st32(vd + 8,  r2);
+            le_st32(vd + 12, r3);
+            return;
+        }
+    }
+#endif
+    TAIL_CALL(v_fidx_s(c, 1, 0, 1, d, n, m, idx));
+}
+
+void hot0_v_fop_s(Cpu *c, int op, int Q, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        const uint8_t *vn = c->v[n].b;
+        const uint8_t *vm = c->v[m].b;
+        if (op == FOP_ADD || op == FOP_SUB || op == FOP_MUL) {
+            uint32_t buf[12] __attribute__((aligned(16)));
+            if (Q) {
+                hot0_ppc_stage4_le(buf + 0, vn, 0u);
+                hot0_ppc_stage4_le(buf + 4, vm, 0u);
+                double fa0, fa1, fb0, fb1;
+                if (op == FOP_ADD) {
+                    __asm__ (
+                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+                        "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
+                        "ps_add %[fa0], %[fa0], %[fb0]\n\t"
+                        "ps_add %[fa1], %[fa1], %[fb1]\n\t"
+                        "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
+                        "psq_st %[fa1], 40(%[p]), 0, 0"
+                        : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
+                        : [p]"b"(buf)
+                    );
+                } else if (op == FOP_SUB) {
+                    __asm__ (
+                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+                        "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
+                        "ps_sub %[fa0], %[fa0], %[fb0]\n\t"
+                        "ps_sub %[fa1], %[fa1], %[fb1]\n\t"
+                        "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
+                        "psq_st %[fa1], 40(%[p]), 0, 0"
+                        : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
+                        : [p]"b"(buf)
+                    );
+                } else {
+                    __asm__ (
+                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+                        "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
+                        "ps_mul %[fa0], %[fa0], %[fb0]\n\t"
+                        "ps_mul %[fa1], %[fa1], %[fb1]\n\t"
+                        "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
+                        "psq_st %[fa1], 40(%[p]), 0, 0"
+                        : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
+                        : [p]"b"(buf)
+                    );
+                }
+                uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0,  r0);
+                    le_st32(vd + 4,  r1);
+                    le_st32(vd + 8,  r2);
+                    le_st32(vd + 12, r3);
+                    return;
+                }
+            } else {
+                hot0_ppc_stage2_le(buf + 0, vn, 0u);
+                hot0_ppc_stage2_le(buf + 4, vm, 0u);
+                double fa0, fb0;
+                if (op == FOP_ADD) {
+                    __asm__ (
+                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+                        "ps_add %[fa0], %[fa0], %[fb0]\n\t"
+                        "psq_st %[fa0], 32(%[p]), 0, 0"
+                        : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
+                        : [p]"b"(buf)
+                    );
+                } else if (op == FOP_SUB) {
+                    __asm__ (
+                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+                        "ps_sub %[fa0], %[fa0], %[fb0]\n\t"
+                        "psq_st %[fa0], 32(%[p]), 0, 0"
+                        : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
+                        : [p]"b"(buf)
+                    );
+                } else {
+                    __asm__ (
+                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
+                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
+                        "ps_mul %[fa0], %[fa0], %[fb0]\n\t"
+                        "psq_st %[fa0], 32(%[p]), 0, 0"
+                        : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
+                        : [p]"b"(buf)
+                    );
+                }
+                uint32_t r0 = buf[8], r1 = buf[9];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0, r0);
+                    le_st32(vd + 4, r1);
+                    ((acnh_u32u *)vd)[2] = 0u;
+                    ((acnh_u32u *)vd)[3] = 0u;
+                    return;
+                }
+            }
+        } else if (op == FOP_MAX || op == FOP_MIN || op == FOP_MAXNM || op == FOP_MINNM) {
+            int is_max = (op == FOP_MAX || op == FOP_MAXNM);
+            uint32_t a0 = le_ld32(vn + 0), b0 = le_ld32(vm + 0);
+            uint32_t a1 = le_ld32(vn + 4), b1 = le_ld32(vm + 4);
+            if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (b0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (a1 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                int32_t ka0 = hot0_f32_ord_key(a0), kb0 = hot0_f32_ord_key(b0);
+                int32_t ka1 = hot0_f32_ord_key(a1), kb1 = hot0_f32_ord_key(b1);
+                uint32_t r0 = is_max ? (ka0 >= kb0 ? a0 : b0) : (ka0 <= kb0 ? a0 : b0);
+                uint32_t r1 = is_max ? (ka1 >= kb1 ? a1 : b1) : (ka1 <= kb1 ? a1 : b1);
+                if (Q) {
+                    uint32_t a2 = le_ld32(vn + 8),  b2 = le_ld32(vm + 8);
+                    uint32_t a3 = le_ld32(vn + 12), b3 = le_ld32(vm + 12);
+                    if (__builtin_expect((a2 & 0x7FFFFFFFu) <= 0x7F800000u && (b2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                         (a3 & 0x7FFFFFFFu) <= 0x7F800000u && (b3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                        int32_t ka2 = hot0_f32_ord_key(a2), kb2 = hot0_f32_ord_key(b2);
+                        int32_t ka3 = hot0_f32_ord_key(a3), kb3 = hot0_f32_ord_key(b3);
+                        uint32_t r2 = is_max ? (ka2 >= kb2 ? a2 : b2) : (ka2 <= kb2 ? a2 : b2);
+                        uint32_t r3 = is_max ? (ka3 >= kb3 ? a3 : b3) : (ka3 <= kb3 ? a3 : b3);
+                        uint8_t *vd = c->v[d].b;
+                        le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                        le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                        return;
+                    }
+                } else {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                    ((acnh_u32u *)vd)[2] = 0u;
+                    ((acnh_u32u *)vd)[3] = 0u;
+                    return;
+                }
+            }
+        } else if (op == FOP_DIV) {
+            uint32_t buf[12] __attribute__((aligned(16)));
+            if (Q) {
+                hot0_ppc_stage4_le(buf + 0, vn, 0u);
+                hot0_ppc_stage4_le(buf + 4, vm, 0u);
+                float f0, f1, f2, f3, g0, g1, g2, g3;
+                __asm__ (
+                    "lfs   %[f0],  0(%[p])\n\t"
+                    "lfs   %[f1],  4(%[p])\n\t"
+                    "lfs   %[f2],  8(%[p])\n\t"
+                    "lfs   %[f3], 12(%[p])\n\t"
+                    "lfs   %[g0], 16(%[p])\n\t"
+                    "lfs   %[g1], 20(%[p])\n\t"
+                    "lfs   %[g2], 24(%[p])\n\t"
+                    "lfs   %[g3], 28(%[p])\n\t"
+                    "fdivs %[f0], %[f0], %[g0]\n\t"
+                    "fdivs %[f1], %[f1], %[g1]\n\t"
+                    "fdivs %[f2], %[f2], %[g2]\n\t"
+                    "fdivs %[f3], %[f3], %[g3]\n\t"
+                    "stfs  %[f0], 32(%[p])\n\t"
+                    "stfs  %[f1], 36(%[p])\n\t"
+                    "stfs  %[f2], 40(%[p])\n\t"
+                    "stfs  %[f3], 44(%[p])"
+                    : [f0]"=&f"(f0), [f1]"=&f"(f1), [f2]"=&f"(f2), [f3]"=&f"(f3),
+                      [g0]"=&f"(g0), [g1]"=&f"(g1), [g2]"=&f"(g2), [g3]"=&f"(g3),
+                      "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                    le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                    return;
+                }
+            } else {
+                hot0_ppc_stage2_le(buf + 0, vn, 0u);
+                hot0_ppc_stage2_le(buf + 4, vm, 0u);
+                float f0, f1, g0, g1;
+                __asm__ (
+                    "lfs   %[f0],  0(%[p])\n\t"
+                    "lfs   %[f1],  4(%[p])\n\t"
+                    "lfs   %[g0], 16(%[p])\n\t"
+                    "lfs   %[g1], 20(%[p])\n\t"
+                    "fdivs %[f0], %[f0], %[g0]\n\t"
+                    "fdivs %[f1], %[f1], %[g1]\n\t"
+                    "stfs  %[f0], 32(%[p])\n\t"
+                    "stfs  %[f1], 36(%[p])"
+                    : [f0]"=&f"(f0), [f1]"=&f"(f1), [g0]"=&f"(g0), [g1]"=&f"(g1), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint32_t r0 = buf[8], r1 = buf[9];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                    ((acnh_u32u *)vd)[2] = 0u;
+                    ((acnh_u32u *)vd)[3] = 0u;
+                    return;
+                }
+            }
+        } else if (op == FOP_RECPS) {
+            TAIL_CALL(hot0_v_frecps(c, Q, d, n, m));
+        } else if (op == FOP_RSQRTS) {
+            TAIL_CALL(hot0_v_frsqrts(c, Q, d, n, m));
+        }
+    }
+#endif
+    TAIL_CALL(v_fop_s(c, op, Q, d, n, m));
+}
+
+void hot0_v_fma_s(Cpu *c, int sub, int Q, int d, int n, int m) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[16] __attribute__((aligned(16)));
+        uint32_t sgn = sub ? 0x80000000u : 0u;
+        if (Q) {
+            hot0_ppc_stage4_le(buf + 0, c->v[n].b, sgn);
+            hot0_ppc_stage4_le(buf + 4, c->v[m].b, 0u);
+            hot0_ppc_stage4_le(buf + 8, c->v[d].b, 0u);
+            double fa0, fa1, fb0, fb1, fc0, fc1;
+            __asm__ (
+                "psq_l   %[fa0],  0(%[p]), 0, 0\n\t"
+                "psq_l   %[fa1],  8(%[p]), 0, 0\n\t"
+                "psq_l   %[fb0], 16(%[p]), 0, 0\n\t"
+                "psq_l   %[fb1], 24(%[p]), 0, 0\n\t"
+                "psq_l   %[fc0], 32(%[p]), 0, 0\n\t"
+                "psq_l   %[fc1], 40(%[p]), 0, 0\n\t"
+                "ps_madd %[fa0], %[fa0], %[fb0], %[fc0]\n\t"
+                "ps_madd %[fa1], %[fa1], %[fb1], %[fc1]\n\t"
+                "psq_st  %[fa0], 48(%[p]), 0, 0\n\t"
+                "psq_st  %[fa1], 56(%[p]), 0, 0"
+                : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1),
+                  [fb0]"=&f"(fb0), [fb1]"=&f"(fb1),
+                  [fc0]"=&f"(fc0), [fc1]"=&f"(fc1),
+                  "+m"(buf)
+                : [p]"b"(buf)
+            );
+            uint32_t r0 = buf[12], r1 = buf[13], r2 = buf[14], r3 = buf[15];
+            if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                return;
+            }
+        } else {
+            hot0_ppc_stage2_le(buf + 0, c->v[n].b, sgn);
+            hot0_ppc_stage2_le(buf + 4, c->v[m].b, 0u);
+            hot0_ppc_stage2_le(buf + 8, c->v[d].b, 0u);
+            double fa0, fb0, fc0;
+            __asm__ (
+                "psq_l   %[fa0],  0(%[p]), 0, 0\n\t"
+                "psq_l   %[fb0], 16(%[p]), 0, 0\n\t"
+                "psq_l   %[fc0], 32(%[p]), 0, 0\n\t"
+                "ps_madd %[fa0], %[fa0], %[fb0], %[fc0]\n\t"
+                "psq_st  %[fa0], 48(%[p]), 0, 0"
+                : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), [fc0]"=&f"(fc0), "+m"(buf)
+                : [p]"b"(buf)
+            );
+            uint32_t r0 = buf[12], r1 = buf[13];
+            if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                 (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                ((acnh_u32u *)vd)[2] = 0u;
+                ((acnh_u32u *)vd)[3] = 0u;
+                return;
+            }
+        }
+    }
+#endif
+    TAIL_CALL(v_fma_s(c, sub, Q, d, n, m));
+}
+
+void hot0_v_fidx_s(Cpu *c, int opc, int u, int Q, int d, int n, int m, int idx) {
+#ifdef __WIIU__
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        uint32_t buf[16] __attribute__((aligned(16)));
+        uint32_t sel = le_ld32(c->v[m].b + (idx << 2));
+        if (opc == 9) {
+            buf[12] = sel;
+            if (Q) {
+                hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0u);
+                double fa0, fa1, fel;
+                __asm__ (
+                    "lfs      %[fel], 48(%[p])\n\t"
+                    "psq_l    %[fa0],  0(%[p]), 0, 0\n\t"
+                    "psq_l    %[fa1],  8(%[p]), 0, 0\n\t"
+                    "ps_muls0 %[fa0], %[fa0], %[fel]\n\t"
+                    "ps_muls0 %[fa1], %[fa1], %[fel]\n\t"
+                    "psq_st   %[fa0], 32(%[p]), 0, 0\n\t"
+                    "psq_st   %[fa1], 40(%[p]), 0, 0"
+                    : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fel]"=&f"(fel), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                    le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                    return;
+                }
+            } else {
+                hot0_ppc_stage2_le(buf + 0, c->v[n].b, 0u);
+                double fa0, fel;
+                __asm__ (
+                    "lfs      %[fel], 48(%[p])\n\t"
+                    "psq_l    %[fa0],  0(%[p]), 0, 0\n\t"
+                    "ps_muls0 %[fa0], %[fa0], %[fel]\n\t"
+                    "psq_st   %[fa0], 32(%[p]), 0, 0"
+                    : [fa0]"=&f"(fa0), [fel]"=&f"(fel), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint32_t r0 = buf[8], r1 = buf[9];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                    ((acnh_u32u *)vd)[2] = 0u;
+                    ((acnh_u32u *)vd)[3] = 0u;
+                    return;
+                }
+            }
+        } else {
+            if (opc != 1) sel ^= 0x80000000u;
+            buf[12] = sel;
+            if (Q) {
+                hot0_ppc_stage4_le(buf + 0, c->v[n].b, 0u);
+                hot0_ppc_stage4_le(buf + 4, c->v[d].b, 0u);
+                double fa0, fa1, fc0, fc1, fel;
+                __asm__ (
+                    "lfs       %[fel], 48(%[p])\n\t"
+                    "psq_l     %[fa0],  0(%[p]), 0, 0\n\t"
+                    "psq_l     %[fa1],  8(%[p]), 0, 0\n\t"
+                    "psq_l     %[fc0], 16(%[p]), 0, 0\n\t"
+                    "psq_l     %[fc1], 24(%[p]), 0, 0\n\t"
+                    "ps_madds0 %[fa0], %[fa0], %[fel], %[fc0]\n\t"
+                    "ps_madds0 %[fa1], %[fa1], %[fel], %[fc1]\n\t"
+                    "psq_st    %[fa0], 32(%[p]), 0, 0\n\t"
+                    "psq_st    %[fa1], 40(%[p]), 0, 0"
+                    : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1),
+                      [fc0]"=&f"(fc0), [fc1]"=&f"(fc1),
+                      [fel]"=&f"(fel), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                    le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                    return;
+                }
+            } else {
+                hot0_ppc_stage2_le(buf + 0, c->v[n].b, 0u);
+                hot0_ppc_stage2_le(buf + 4, c->v[d].b, 0u);
+                double fa0, fc0, fel;
+                __asm__ (
+                    "lfs       %[fel], 48(%[p])\n\t"
+                    "psq_l     %[fa0],  0(%[p]), 0, 0\n\t"
+                    "psq_l     %[fc0], 16(%[p]), 0, 0\n\t"
+                    "ps_madds0 %[fa0], %[fa0], %[fel], %[fc0]\n\t"
+                    "psq_st    %[fa0], 32(%[p]), 0, 0"
+                    : [fa0]"=&f"(fa0), [fc0]"=&f"(fc0), [fel]"=&f"(fel), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint32_t r0 = buf[8], r1 = buf[9];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                    ((acnh_u32u *)vd)[2] = 0u;
+                    ((acnh_u32u *)vd)[3] = 0u;
+                    return;
+                }
+            }
+        }
+    }
+#endif
+    TAIL_CALL(v_fidx_s(c, opc, u, Q, d, n, m, idx));
+}
+
+void hot0_v_fpair_s(Cpu *c, int op, int Q, int d, int n, int m) {
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        const uint8_t *vn = c->v[n].b;
+        const uint8_t *vm = c->v[m].b;
+        if (op == FOP_ADD) {
+#ifdef __WIIU__
+            uint32_t buf[12] __attribute__((aligned(16)));
+            if (!Q) {
+                hot0_ppc_stage2_le(buf + 0, vn, 0u);
+                hot0_ppc_stage2_le(buf + 2, vm, 0u);
+                double fa, fb, t0, t1;
+                __asm__ (
+                    "psq_l      %[fa], 0(%[p]), 0, 0\n\t"
+                    "psq_l      %[fb], 8(%[p]), 0, 0\n\t"
+                    "ps_merge00 %[t0], %[fa], %[fb]\n\t"
+                    "ps_merge11 %[t1], %[fa], %[fb]\n\t"
+                    "ps_add     %[t0], %[t0], %[t1]\n\t"
+                    "psq_st     %[t0], 16(%[p]), 0, 0"
+                    : [fa]"=&f"(fa), [fb]"=&f"(fb), [t0]"=&f"(t0), [t1]"=&f"(t1), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint32_t r0 = buf[4], r1 = buf[5];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                    ((acnh_u32u *)vd)[2] = 0u;
+                    ((acnh_u32u *)vd)[3] = 0u;
+                    return;
+                }
+            } else {
+                hot0_ppc_stage4_le(buf + 0, vn, 0u);
+                hot0_ppc_stage4_le(buf + 4, vm, 0u);
+                double fa0, fa1, fb0, fb1, t0, t1, t2, t3;
+                __asm__ (
+                    "psq_l      %[fa0],  0(%[p]), 0, 0\n\t"
+                    "psq_l      %[fa1],  8(%[p]), 0, 0\n\t"
+                    "psq_l      %[fb0], 16(%[p]), 0, 0\n\t"
+                    "psq_l      %[fb1], 24(%[p]), 0, 0\n\t"
+                    "ps_merge00 %[t0], %[fa0], %[fa1]\n\t"
+                    "ps_merge11 %[t1], %[fa0], %[fa1]\n\t"
+                    "ps_add     %[t0], %[t0], %[t1]\n\t"
+                    "ps_merge00 %[t2], %[fb0], %[fb1]\n\t"
+                    "ps_merge11 %[t3], %[fb0], %[fb1]\n\t"
+                    "ps_add     %[t2], %[t2], %[t3]\n\t"
+                    "psq_st     %[t0], 32(%[p]), 0, 0\n\t"
+                    "psq_st     %[t2], 40(%[p]), 0, 0"
+                    : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1),
+                      [t0]"=&f"(t0), [t1]"=&f"(t1), [t2]"=&f"(t2), [t3]"=&f"(t3), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
+                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                    le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                    return;
+                }
+            }
+#endif
+        } else if (op == FOP_MAX || op == FOP_MIN || op == FOP_MAXNM || op == FOP_MINNM) {
+            int is_max = (op == FOP_MAX || op == FOP_MAXNM);
+            if (!Q) {
+                uint32_t a0 = le_ld32(vn + 0), a1 = le_ld32(vn + 4);
+                uint32_t b0 = le_ld32(vm + 0), b1 = le_ld32(vm + 4);
+                if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (a1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (b0 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint32_t r0 = is_max ? (hot0_f32_ord_key(a0) >= hot0_f32_ord_key(a1) ? a0 : a1)
+                                         : (hot0_f32_ord_key(a0) <= hot0_f32_ord_key(a1) ? a0 : a1);
+                    uint32_t r1 = is_max ? (hot0_f32_ord_key(b0) >= hot0_f32_ord_key(b1) ? b0 : b1)
+                                         : (hot0_f32_ord_key(b0) <= hot0_f32_ord_key(b1) ? b0 : b1);
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0, r0); le_st32(vd + 4, r1);
+                    ((acnh_u32u *)vd)[2] = 0u;
+                    ((acnh_u32u *)vd)[3] = 0u;
+                    return;
+                }
+            } else {
+                uint32_t a0 = le_ld32(vn + 0), a1 = le_ld32(vn + 4), a2 = le_ld32(vn + 8), a3 = le_ld32(vn + 12);
+                uint32_t b0 = le_ld32(vm + 0), b1 = le_ld32(vm + 4), b2 = le_ld32(vm + 8), b3 = le_ld32(vm + 12);
+                if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (a1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (a2 & 0x7FFFFFFFu) <= 0x7F800000u && (a3 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (b0 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u &&
+                                     (b2 & 0x7FFFFFFFu) <= 0x7F800000u && (b3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                    uint32_t r0 = is_max ? (hot0_f32_ord_key(a0) >= hot0_f32_ord_key(a1) ? a0 : a1)
+                                         : (hot0_f32_ord_key(a0) <= hot0_f32_ord_key(a1) ? a0 : a1);
+                    uint32_t r1 = is_max ? (hot0_f32_ord_key(a2) >= hot0_f32_ord_key(a3) ? a2 : a3)
+                                         : (hot0_f32_ord_key(a2) <= hot0_f32_ord_key(a3) ? a2 : a3);
+                    uint32_t r2 = is_max ? (hot0_f32_ord_key(b0) >= hot0_f32_ord_key(b1) ? b0 : b1)
+                                         : (hot0_f32_ord_key(b0) <= hot0_f32_ord_key(b1) ? b0 : b1);
+                    uint32_t r3 = is_max ? (hot0_f32_ord_key(b2) >= hot0_f32_ord_key(b3) ? b2 : b3)
+                                         : (hot0_f32_ord_key(b2) <= hot0_f32_ord_key(b3) ? b2 : b3);
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                    le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
+                    return;
+                }
+            }
+        }
+    }
+    TAIL_CALL(v_fpair_s(c, op, Q, d, n, m));
+}
+
+void hot0_v_fcmp_s(Cpu *c, int cop, int swap, int Q, int d, int n, int m) {
+    if (__builtin_expect((c->fpcr & FPCR_FZ) == 0ull, 1)) {
+        const uint8_t *vn = c->v[n].b;
+        const uint8_t *vm = (m < 0) ? NULL : c->v[m].b;
+        uint32_t res[4] = {0u, 0u, 0u, 0u};
+        int ne = Q ? 4 : 2;
+        for (int i = 0; i < ne; i++) {
+            uint32_t ua = le_ld32(vn + (i << 2));
+            uint32_t ub = (m < 0) ? 0u : le_ld32(vm + (i << 2));
+            if (swap) { uint32_t t = ua; ua = ub; ub = t; }
+            uint32_t ma = ua & 0x7FFFFFFFu;
+            uint32_t mb = ub & 0x7FFFFFFFu;
+            if (__builtin_expect(ma <= 0x7F800000u && mb <= 0x7F800000u, 1)) {
+                if (cop >= 3) { ua = ma; ub = mb; }
+                if (ma == 0u) ua = 0u;
+                if (mb == 0u) ub = 0u;
+                int32_t ka = hot0_f32_ord_key(ua);
+                int32_t kb = hot0_f32_ord_key(ub);
+                int ok = (cop == 0) ? (ka == kb) : (cop == 1 || cop == 3) ? (ka >= kb) : (ka > kb);
+                res[i] = ok ? 0xFFFFFFFFu : 0u;
+            }
+        }
+        acnh_u32u *dst = (acnh_u32u *)c->v[d].b;
+        dst[0] = res[0]; dst[1] = res[1]; dst[2] = res[2]; dst[3] = res[3];
+        return;
+    }
+    TAIL_CALL(v_fcmp_s(c, cop, swap, Q, d, n, m));
+}
+
+static const uint8_t hot0_recip_tab[256] = {
+    255, 253, 251, 249, 247, 245, 243, 241, 240, 238, 236, 234, 232, 230, 229, 227,
+    225, 223, 221, 220, 218, 216, 215, 213, 211, 210, 208, 206, 205, 203, 201, 200,
+    198, 197, 195, 194, 192, 191, 189, 188, 186, 185, 183, 182, 180, 179, 177, 176,
+    174, 173, 172, 170, 169, 167, 166, 165, 163, 162, 161, 159, 158, 157, 156, 154,
+    153, 152, 150, 149, 148, 147, 145, 144, 143, 142, 141, 139, 138, 137, 136, 135,
+    134, 132, 131, 130, 129, 128, 127, 126, 124, 123, 122, 121, 120, 119, 118, 117,
+    116, 115, 114, 113, 112, 111, 110, 109, 108, 107, 106, 105, 104, 103, 102, 101,
+    100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 88, 87, 86,
+    85, 84, 83, 82, 81, 81, 80, 79, 78, 77, 76, 75, 75, 74, 73, 72,
+    71, 70, 70, 69, 68, 67, 66, 66, 65, 64, 63, 63, 62, 61, 60, 59,
+    59, 58, 57, 56, 56, 55, 54, 53, 53, 52, 51, 51, 50, 49, 48, 48,
+    47, 46, 46, 45, 44, 44, 43, 42, 42, 41, 40, 40, 39, 38, 38, 37,
+    36, 36, 35, 34, 34, 33, 32, 32, 31, 30, 30, 29, 29, 28, 27, 27,
+    26, 26, 25, 24, 24, 23, 23, 22, 21, 21, 20, 20, 19, 18, 18, 17,
+    17, 16, 16, 15, 15, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9,
+    8, 7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0,
+};
+
+static const uint8_t hot0_rsqrt_tab[384] = {
+    255, 253, 251, 249, 247, 245, 243, 242, 240, 238, 236, 234, 233, 231, 229, 228,
+    226, 224, 223, 221, 219, 218, 216, 215, 213, 212, 210, 209, 207, 206, 204, 203,
+    201, 200, 198, 197, 196, 194, 193, 192, 190, 189, 188, 186, 185, 184, 183, 181,
+    180, 179, 178, 176, 175, 174, 173, 172, 170, 169, 168, 167, 166, 165, 164, 163,
+    162, 160, 159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149, 148, 147, 146,
+    145, 144, 143, 142, 141, 140, 140, 139, 138, 137, 136, 135, 134, 133, 132, 131,
+    131, 130, 129, 128, 127, 126, 126, 125, 124, 123, 122, 121, 121, 120, 119, 118,
+    118, 117, 116, 115, 114, 114, 113, 112, 111, 111, 110, 109, 109, 108, 107, 106,
+    105, 105, 104, 104, 103, 103, 101, 101, 100, 100, 99, 99, 97, 97, 96, 96,
+    95, 95, 93, 93, 92, 92, 91, 91, 90, 90, 88, 88, 87, 87, 86, 86,
+    85, 85, 84, 84, 82, 82, 81, 81, 80, 80, 79, 79, 78, 78, 77, 77,
+    76, 76, 75, 75, 74, 74, 72, 72, 71, 71, 70, 70, 69, 69, 68, 68,
+    67, 67, 66, 66, 65, 65, 64, 64, 63, 63, 62, 62, 61, 61, 60, 60,
+    60, 60, 59, 59, 58, 58, 57, 57, 56, 56, 55, 55, 54, 54, 53, 53,
+    52, 52, 51, 51, 51, 51, 50, 50, 49, 49, 48, 48, 47, 47, 46, 46,
+    46, 46, 45, 45, 44, 44, 43, 43, 42, 42, 42, 42, 41, 41, 40, 40,
+    39, 39, 38, 38, 38, 38, 37, 37, 36, 36, 35, 35, 35, 35, 34, 34,
+    33, 33, 33, 33, 32, 32, 31, 31, 30, 30, 30, 30, 29, 29, 28, 28,
+    28, 28, 27, 27, 26, 26, 26, 26, 25, 25, 24, 24, 24, 24, 23, 23,
+    22, 22, 22, 22, 21, 21, 20, 20, 20, 20, 19, 19, 19, 19, 18, 18,
+    17, 17, 17, 17, 16, 16, 16, 16, 15, 15, 14, 14, 14, 14, 13, 13,
+    13, 13, 12, 12, 11, 11, 11, 11, 10, 10, 10, 10, 9, 9, 9, 9,
+    8, 8, 8, 8, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4,
+    4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0,
+};
+
+void hot0_v_faux_s(Cpu *c, int op, int Q, int d, int n) {
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        const uint8_t *vn = c->v[n].b;
+        uint32_t res[4];
+        int ne = Q ? 4 : 2;
+        if (op == VFAUX_RECPE) {
+            for (int i = 0; i < ne; i++) {
+                uint32_t x = le_ld32(vn + (i << 2));
+                uint32_t mag = x & 0x7FFFFFFFu;
+                uint32_t e = mag >> 23;
+                if (__builtin_expect(e < 1u || e > 252u, 0))
+                    TAIL_CALL(v_faux_s(c, op, Q, d, n));
+                uint32_t est = (uint32_t)hot0_recip_tab[(mag >> 15) & 0xFFu];
+                res[i] = (x & 0x80000000u) | ((253u - e) << 23) | (est << 15);
+            }
+        } else if (op == VFAUX_RSQRTE) {
+            for (int i = 0; i < ne; i++) {
+                uint32_t x = le_ld32(vn + (i << 2));
+                if (__builtin_expect(x < 0x00800000u || x >= 0x7F800000u, 0))
+                    TAIL_CALL(v_faux_s(c, op, Q, d, n));
+                uint32_t e = x >> 23;
+                uint32_t frac = x & 0x7FFFFFu;
+                uint32_t idx = (e & 1u) ? (frac >> 16) : (128u + (frac >> 15));
+                uint32_t est = (uint32_t)hot0_rsqrt_tab[idx];
+                res[i] = (((380u - e) >> 1) << 23) | (est << 15);
+            }
+        } else {
+            TAIL_CALL(v_faux_s(c, op, Q, d, n));
+        }
+        uint8_t *vd = c->v[d].b;
+        le_st32(vd + 0, res[0]); le_st32(vd + 4, res[1]);
+        if (Q) {
+            le_st32(vd + 8, res[2]); le_st32(vd + 12, res[3]);
+        } else {
+            ((acnh_u32u *)vd)[2] = 0u;
+            ((acnh_u32u *)vd)[3] = 0u;
+        }
+        return;
+    }
+    TAIL_CALL(v_faux_s(c, op, Q, d, n));
+}
+
+void hot0_sv_tbl(Cpu *c, int Q, int len, int tbx, int d, int n, int m) {
+    if (__builtin_expect(len == 0 && tbx == 0, 1)) {
+        uint8_t tab[16];
+        uint8_t idx[16];
+        int nb = Q ? 16 : 8;
+        memcpy(tab, c->v[n].b, 16);
+        memcpy(idx, c->v[m].b, (size_t)nb);
+        uint8_t *dst = c->v[d].b;
+        for (int i = 0; i < nb; i++) {
+            unsigned k = idx[i];
+            dst[i] = (k < 16u) ? tab[k] : 0u;
+        }
+        if (!Q) {
+            ((acnh_u32u *)dst)[2] = 0u;
+            ((acnh_u32u *)dst)[3] = 0u;
+        }
+        return;
+    }
+    TAIL_CALL(sv_tbl(c, Q, len, tbx, d, n, m));
+}
+
+// ============================================================================
+// L2-local fast minimax sinf/cosf/acosf (<= 2 ULP, < 1.2 KiB in Core 1 L2!)
+// Eliminates jumps to slow newlib libm.a at 4.6 MiB outside Core 1's 2 MiB L2.
+// ============================================================================
+
+static inline float hot0_fast_qnan_f32(void) {
+    uint32_t u = 0x7FC00000u;
+    float r;
+    memcpy(&r, &u, 4);
+    return r;
+}
+
+static inline float hot0_fast_copysign_mag_f32(float mag, float sign_src) {
+    uint32_t um, us;
+    memcpy(&um, &mag, 4);
+    memcpy(&us, &sign_src, 4);
+    um = (um & 0x7FFFFFFFu) | (us & 0x80000000u);
+    float r;
+    memcpy(&r, &um, 4);
+    return r;
+}
+
+static inline float hot0_fast_sqrtf_pos(float z) {
+#ifdef __WIIU__
+    double zd = (double)z;
+    double y;
+    __asm__("frsqrte %0, %1" : "=f"(y) : "f"(zd));
+    double hz = 0.5 * zd;
+    y = y * (1.5 - hz * y * y);
+    y = y * (1.5 - hz * y * y);
+    y = y * (1.5 - hz * y * y);
+    return (float)(zd * y);
+#else
+    return sqrtf(z);
+#endif
+}
+
+static inline int32_t hot0_fast_trig_reduce(float x, float *out_r) {
+    const double INV_PIO2 =  6.36619772367581382e-01;
+    const double PIO2_HI  =  1.57079632673412561e+00;
+    const double PIO2_LO  =  6.07710050650619225e-11;
+    double xd = (double)x;
+    double fn = xd * INV_PIO2;
+    int32_t k = (int32_t)((fn >= 0.0) ? (fn + 0.5) : (fn - 0.5));
+    double kd = (double)k;
+    double rd = (xd - kd * PIO2_HI) - kd * PIO2_LO;
+    *out_r = (float)rd;
+    return k;
+}
+
+static inline float hot0_fast_sin_poly(float r, float r2) {
+    const float S1 = -1.666666664e-01f;
+    const float S2 =  8.333329309e-03f;
+    const float S3 = -1.983931326e-04f;
+    const float S4 =  2.718128930e-06f;
+    float p = S1 + r2 * (S2 + r2 * (S3 + r2 * S4));
+    return r + (r * r2) * p;
+}
+
+static inline float hot0_fast_cos_poly(float r2) {
+    const float C1 =  4.166666662e-02f;
+    const float C2 = -1.388888348e-03f;
+    const float C3 =  2.479945481e-05f;
+    const float C4 = -2.720535733e-07f;
+    float p = C1 + r2 * (C2 + r2 * (C3 + r2 * C4));
+    return (1.0f - 0.5f * r2) + (r2 * r2) * p;
+}
+
+static inline float hot0_fast_asin_poly(float x, float z) {
+    const float P0 =  1.666666001e-01f;
+    const float P1 =  7.500503129e-02f;
+    const float P2 =  4.451711503e-02f;
+    const float P3 =  3.180671002e-02f;
+    const float P4 =  1.444144626e-02f;
+    const float P5 =  3.751350529e-02f;
+    float p = P0 + z * (P1 + z * (P2 + z * (P3 + z * (P4 + z * P5))));
+    return x + (x * z) * p;
+}
+
+float hot0_fast_sinf(float x) {
+    if (x == 0.0f) return x;
+    if (__builtin_expect(fabsf(x) < 1048576.0f, 1)) {
+        float r;
+        int32_t k = hot0_fast_trig_reduce(x, &r);
+        float r2 = r * r;
+        float y = (k & 1) ? hot0_fast_cos_poly(r2) : hot0_fast_sin_poly(r, r2);
+        return (k & 2) ? -y : y;
+    }
+    uint32_t ux;
+    memcpy(&ux, &x, 4);
+    if ((ux & 0x7F800000u) == 0x7F800000u) return hot0_fast_qnan_f32();
+    return sinf(x);
+}
+
+float hot0_fast_cosf(float x) {
+    if (x == 0.0f) return 1.0f;
+    if (__builtin_expect(fabsf(x) < 1048576.0f, 1)) {
+        float r;
+        int32_t k = hot0_fast_trig_reduce(x, &r);
+        float r2 = r * r;
+        float y = (k & 1) ? hot0_fast_sin_poly(r, r2) : hot0_fast_cos_poly(r2);
+        return ((k + 1) & 2) ? -y : y;
+    }
+    uint32_t ux;
+    memcpy(&ux, &x, 4);
+    if ((ux & 0x7F800000u) == 0x7F800000u) return hot0_fast_qnan_f32();
+    return cosf(x);
+}
+
+static inline float hot0_fast_tan_poly(float r, float r2) {
+    static const float k_tan_c[7] = {
+        3.333334976e-01f,
+        1.333266323e-01f,
+        5.405992924e-02f,
+        2.128209644e-02f,
+        1.083611557e-02f,
+        8.908531359e-05f,
+        4.376521099e-03f,
+    };
+    const float *c = k_tan_c;
+    float p = c[0] + r2 * (c[1] + r2 * (c[2] + r2 * (c[3] + r2 * (c[4] + r2 * (c[5] + r2 * c[6])))));
+    return r + (r * r2) * p;
+}
+
+static __attribute__((noinline)) float hot0_fast_tanf_large_cold(float x) {
+    uint32_t ux;
+    memcpy(&ux, &x, 4);
+    if ((ux & 0x7F800000u) == 0x7F800000u) return hot0_fast_qnan_f32();
+    return tanf(x);
+}
+
+float hot0_fast_tanf(float x) {
+    float ax = fabsf(x);
+    if (__builtin_expect(ax < 0.7853981f, 1)) {
+        return hot0_fast_tan_poly(x, x * x);
+    }
+    if (__builtin_expect(ax < 1048576.0f, 1)) {
+        float r;
+        int32_t k = hot0_fast_trig_reduce(x, &r);
+        float y = hot0_fast_tan_poly(r, r * r);
+        return (k & 1) ? (-1.0f / y) : y;
+    }
+    return hot0_fast_tanf_large_cold(x);
+}
+
+float hot0_fast_acosf(float x) {
+    float ax = fabsf(x);
+    if (__builtin_expect(!(ax <= 1.0f), 0)) {
+        return hot0_fast_qnan_f32();
+    }
+    if (ax <= 0.5f) {
+        float y = hot0_fast_asin_poly(ax, ax * ax);
+        float sy = hot0_fast_copysign_mag_f32(y, x);
+        return (float)(1.57079632679489661923 - (double)sy);
+    }
+    float z = 0.5f * (1.0f - ax);
+    float s = (z > 0.0f) ? hot0_fast_sqrtf_pos(z) : 0.0f;
+    float p = hot0_fast_asin_poly(s, z);
+    if (x >= 0.0f) {
+        return 2.0f * p;
+    }
+    return (float)(3.14159265358979323846 - 2.0 * (double)p);
+}
+'''
+
+
+def emit_hot0_helper_files(outdir, part_name, rtcache_targets):
+    """Emit hot_0_rtcache.h, hot_0_rtcache.c (B1 static call cache + B3 local blr/IC), and hot_0_ps.c (B2)."""
+    sorted_t = sorted(rtcache_targets)
+
+    # 1. Header: hot_0_rtcache.h
+    hdr = io.StringIO()
+    hdr.write('#pragma once\n')
+    hdr.write('#include <stdint.h>\n')
+    hdr.write('#include "cpu.h"\n\n')
+    hdr.write('typedef struct HotIC {\n')
+    hdr.write('    uint32_t pc;\n')
+    hdr.write('    GuestFn  fn;\n')
+    hdr.write('} HotIC;\n\n')
+    hdr.write('void hot0_blr(Cpu *c, uint32_t tgt32);\n')
+    hdr.write('void hot0_blr_ic(Cpu *c, uint32_t tgt32, HotIC *ic);\n\n')
+    for t in sorted_t:
+        hdr.write(f'void _tc_{t:08x}(Cpu *c);\n')
+    write_if_changed(os.path.join(outdir, f'{part_name}_rtcache.h'), hdr.getvalue())
+
+    # 2. Implementation: hot_0_rtcache.c
+    src = io.StringIO()
+    src.write(f'''// Local static rt_call/rt_tail pointer cache (B1) + local 2-way dcache BLR / write-once IC (B3).
+// Eliminates .fimport_acnh_rt trampoline hops & dcache probes for all hot_0 cross-RPL/HLE/indirect calls.
+#include <stddef.h>
+#include <stdint.h>
+#include "cpu.h"
+#include "guest_mem.h"
+#include "kernel.h"
+#include "rt.h"
+#include "simd.h"
+#include "{part_name}_rtcache.h"
+
+extern GuestFn rt_resolve_fn(Cpu *c, uint32_t pc);
+
+static inline GuestFn hot0_dcache_lookup(Cpu *c, uint32_t a32) {{
+    if (__builtin_expect(a32 != 0u, 1)) {{
+#if CPU_HAS_INLINE_DCACHE
+        CpuDcacheSlot *slot = cpu_dcache_slot(c);
+        DispatchCacheEntry *dc = (DispatchCacheEntry *)slot->dcache;
+        uint32_t mask = slot->dcache_mask;
+        if (__builtin_expect(dc == NULL, 0)) {{
+            KThread *kt = (KThread *)c->thread;
+            if (__builtin_expect(kt == NULL || kt->dcache == NULL, 0)) {{
+                return NULL;
+            }}
+            dc = kt->dcache;
+            mask = kt->dcache_mask;
+            slot->dcache = dc;
+            slot->dcache_mask = mask;
+        }}
+        uint32_t h = dcache_hash(a32, mask);
+        DispatchCacheEntry *e = &dc[h];
+        if (__builtin_expect(e[0].addr == a32, 1)) {{
+            return e[0].fn;
+        }}
+        if (__builtin_expect(e[1].addr == a32, 1)) {{
+            return e[1].fn;
+        }}
+#else
+        KThread *kt = (KThread *)c->thread;
+        if (__builtin_expect(kt != NULL && kt->dcache != NULL, 1)) {{
+            uint32_t h = dcache_hash(a32, kt->dcache_mask);
+            DispatchCacheEntry *e = &kt->dcache[h];
+            if (__builtin_expect(e[0].addr == a32, 1)) {{
+                return e[0].fn;
+            }}
+            if (__builtin_expect(e[1].addr == a32, 1)) {{
+                return e[1].fn;
+            }}
+        }}
+#endif
+    }}
+    return NULL;
+}}
+
+static inline void hot0_dcache_insert(Cpu *c, uint32_t a32, GuestFn fn) {{
+    if (__builtin_expect(a32 == 0u || fn == NULL, 0)) {{
+        return;
+    }}
+#if CPU_HAS_INLINE_DCACHE
+    CpuDcacheSlot *slot = cpu_dcache_slot(c);
+    DispatchCacheEntry *dc = (DispatchCacheEntry *)slot->dcache;
+    uint32_t mask = slot->dcache_mask;
+    if (__builtin_expect(dc == NULL, 0)) {{
+        KThread *kt = (KThread *)c->thread;
+        if (__builtin_expect(kt == NULL || kt->dcache == NULL, 0)) {{
+            return;
+        }}
+        dc = kt->dcache;
+        mask = kt->dcache_mask;
+        slot->dcache = dc;
+        slot->dcache_mask = mask;
+    }}
+#else
+    KThread *kt = (KThread *)c->thread;
+    if (__builtin_expect(kt == NULL || kt->dcache == NULL, 0)) {{
+        return;
+    }}
+    DispatchCacheEntry *dc = kt->dcache;
+    uint32_t mask = kt->dcache_mask;
+#endif
+    uint32_t h = dcache_hash(a32, mask);
+    DispatchCacheEntry *e = &dc[h];
+    if (e[0].addr == 0u || e[0].addr == a32) {{
+        e[0].fn = fn;
+        __asm__ volatile("" ::: "memory");
+        e[0].addr = a32;
+    }} else if (e[1].addr == 0u || e[1].addr == a32) {{
+        e[1].fn = fn;
+        __asm__ volatile("" ::: "memory");
+        e[1].addr = a32;
+    }} else {{
+        e[1].fn = e[0].fn;
+        __asm__ volatile("" ::: "memory");
+        e[1].addr = e[0].addr;
+        e[0].fn = fn;
+        __asm__ volatile("" ::: "memory");
+        e[0].addr = a32;
+    }}
+}}
+
+static inline int hot0_ic_cacheable(uint32_t tgt32) {{
+    return tgt32 > 1u &&
+           tgt32 != 0x02967710u &&
+           tgt32 != 0x02967940u &&
+           tgt32 < 0x10000000u;
+}}
+
+static inline int hot0_cas32_0_to_1(volatile uint32_t *ptr) {{
+#ifdef __WIIU__
+    uint32_t old, ok = 0u, one = 1u;
+    __asm__ __volatile__(
+        "1: lwarx  %0, 0, %2\\n\\t"
+        "   cmpwi  %0, 0\\n\\t"
+        "   bne-   2f\\n\\t"
+        "   stwcx. %3, 0, %2\\n\\t"
+        "   bne-   1b\\n\\t"
+        "   li     %1, 1\\n"
+        "2:"
+        : "=&r"(old), "+r"(ok)
+        : "r"(ptr), "r"(one)
+        : "cr0", "memory"
+    );
+    return (int)ok;
+#else
+    uint32_t expected = 0u;
+    return __atomic_compare_exchange_n(ptr, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+#endif
+}}
+
+static void __attribute__((noinline, cold)) hot0_ic_slow(Cpu *c, uint32_t tgt32, HotIC *ic, GuestFn f) {{
+    if (!f && hot0_ic_cacheable(tgt32)) {{
+        f = rt_resolve_fn(c, tgt32);
+        if (f) {{
+            hot0_dcache_insert(c, tgt32, f);
+        }}
+    }}
+    if (f && ic->pc == 0u && hot0_ic_cacheable(tgt32)) {{
+        if (hot0_cas32_0_to_1(&ic->pc)) {{
+            ic->fn = f;
+#ifdef __WIIU__
+            __asm__ __volatile__("lwsync" ::: "memory");
+#else
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+            ic->pc = tgt32;
+        }}
+    }}
+    if (f) {{
+        TAIL_CALL(f(c));
+    }}
+    TAIL_CALL(rt_tail(c, tgt32));
+}}
+
+// Pure 2-way dcache + write-once IC indirect dispatch (zero Bloom / zero switch).
+// rt_resolve_fn() resolves all 18 tiny leaves to compact .text.hot dispatch_leaf_* pointers,
+// so monomorphic tiny-leaf sites cache into ic->pc/ic->fn (inline 5-insn hit) and polymorphic
+// tiny-leaf/normal sites hit per-thread dcache directly with zero out-of-line Bloom/switch storm.
+void hot0_blr(Cpu *c, uint32_t tgt32) {{
+    GuestFn f = hot0_dcache_lookup(c, tgt32);
+    if (__builtin_expect(f != NULL, 1)) {{
+        TAIL_CALL(f(c));
+    }}
+    TAIL_CALL(rt_tail(c, tgt32));
+}}
+
+void hot0_blr_ic(Cpu *c, uint32_t tgt32, HotIC *ic) {{
+    GuestFn f = hot0_dcache_lookup(c, tgt32);
+    if (__builtin_expect(f != NULL && ic->pc != 0u, 1)) {{
+        TAIL_CALL(f(c));
+    }}
+    TAIL_CALL(hot0_ic_slow(c, tgt32, ic, f));
+}}
+
+static GuestFn _tc_slots[{max(1, len(sorted_t))}];
+
+static void __attribute__((noinline, cold)) hot0_tc_miss(Cpu *c, uint32_t pc, uint32_t idx) {{
+    GuestFn f = rt_resolve_fn(c, pc);
+    if (f) {{
+        _tc_slots[idx] = f;
+        TAIL_CALL(f(c));
+    }}
+    TAIL_CALL(rt_tail(c, pc));
+}}
+
+''')
+    if sorted_t:
+        for idx, t in enumerate(sorted_t):
+            src.write(
+                f'void _tc_{t:08x}(Cpu *c) {{\n'
+                f'    GuestFn f = _tc_slots[{idx}];\n'
+                f'    if (__builtin_expect(f != NULL, 1)) TAIL_CALL(f(c));\n'
+                f'    TAIL_CALL(hot0_tc_miss(c, 0x{t:08x}u, {idx}u));\n'
+                f'}}\n'
+            )
+    write_if_changed(os.path.join(outdir, f'{part_name}_rtcache.c'), src.getvalue())
+
+    # 3. Local paired-single fast-path helpers: hot_0_ps.c
+    write_if_changed(os.path.join(outdir, f'{part_name}_ps.c'), HOT_0_PS_C)
+    return [f'{part_name}_rtcache.c', f'{part_name}_ps.c']
+
+
+def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk_bytes, big_fn,
+              restrict_direct=False, inline_addrs=None, tiered_hot=False):
+    os.makedirs(outdir, exist_ok=True)
+    part_set = set(part_order) if restrict_direct else None
+    inline_set = (inline_addrs & set(part_order)) if inline_addrs else set()
+    cold_o2_set = (COLD_O2_PROMOTE & set(part_order)) if (not tiered_hot and m.name == 'main') else set()
+    cold_order = [a for a in part_order if a not in inline_set and a not in cold_o2_set]
+    cold_o2_order = [a for a in part_order if a in cold_o2_set and a not in inline_set]
+    hot_order = [a for a in part_order if a in inline_set]
+
+    chunk_files = []
+    arm_bytes = 0
+
+    def emit_group(group_order, file_prefix, is_inline, g_chunk_limit, g_chunk_bytes, g_big_fn,
+                   f32_fast_max_insns=None, rtcache_targets=None, hot0_blr_mode=None):
+        nonlocal arm_bytes
+        nchunks = 0
+        ci = 0
+        pending = None
+        while ci < len(group_order) or pending:
+            body, refs, size, fns = [], set(), 0, []
+            while (pending or ci < len(group_order)) and len(fns) < g_chunk_limit and size < g_chunk_bytes:
+                if pending:
+                    a, lines, r, span = pending
+                    pending = None
+                else:
+                    a = group_order[ci]
+                    ci += 1
+                    end, labels, tables, _ = entries[a]
+                    span = end - a
+                    allow_f32 = (f32_fast_max_insns is None) or ((span // 4) <= f32_fast_max_insns)
+                    lines = m.emit_function(a, end, labels, tables, hle, part_funcs=part_set,
+                                            inline_mode=is_inline, allow_f32_fast=allow_f32,
+                                            rtcache_targets=rtcache_targets, hot0_blr_mode=hot0_blr_mode)
+                    r = getattr(m, '_refs', set())
+                    m._refs = set()
+                n = sum(len(l) + 1 for l in lines)
+                if n > g_big_fn and fns:
+                    pending = (a, lines, r, span)
+                    break
+                body += lines
+                size += n
+                arm_bytes += span
+                fns.append(a)
+                refs |= r
+                if n > g_big_fn:
+                    break
+            cfile = f'{file_prefix}_{nchunks:03d}.c'
+            path = os.path.join(outdir, cfile)
+            no_mult = '#ifdef __WIIU__\n#pragma GCC target("no-multiple")\n#endif\n' if file_prefix.endswith('_t1') else ''
+            rtcache_inc = f'#include "{part_name}_rtcache.h"\n' if rtcache_targets is not None else ''
+            extra_cold_decl = (
+                'void rt_fast_sqrtf(Cpu *c);\nvoid rt_fast_sinf(Cpu *c);\n'
+                'void rt_fast_cosf(Cpu *c);\nvoid rt_fast_acosf(Cpu *c);\n'
+                'void rt_sead_cs_lock(Cpu *c);\nvoid rt_sead_cs_unlock(Cpu *c);\n'
+            ) if (is_inline and rtcache_targets is None) else ''
+            hdr_inc = (no_mult + '#include "cpu.h"\n#include "simd.h"\n#include "simd_hot.h"\n' + rtcache_inc + extra_cold_decl + HOT_STEP_HDR) if is_inline else ('#include "cpu.h"\n#include "simd.h"\n' + COLD_BYPASS_HDR)
+            text = [hdr_inc]
+            text += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs)]
+            text += [f'void {sanitize(hle[a])}(Cpu *c);\n' for a in sorted(set(hle) & set(fns))]
+            text += ['\n'.join(body), '\n']
+            write_if_changed(path, ''.join(text))
+            chunk_files.append(cfile)
+            nchunks += 1
+        for fn in os.listdir(outdir):
+            mm = re.fullmatch(re.escape(file_prefix) + r'_(\d{3})\.c', fn)
+            if mm and int(mm.group(1)) >= nchunks:
+                os.remove(os.path.join(outdir, fn))
+
+    emit_group(cold_order, part_name, False, chunk_limit, chunk_bytes, big_fn)
+    m._slow_sink = []
+    if tiered_hot:
+        # Remove any stale legacy hot_0_hot_*.c / hot_0_slow_*.c / hot_0_t2_cold_*.c files
+        for fn in os.listdir(outdir):
+            if re.fullmatch(re.escape(part_name) + r'_(?:hot|slow|t2_cold)_(\d{3})\.c', fn):
+                os.remove(os.path.join(outdir, fn))
+        # Tiered L2 cache layout (ZERO compact t2_cold — every hot_0 function runs full turbo!):
+        #   t0 (-O2): top <= 450 hottest functions with <= 300 ARM64 insns (pinned in Core 1's 2 MiB L2)
+        #   t1 (-O2 turbo): large hottest functions (> 300 insns) + next 100 hot functions + large RESCUED
+        #   t2 (-Os turbo): all remaining hot_0 functions (zero g_ld*/g_st* compact demotion!)
+        top_prof = hot_order[:250]
+        t0_cand = [a for a in top_prof if (entries[a][0] - a) // 4 <= 300]
+        t0_large = [a for a in top_prof if (entries[a][0] - a) // 4 > 300]
+        t1_mid = hot_order[250:350]
+        t2_tail = hot_order[350:]
+        t0_cand_set = set(t0_cand)
+        rescued_mid_small = [a for a in t1_mid if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_cand_set and (entries[a][0] - a) // 4 <= 300]
+        rescued_small = [a for a in t2_tail if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_cand_set and (entries[a][0] - a) // 4 <= 300]
+        t0_full = t0_cand + rescued_mid_small + rescued_small
+        t0_order = t0_full[:450]
+        t0_overflow = t0_full[450:]
+        t0_taken = set(t0_order) | set(t0_overflow)
+        t1_mid_rem = [a for a in t1_mid if a not in t0_taken]
+        rescued_large = [a for a in t2_tail if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_taken]
+        t1_order = t0_large + t0_overflow + t1_mid_rem + rescued_large
+        t1_taken = set(t0_order) | set(t1_order)
+        t2_order = [a for a in t2_tail if a not in t1_taken]
+        assert len(t0_order) + len(t1_order) + len(t2_order) == len(hot_order)
+        assert len(set(t0_order) | set(t1_order) | set(t2_order)) == len(hot_order)
+        print(f'  hot_0 tiers: t0={len(t0_order)} (-O2), t1={len(t1_order)} (-O2 turbo), t2={len(t2_order)} (-Os turbo), t2_cold=0', file=sys.stderr)
+        rtcache_targets = set()
+        emit_group(t0_order, f'{part_name}_t0', True, 48, 300000, 100000, f32_fast_max_insns=None,
+                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic')
+        emit_group(t1_order, f'{part_name}_t1', True, 64, 400000, 100000, f32_fast_max_insns=None,
+                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic')
+        emit_group(t2_order, f'{part_name}_t2', True, 64, 400000, 100000, f32_fast_max_insns=800,
+                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic')
+        helper_files = emit_hot0_helper_files(outdir, part_name, rtcache_targets)
+        chunk_files = helper_files + chunk_files
+        print(f'  hot_0 rtcache: {len(rtcache_targets)} unique _tc_ thunks '
+              f'(calls={m.stats.get("hot0_tc_calls", 0)}, tails={m.stats.get("hot0_tc_tails", 0)}), '
+              f'blr_ic={m.stats.get("hot0_blr_ic", 0)}, blr_local={m.stats.get("hot0_blr_local", 0)}, '
+              f'br_ic={m.stats.get("hot0_br_ic", 0)}, br_local={m.stats.get("hot0_br_local", 0)}',
+              file=sys.stderr)
+        slow_prefix = f'{part_name}_zzz_slow'
+    else:
+        emit_group(hot_order, f'{part_name}_hot', True, 64, 400000, 100000)
+        emit_group(cold_o2_order, f'{part_name}_t0', True, 64, 400000, 100000, f32_fast_max_insns=None)
+        if cold_o2_order:
+            print(f'  {part_name}: promoted {len(cold_o2_order)} COLD_O2_PROMOTE funcs to {part_name}_t0 (-O2 turbo): '
+                  f'{", ".join(f"0x{a:08x}" for a in cold_o2_order)}', file=sys.stderr)
+        slow_prefix = f'{part_name}_slow'
+    slow_items = m._slow_sink
+    m._slow_sink = None
+    # Emit _slow FPCR fallback functions in separate -Os chunk(s) (linked STRICTLY LAST -> 0 L2 footprint!)
+    nslow = 0
+    if slow_items:
+        sbody, srefs, ssize = [], set(), 0
+        for slines, sref in slow_items:
+            sn = sum(len(l) + 1 for l in slines)
+            if sbody and ssize + sn > 600000:
+                scfile = f'{slow_prefix}_{nslow:03d}.c'
+                stext = ['#include "cpu.h"\n#include "simd.h"\n' + COLD_BYPASS_HDR]
+                stext += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(srefs)]
+                stext += ['\n'.join(sbody), '\n']
+                write_if_changed(os.path.join(outdir, scfile), ''.join(stext))
+                chunk_files.append(scfile)
+                nslow += 1
+                sbody, srefs, ssize = [], set(), 0
+            sbody.extend(slines)
+            srefs |= sref
+            ssize += sn
+        if sbody:
+            scfile = f'{slow_prefix}_{nslow:03d}.c'
+            stext = ['#include "cpu.h"\n#include "simd.h"\n' + COLD_BYPASS_HDR]
+            stext += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(srefs)]
+            stext += ['\n'.join(sbody), '\n']
+            write_if_changed(os.path.join(outdir, scfile), ''.join(stext))
+            chunk_files.append(scfile)
+            nslow += 1
+    for fn in os.listdir(outdir):
+        mm = re.fullmatch(re.escape(slow_prefix) + r'_(\d{3})\.c', fn)
+        if mm and int(mm.group(1)) >= nslow:
+            os.remove(os.path.join(outdir, fn))
+
+    # CRITICAL: dispatch_lookup() binary-searches fn_addrs[], so table_order MUST be ascending-sorted!
+    table_order = sorted(part_order)
+    table_file = f'{part_name}_table.c'
+    with io.StringIO() as f:
+        f.write('#include "cpu.h"\n')
+        f.write('#include "rt.h"\n')
+        for a in table_order:
+            f.write(f'void {fname(a)}(Cpu *c);\n')
+        f.write(f'const uint32_t {part_name}_fn_addrs[] = {{\n')
+        f.write(',\n'.join(f'0x{a:x}u' for a in table_order))
+        f.write('\n};\n')
+        f.write(f'const GuestFn {part_name}_fn_ptrs[] = {{\n')
+        f.write(',\n'.join(fname(a) for a in table_order))
+        f.write('\n};\n')
+        f.write(f'const uint32_t {part_name}_fn_count = {len(table_order)}u;\n')
+        f.write(f'const GameLibModule {part_name}_module = {{\n')
+        f.write(f'    "{part_name}", 0x{m.base:x}ull, 0x{m.nso.size:x}ull,\n')
+        f.write(f'    {part_name}_fn_addrs, {part_name}_fn_ptrs, {len(table_order)}u\n')
+        f.write('};\n')
+        f.write(f'const GameLibModule *acnh_rpl_get_module(void) {{ return &{part_name}_module; }}\n')
+        write_if_changed(os.path.join(outdir, table_file), f.getvalue())
+
+    return {
+        'part': part_name,
+        'base': m.base,
+        'size': m.nso.size,
+        'fn_count': len(table_order),
+        'arm_bytes': arm_bytes,
+        'chunks': chunk_files,
+        'table': table_file,
+    }
+
+
+def compute_ret_flush_all(m, hot_set):
+    """Scan all BL sites targeting hot_set; if any caller reads scratch x8..x18 after BL target before
+    writing it, mark target as ret_flush_all (catches Clang machine-outlined helpers with 100% precision)."""
+    flagged = set()
+    if not hot_set:
+        return flagged
+    words = m.words
+    lo = m.lo
+    n = len(words)
+    for i, w in enumerate(words):
+        if (w & 0xFC000000) != 0x94000000:
+            continue
+        t = (lo + i * 4 + sext26(w) * 4) & 0xFFFFFFFFFFFFFFFF
+        t = m.sdk_fontll_plt_direct.get(t, t)
+        if t not in hot_set or t in flagged:
+            continue
+        written = set()
+        for k in range(1, 17):
+            if i + k >= n:
+                break
+            pc = lo + (i + k) * 4
+            ins = m.lift(pc, inline_mode=True)
+            if ins.kind in ('b', 'bl', 'blr', 'br', 'ret', 'trap'):
+                break
+            code = ins.cond if ins.kind == 'bcond' else ins.code
+            r_s, w_s = m._gpr_rw_from_code(code)
+            if any(r in range(8, 19) and r not in written for r in r_s):
+                flagged.add(t)
+                break
+            written |= w_s
+            if ins.kind == 'bcond':
+                break
+    return flagged
+
+
+def compute_callee_entry_hazards(m, entries):
+    """Scan entry BBs of all functions in module to find any non-AAPCS targets that read
+    NZCV or scratch x9..x18 before writing them. Also proves whether indirect BR tail-calls
+    can never reach any nzcv_in target (zero reloc/sym/ADR/ADRP address-taking)."""
+    nzcv_in = set()
+    scratch_in = set()
+    for a, (end, labels, _, _) in entries.items():
+        w_gpr = set()
+        seen_nzcv_def = False
+        for pc in range(a, end, 4):
+            if pc != a and pc in labels:
+                break
+            ins = m.lift(pc, inline_mode=True)
+            if ins.kind in ('b', 'bl', 'blr', 'br', 'ret', 'trap'):
+                break
+            if not seen_nzcv_def:
+                r_f, w_f = m._nzcv_rw(m.word(pc), ins.kind)
+                if r_f:
+                    nzcv_in.add(a)
+                    seen_nzcv_def = True
+                elif w_f:
+                    seen_nzcv_def = True
+            code = ins.cond if ins.kind == 'bcond' else ins.code
+            r_s, w_s = m._gpr_rw_from_code(code)
+            if any(r in range(9, 19) and r not in w_gpr for r in r_s):
+                scratch_in.add(a)
+            w_gpr |= w_s
+            if ins.kind == 'bcond':
+                break
+    indirect_nzcv_safe = True
+    if nzcv_in:
+        reloc_addrs = {m.base + add for _, typ, _, add in m.nso.relocs if typ == R_AARCH64_RELATIVE}
+        sym_addrs = {m.base + val for _, _, shndx, val, _ in m.nso.syms if shndx}
+        if nzcv_in & (reloc_addrs | sym_addrs):
+            indirect_nzcv_safe = False
+        else:
+            adrp_regs = {}
+            for i, w in enumerate(m.words):
+                pc = m.lo + i * 4
+                if (w & 0x9F000000) == 0x10000000:
+                    imm = ((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    if (pc + imm) in nzcv_in:
+                        indirect_nzcv_safe = False
+                        break
+                elif (w & 0x9F000000) == 0x90000000:
+                    imm = ((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    adrp_regs[w & 31] = ((pc & ~0xFFF) + (imm << 12), i)
+                elif (w & 0xFFC00000) == 0x91000000:
+                    rn = (w >> 5) & 31
+                    if rn in adrp_regs and i - adrp_regs[rn][1] <= 8:
+                        if (adrp_regs[rn][0] + ((w >> 10) & 0xFFF)) in nzcv_in:
+                            indirect_nzcv_safe = False
+                            break
+    return nzcv_in, scratch_in, indirect_nzcv_safe
+
+
+def compute_callee_arg_reads(m, entries, hot_set):
+    """Interprocedural conservative analysis of argument registers x0..x8 read before def by each hot_set callee.
+    Eliminates hundreds of dead `c->x[8] = _x8` flushes before direct BL/tail-B calls."""
+    ALL_ARGS = frozenset(range(9))
+    RET_ARGS = frozenset(range(8))
+    if not hot_set:
+        return {}
+    # Pre-summarize each hot function's CFG over {0..8}
+    # fn_info[a] = (nbb, bb_succ, bb_ops) where bb_ops[i] is list of ('op', u, d) | ('bl', t) | ('exit', kind, t)
+    fn_info = {}
+    arg_reads = {}
+    blocked = NO_DIRECT_CALL | HOOKS | m.setjmp | m.scratch_in_targets | m.ret_flush_all_set
+    for a in hot_set:
+        if a not in entries or a in blocked:
+            arg_reads[a] = ALL_ARGS
+            continue
+        end, labels, tables, _ = entries[a]
+        if any(v == 'all' for v in tables.values()):
+            arg_reads[a] = ALL_ARGS
+            continue
+        bb_starts_s = {a} | {l for l in labels if a <= l < end}
+        for pc in range(a, end, 4):
+            ins = m.lift(pc, turbo_mem=True)
+            if ins.kind in ('b', 'bcond', 'br', 'ret', 'trap') and pc + 4 < end:
+                bb_starts_s.add(pc + 4)
+        bb_starts = sorted(bb_starts_s)
+        bb_idx = {s: i for i, s in enumerate(bb_starts)}
+        nbb = len(bb_starts)
+        bb_succ = [[] for _ in range(nbb)]
+        bb_ops = [[] for _ in range(nbb)]
+        for i, s in enumerate(bb_starts):
+            hi_b = bb_starts[i + 1] if i + 1 < nbb else end
+            ops = bb_ops[i]
+            last_k = None
+            for pc in range(s, hi_b, 4):
+                ins = m.lift(pc, turbo_mem=True)
+                k = ins.kind
+                last_k = k
+                if k == 'op':
+                    if 'rt_svc(' in ins.code:
+                        ops.append(('all',))
+                    else:
+                        r_s, w_s = m._gpr_rw_from_code(ins.code)
+                        if 'g_ld64_r(' in ins.code:
+                            mg = re.search(r'g_ld64_r\(c,\s*(\d+),', ins.code)
+                            if mg:
+                                w_s.add(int(mg.group(1)))
+                        u = r_s & ALL_ARGS
+                        d = w_s & ALL_ARGS
+                        if u or d:
+                            ops.append(('op', u, d))
+                elif k == 'bcond':
+                    r_s, _ = m._gpr_rw_from_code(ins.cond)
+                    u = r_s & ALL_ARGS
+                    if u:
+                        ops.append(('op', u, set()))
+                    if a <= ins.target < end and ins.target in bb_idx:
+                        bb_succ[i].append(bb_idx[ins.target])
+                    else:
+                        ops.append(('ext_cond', m.sdk_fontll_plt_direct.get(ins.target, ins.target)))
+                elif k == 'bl':
+                    t = m.sdk_fontll_plt_direct.get(ins.target, ins.target)
+                    ops.append(('bl', t))
+                elif k == 'blr':
+                    ops.append(('blr',))
+                elif k == 'b':
+                    if a <= ins.target < end and ins.target in bb_idx:
+                        bb_succ[i].append(bb_idx[ins.target])
+                    else:
+                        ops.append(('ext', m.sdk_fontll_plt_direct.get(ins.target, ins.target)))
+                elif k == 'br':
+                    jt = tables.get(pc)
+                    if jt and jt != 'all':
+                        for t in jt:
+                            if t in bb_idx:
+                                bb_succ[i].append(bb_idx[t])
+                    else:
+                        ops.append(('all',))
+                elif k == 'ret':
+                    ops.append(('ret',))
+                elif k == 'trap':
+                    ops.append(('all',))
+            if last_k not in ('b', 'br', 'ret', 'trap'):
+                if i + 1 < nbb:
+                    bb_succ[i].append(i + 1)
+                else:
+                    ops.append(('all',))
+            bb_succ[i] = sorted(set(bb_succ[i]))
+        fn_info[a] = (nbb, bb_succ, bb_ops)
+        arg_reads[a] = frozenset()
+
+    def _plt_arg_rw(t):
+        info = m.plt_info.get(t)
+        cb = m.cold_bypass.get(t) if info is None else None
+        if info is not None:
+            sym = info[0]
+            if sym == '_ZN2nn2os11GetTlsValueENS0_7TlsSlotE':
+                return {0}, {0}
+            if sym == '_ZN2nn2os11SetTlsValueENS0_7TlsSlotEm':
+                return {0, 1}, set()
+            if sym == '__cxa_guard_acquire':
+                return {0}, {0}
+            if sym in SYS_TICK_SYMS or sym in CORE_NUM_SYMS:
+                return set(), {0}
+            if sym in DIRECT_LIBC_HLE:
+                return {0, 1, 2}, ALL_ARGS
+            if sym in DIRECT_MATH_F1 or sym in DIRECT_MATH_F2 or sym in DIRECT_MATH_D1 or sym in DIRECT_MATH_D2:
+                return set(), set()
+        elif cb is not None:
+            ck = cb[0]
+            if ck in ('tls_get', 'hk_tls_get'):
+                return {0}, {0}
+            if ck == 'tls_set':
+                return {0, 1}, set()
+            if ck == 'cxa_guard_acquire':
+                return {0}, {0}
+            if ck in ('sys_tick', 'core_num'):
+                return set(), {0}
+            if ck == 'noop_ret':
+                return set(), set()
+            if ck in ('add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5'):
+                return {0}, {0}
+            if ck == 'safe_str_term':
+                return {0}, set()
+            if ck == 'libc':
+                return {0, 1, 2}, ALL_ARGS
+            if ck == 'fast_math':
+                return set(), set()
+            if ck == 'sead_cs':
+                return {0}, ALL_ARGS
+        return None
+
+    # Fixed-point interprocedural backward liveness over hot_set (converges in ~4-8 iterations)
+    for _ in range(16):
+        any_changed = False
+        for a, (nbb, bb_succ, bb_ops) in fn_info.items():
+            lv_in = [set() for _ in range(nbb)]
+            lv_out = [set() for _ in range(nbb)]
+            ch = True
+            while ch:
+                ch = False
+                for i in range(nbb - 1, -1, -1):
+                    out_s = set()
+                    for s in bb_succ[i]:
+                        out_s |= lv_in[s]
+                    lv = set(out_s)
+                    for op in reversed(bb_ops[i]):
+                        ok = op[0]
+                        if ok == 'op':
+                            lv = (lv - op[2]) | op[1]
+                        elif ok == 'bl':
+                            t = op[1]
+                            prw = _plt_arg_rw(t)
+                            if prw is not None:
+                                lv = (lv - prw[1]) | prw[0]
+                            elif t in arg_reads and t not in blocked:
+                                lv = (lv - ALL_ARGS) | set(arg_reads[t])
+                            else:
+                                lv = set(ALL_ARGS)
+                        elif ok == 'blr':
+                            lv = set(ALL_ARGS)
+                        elif ok == 'ret':
+                            lv = set(RET_ARGS)
+                        elif ok == 'ext':
+                            t = op[1]
+                            prw = _plt_arg_rw(t)
+                            if prw is not None:
+                                lv = set(prw[0])
+                            elif t in arg_reads and t not in blocked:
+                                lv = set(arg_reads[t])
+                            else:
+                                lv = set(ALL_ARGS)
+                        elif ok == 'ext_cond':
+                            t = op[1]
+                            prw = _plt_arg_rw(t)
+                            if prw is not None:
+                                lv |= set(prw[0])
+                            elif t in arg_reads and t not in blocked:
+                                lv |= set(arg_reads[t])
+                            else:
+                                lv = set(ALL_ARGS)
+                        else:  # 'all'
+                            lv = set(ALL_ARGS)
+                    if out_s != lv_out[i] or lv != lv_in[i]:
+                        lv_out[i] = out_s
+                        lv_in[i] = lv
+                        ch = True
+            new_r = frozenset(lv_in[0]) if nbb > 0 else frozenset()
+            if new_r != arg_reads[a]:
+                arg_reads[a] = new_r
+                any_changed = True
+        if not any_changed:
+            break
+    return arg_reads
+
+
+def compute_tiny_leaves(m, entries, hot_set):
+    """Identify safe pure-integer tiny leaf functions (<= 12 insns, <= 2 BBs, 0 calls, 0 indirect branches,
+    forward internal branches only, no V-regs) inside hot_set for zero-overhead intra-hot_0 BL inlining."""
+    leaves = {}
+    for a in hot_set:
+        if a not in entries or a in NO_DIRECT_CALL or a in HOOKS or a in m.setjmp:
+            continue
+        if a in m.ret_flush_all_set or a in m.nzcv_in_targets or a in m.scratch_in_targets:
+            continue
+        end, labels, tables, _ = entries[a]
+        if tables or len(labels) > 2:
+            continue
+        nins = (end - a) // 4
+        if nins == 0 or nins > 20:
+            continue
+        # Collect reachable PCs, skipping trailing unreachable rt_udf padding
+        pcs = []
+        unreach = False
+        ok = True
+        r_all, w_all, n64 = set(), set(), set()
+        uses_sp = False
+        has_ret = False
+        for pc in range(a, end, 4):
+            if pc in labels:
+                unreach = False
+            ins = m.lift(pc, turbo_mem=True)
+            if unreach and ins.kind == 'trap' and ins.code.startswith('rt_udf('):
+                continue
+            if ins.kind in ('bl', 'blr', 'br', 'trap'):
+                ok = False
+                break
+            if ins.kind in ('b', 'bcond'):
+                if not (pc < ins.target < end):  # strictly forward internal branch only!
+                    ok = False
+                    break
+                r_s, w_s = m._gpr_rw_from_code(ins.cond) if ins.kind == 'bcond' else (set(), set())
+                if ins.kind == 'bcond':
+                    m._check_code_gpr_64(ins.cond, n64)
+            elif ins.kind == 'op':
+                if m._touches_v_regs(m.word(pc), ins.code):
+                    ok = False
+                    break
+                if any(bad in ins.code for bad in ('rt_svc(', 'g_ld64_r(', 'c->fpcr', 'c->fpsr', 'c->excl_addr')):
+                    ok = False
+                    break
+                r_s, w_s = m._gpr_rw_from_code(ins.code)
+                m._check_code_gpr_64(ins.code, n64)
+            else:  # ret
+                r_s, w_s = set(), set()
+                has_ret = True
+            if 'sp' in (r_s | w_s):
+                uses_sp = True
+            r_all |= r_s
+            w_all |= w_s
+            pcs.append(pc)
+            if ins.kind in ('b', 'ret'):
+                unreach = True
+        if not ok or not has_ret or not pcs or len(pcs) > 14:
+            continue
+        if m.lift(pcs[-1], turbo_mem=True).kind != 'ret':
+            continue
+        # Refine leaf n64 for pure pointer loads (ADRP + GOT + dereferenced HLD64 + CBZ)
+        if n64:
+            n64_ref = set()
+            adrp_p = {}
+            ptr_r = set()
+            for pi_l, lpc in enumerate(pcs):
+                lw = m.word(lpc)
+                lins = m.lift(lpc, turbo_mem=True)
+                if lins.kind == 'bcond':
+                    m_cb = _RE_CBZ64.match(lins.cond.strip())
+                    if m_cb and int(m_cb.group(1)) in ptr_r:
+                        continue
+                    m._check_code_gpr_64(lins.cond, n64_ref)
+                    continue
+                if lins.kind != 'op':
+                    continue
+                if (lw & 0x9F000000) in (0x90000000, 0x10000000):  # ADRP / ADR
+                    dl = lw & 31
+                    imm_l = sext((bits(lw, 5, 19) << 2) | bits(lw, 29, 2), 21)
+                    val_l = (((lpc & ~0xFFF) + (imm_l << 12)) if (lw & 0x80000000) else (lpc + imm_l)) & 0xFFFFFFFFFFFFFFFF
+                    if dl < 31 and val_l < 0x50000000:
+                        if lw & 0x80000000:
+                            adrp_p[dl] = val_l
+                        ptr_r.add(dl)
+                        continue
+                if (lw & 0xFFC00000) == 0xF9400000:  # LDR Xd, [Xn, #uimm]
+                    rn_l, rd_l = bits(lw, 5, 5), lw & 31
+                    if rn_l in adrp_p and rd_l < 31:
+                        ga = (adrp_p[rn_l] + (bits(lw, 10, 12) << 3)) & 0xFFFFFFFF
+                        if ga in m.got_ptr_slots:
+                            adrp_p.pop(rd_l, None)
+                            ptr_r.add(rd_l)
+                            continue
+                    # Check if rd_l is dereferenced later in the tiny leaf before any write/ret
+                    if rd_l < 31:
+                        derefed = False
+                        for lpc2 in pcs[pi_l + 1:]:
+                            lw2 = m.word(lpc2)
+                            lins2 = m.lift(lpc2, turbo_mem=True)
+                            if lins2.kind == 'op':
+                                if (bits(lw2, 25, 4) & 0b0101) == 0b0100 and bits(lw2, 27, 3) != 0b011 and bits(lw2, 5, 5) == rd_l:
+                                    derefed = True
+                                    break
+                                _, w2 = m._gpr_rw_from_code(lins2.code)
+                                if rd_l in w2:
+                                    break
+                            elif lins2.kind == 'bcond':
+                                m_cb2 = _RE_CBZ64.match(lins2.cond.strip())
+                                if not (m_cb2 and int(m_cb2.group(1)) == rd_l):
+                                    break
+                            else:
+                                break
+                        if derefed:
+                            adrp_p.pop(rd_l, None)
+                            ptr_r.add(rd_l)
+                            continue
+                _, wl_tmp = m._gpr_rw_from_code(lins.code)
+                for wr in wl_tmp:
+                    adrp_p.pop(wr, None)
+                    ptr_r.discard(wr)
+                m._check_code_gpr_64(lins.code, n64_ref)
+            n64 = n64_ref
+        early_ret = any(m.lift(p, turbo_mem=True).kind == 'ret' for p in pcs[:-1])
+        leaves[a] = {
+            'end': end,
+            'labels': set(labels),
+            'pcs': pcs,
+            'r': r_all,
+            'w': w_all,
+            'must_w': set(w_all) if len(labels) == 1 else set(),
+            'needs_64': n64,
+            'uses_sp': uses_sp,
+            'early_ret': early_ret,
+        }
+    return leaves
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('name')
+    ap.add_argument('nso')
+    ap.add_argument('base', help='hex load address or "auto" (reads MAIN_BASE/SDK_BASE from rt.h)')
+    ap.add_argument('outdir')
+    ap.add_argument('--hle', help='HLE symbol list file (default: hle_symbols_wiiu.txt for sdk)')
+    ap.add_argument('--only-addrs', help='File with hex guest addresses (one per line) to emit')
+    ap.add_argument('--inline-addrs', help='File with hex guest addresses to emit in fast full-inline mode (order preserved!)')
+    ap.add_argument('--hot-rpl', action='store_true',
+                    help='Route all --inline-addrs functions into ONE unified hot_0 part and exclude them from main_p0..N')
+    ap.add_argument('--hot-max-fns', type=int, default=0,
+                    help='Cap total hot_0 functions for Espresso 2 MiB L2 residency (0=unlimited; preserves all RESCUED_HOT_T0_T1_ADDRS; requires rebuilding main_p0..N)')
+    ap.add_argument('--hot-max-insns', type=int, default=0,
+                    help='Exclude non-rescued functions > N ARM64 insns outside top --hot-protect-top eligible ranks from hot_0 (0=unlimited; requires rebuilding main_p0..N)')
+    ap.add_argument('--hot-protect-top', type=int, default=50,
+                    help='Top-N eligible --inline-addrs profile ranks exempt from --hot-max-insns giant filter (default: 50)')
+    ap.add_argument('--only-parts', help='Comma-separated part indices to emit (e.g. 0,1,6 or hot)')
+    ap.add_argument('--rpl-split', type=int, default=1, help='Partition module into N self-contained RPL parts')
+    ap.add_argument('--max-funcs-per-rpl', type=int, default=0,
+                    help='Max functions per RPL part (overrides --rpl-split if larger)')
+    ap.add_argument('--chunk', type=int, default=500, help='Max functions per .c file')
+    ap.add_argument('--chunk-bytes', type=int, default=1200000, help='Approx max C bytes per .c file')
+    ap.add_argument('--big-fn', type=int, default=100000, help='C bytes above which a function gets its own file')
+    ap.add_argument('--limit', type=int, default=0, help='Emit only first N functions (benchmarking)')
+    args = ap.parse_args()
+
+    if args.base == 'auto':
+        base = rt_const('MAIN_BASE' if args.name == 'main' else 'SDK_BASE')
+    else:
+        base = int(args.base, 0)
+
+    t0 = time.time()
+    m = Module(args.name, args.nso, base)
+    entries, nbounds, nfde, rounds = discover_entries(m)
+
+    hle = {}
+    if args.hle and os.path.exists(args.hle):
+        want = {l.strip() for l in open(args.hle) if l.strip() and not l.startswith('#')}
+        for name, info, shndx, value, size in m.nso.syms:
+            if shndx and name in want:
+                hle[base + value] = name
+
+    order = sorted(entries)
+    if args.only_addrs and os.path.exists(args.only_addrs):
+        keep = {int(l.strip(), 0) for l in open(args.only_addrs) if l.strip() and not l.startswith('#')}
+        order = [a for a in order if a in keep]
+    if args.limit:
+        order = order[:args.limit]
+
+    print(f'{args.name}: {len(m.setjmp)} setjmp, {nfde} eh_frame ranges, {nbounds} boundaries, '
+          f'{len(entries)} total funcs ({len(order)} emitted), {rounds} rounds, '
+          f'hle={len(hle)}, stats={dict(m.stats)}, {time.time() - t0:.1f}s', file=sys.stderr)
+
+    nparts = max(1, args.rpl_split)
+    if args.max_funcs_per_rpl > 0 and len(order) > 0:
+        nparts = max(nparts, math.ceil(len(order) / args.max_funcs_per_rpl))
+
+    # Preserve exact input ordering from --inline-addrs (for profile-sorted L2 layout!) and exclude pure-replacement HLEs
+    inline_order = []
+    inline_addrs = set()
+    if args.inline_addrs and os.path.exists(args.inline_addrs):
+        raw_inline_order = []
+        raw_inline_set = set()
+        for l in open(args.inline_addrs):
+            ls = l.strip()
+            if not ls or ls.startswith('#'):
+                continue
+            a = int(ls.split()[0], 0)
+            if a in entries and a not in EXCLUDE_FROM_HOT_EMIT and a not in raw_inline_set:
+                raw_inline_set.add(a)
+                raw_inline_order.append(a)
+        rescued_elig = (
+            [a for a in sorted(RESCUED_HOT_T0_T1_ADDRS) if a in entries and a not in EXCLUDE_FROM_HOT_EMIT]
+            if args.name == 'main' else []
+        )
+        rescued_set = set(rescued_elig)
+        if args.hot_max_fns > 0 or args.hot_max_insns > 0:
+            non_resc_budget = max(0, args.hot_max_fns - len(rescued_elig)) if args.hot_max_fns > 0 else None
+            non_resc_taken = 0
+            kicked_giant = 0
+            kicked_cold_o2 = 0
+            kicked_cap = 0
+            for rk, a in enumerate(raw_inline_order):
+                if a in rescued_set:
+                    if a not in inline_addrs:
+                        inline_addrs.add(a)
+                        inline_order.append(a)
+                    continue
+                if args.name == 'main' and a in COLD_O2_PROMOTE:
+                    kicked_cold_o2 += 1
+                    continue
+                if args.hot_max_insns > 0 and rk >= args.hot_protect_top and ((entries[a][0] - a) // 4) > args.hot_max_insns:
+                    kicked_giant += 1
+                    continue
+                if non_resc_budget is not None and non_resc_taken >= non_resc_budget:
+                    kicked_cap += 1
+                    continue
+                inline_addrs.add(a)
+                inline_order.append(a)
+                non_resc_taken += 1
+            for a in rescued_elig:
+                if a not in inline_addrs:
+                    inline_addrs.add(a)
+                    inline_order.append(a)
+            total_cand = len(raw_inline_order) + sum(1 for a in rescued_elig if a not in raw_inline_set)
+            print(f'{args.name}: hot_0 L2 filter (max_fns={args.hot_max_fns}, max_insns={args.hot_max_insns}, '
+                  f'protect_top={args.hot_protect_top}): kept {len(inline_order)}/{total_cand} '
+                  f'(rescued={len(rescued_elig)}, kicked_giant={kicked_giant}, '
+                  f'kicked_cold_o2={kicked_cold_o2}, kicked_cap={kicked_cap})', file=sys.stderr)
+            if args.hot_rpl and args.only_parts:
+                op_toks = {x.strip() for x in args.only_parts.split(',') if x.strip()}
+                if 'hot' in op_toks and not all(str(i) in op_toks for i in range(nparts)):
+                    print(f'  [WARN] hot_0 L2 filter changed the hot_0/main_p* partition! '
+                          f'hot_0 and main_p0..{nparts - 1} are DISJOINT — rebuild ALL main_p0..{nparts - 1} '
+                          f'alongside hot_0 to preserve 100.000% vtable & dispatch coverage!', file=sys.stderr)
+        else:
+            inline_order = raw_inline_order
+            inline_addrs = set(raw_inline_set)
+            for a in rescued_elig:
+                if a not in inline_addrs:
+                    inline_addrs.add(a)
+                    inline_order.append(a)
+    cold_o2_addrs = (COLD_O2_PROMOTE & set(entries)) if args.name == 'main' else set()
+    if inline_addrs or cold_o2_addrs:
+        m.ret_flush_all_set = compute_ret_flush_all(m, inline_addrs | cold_o2_addrs)
+        m.nzcv_in_targets, m.scratch_in_targets, m.indirect_nzcv_safe = compute_callee_entry_hazards(m, entries)
+        if inline_addrs:
+            m.callee_arg_reads = compute_callee_arg_reads(m, entries, inline_addrs)
+            m.tiny_leaves = compute_tiny_leaves(m, entries, inline_addrs)
+        no_x8 = sum(1 for v in m.callee_arg_reads.values() if 8 not in v)
+        print(f'{args.name}: hot inline={len(inline_addrs)}, cold_o2={len(cold_o2_addrs)}, outlined ret_flush_all={len(m.ret_flush_all_set)}, '
+              f'nzcv_in_targets={len(m.nzcv_in_targets)} (indirect_safe={m.indirect_nzcv_safe}), '
+              f'scratch_in_targets={len(m.scratch_in_targets)}, no_x8_callees={no_x8}/{len(m.callee_arg_reads)}, '
+              f'tiny_leaves={len(m.tiny_leaves)}',
+              file=sys.stderr)
+
+    only_parts_raw = None
+    if args.only_parts:
+        only_parts_raw = {x.strip() for x in args.only_parts.split(',') if x.strip()}
+
+    os.makedirs(args.outdir, exist_ok=True)
+    parts_meta = []
+
+    if args.hot_rpl and inline_addrs:
+        order_set = set(order)
+        hot_order = [a for a in inline_order if a in order_set]
+        cold_order = [a for a in order if a not in inline_addrs]
+        if hot_order and (only_parts_raw is None or 'hot' in only_parts_raw):
+            hdir = os.path.join(args.outdir, 'hot_0')
+            print(f'  emitting hot_0: {len(hot_order)} profile-sorted tiered hot turbo funcs (t0<=450 -O2, zero t2_cold)', file=sys.stderr)
+            meta = emit_part(m, 'hot_0', hot_order, entries, hle, hdir,
+                             args.chunk, args.chunk_bytes, args.big_fn, restrict_direct=True,
+                             inline_addrs=inline_addrs, tiered_hot=True)
+            meta['dir'] = 'hot_0'
+            parts_meta.append(meta)
+        order = cold_order
+        inline_addrs = set()
+
+    only_parts = None
+    if only_parts_raw is not None:
+        only_parts = {int(x) for x in only_parts_raw if x.isdigit()}
+
+    if nparts == 1:
+        if only_parts_raw is None or '0' in only_parts_raw:
+            restrict = bool(args.limit or args.only_addrs or args.hot_rpl)
+            meta = emit_part(m, args.name, order, entries, hle, args.outdir,
+                             args.chunk, args.chunk_bytes, args.big_fn, restrict_direct=restrict,
+                             inline_addrs=inline_addrs)
+            parts_meta.append(meta)
+    else:
+        # Partition by ARM64 byte weight so each RPL has nearly identical PPC32 .text size!
+        weights = [entries[a][0] - a for a in order]
+        total_w = sum(weights)
+        target_w = total_w / nparts
+        buckets = [[] for _ in range(nparts)]
+        cur_p = 0
+        cur_w = 0
+        for a, w in zip(order, weights):
+            if cur_p + 1 < nparts and buckets[cur_p] and cur_w >= target_w:
+                cur_p += 1
+                cur_w = 0
+            buckets[cur_p].append(a)
+            cur_w += w
+        for idx, b_order in enumerate(buckets):
+            if not b_order:
+                continue
+            if only_parts is not None and idx not in only_parts:
+                continue
+            pname = f'{args.name}_p{idx}'
+            pdir = os.path.join(args.outdir, pname)
+            nhot = len(inline_addrs & set(b_order))
+            print(f'  emitting {pname}: {len(b_order)} funcs ({nhot} hot inline)', file=sys.stderr)
+            meta = emit_part(m, pname, b_order, entries, hle, pdir,
+                             args.chunk, args.chunk_bytes, args.big_fn, restrict_direct=True,
+                             inline_addrs=inline_addrs)
+            meta['dir'] = pname
+            parts_meta.append(meta)
+
+    manifest = {
+        'module': args.name,
+        'base': base,
+        'nso_size': m.nso.size,
+        'text_size': m.nso.text[1],
+        'build_id': m.nso.build_id,
+        'unsupported': m.stats.get('unsupported', 0),
+        'total_funcs_discovered': len(entries),
+        'total_funcs_emitted': len(order),
+        'total_arm_bytes_emitted': sum(p['arm_bytes'] for p in parts_meta),
+        'parts': parts_meta,
+    }
+    write_if_changed(os.path.join(args.outdir, f'{args.name}_rpl_manifest.json'),
+                     json.dumps(manifest, indent=2) + '\n')
+    cold_stats = {k: v for k, v in sorted(m.stats.items()) if k.startswith('cold_')}
+    print(f'{args.name}: wrote {len(parts_meta)} part(s), {sum(len(p["chunks"]) for p in parts_meta)} chunks, '
+          f'arm_bytes={manifest["total_arm_bytes_emitted"]}, cold_bypass={cold_stats}, {time.time() - t0:.1f}s total', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,49 @@
+# Build outputs & object files
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.elf
+*.rpx
+*.rpl
+*.map
+*.d
+maxwell_cli
+texdecode_cli
+
+# Switch & Wii U proprietary keys, dumps, firmware, ROMs, and packaged titles
+*.nso
+*.nca
+*.nsp
+*.xci
+*.keys
+otp.bin
+*.app
+*.h3
+*.tik
+*.tmd
+*.cert
+*.dat
+*.bin
+*.htrc
+*.btsnd
+*.gsh
+*.pak
+
+# Python & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+cache/
+
+# OS & editor junk
+.DS_Store
+._*
+*.swp
+*.swo
+*~
