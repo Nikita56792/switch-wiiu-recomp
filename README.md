@@ -134,6 +134,19 @@ Bringing a new Nintendo Switch title to real Wii U hardware follows a repeatable
 
 ---
 
+## Parhelio Links & Support
+
+- **Website:** [parhelio.ru](https://parhelio.ru) (RU/CIS) · [global.parhelio.ru](https://global.parhelio.ru) (Global)
+- **Documentation:** [Wii U Porting Methodologies (RU)](https://parhelio.ru/docs/wiiu/porting-methodologies/) · [EN](https://parhelio.ru/docs/en/wiiu/porting-methodologies/) · [Wii U Hardware Architecture (RU)](https://parhelio.ru/docs/wiiu/hardware-architecture/) · [EN](https://parhelio.ru/docs/en/wiiu/hardware-architecture/)
+- **Reference Port:** [`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp)
+- **Parhelio Launcher:** [parhelio.ru/#launcher](https://parhelio.ru/#launcher)
+- **Support / Donate:** [Boosty](https://boosty.to/parhelios/donate) · [ЮMoney](https://yoomoney.ru/to/4100119696403242)
+- **Contact:** [help@parhelio.ru](mailto:help@parhelio.ru)
+
+Independent project, not affiliated with Nintendo or original rights holders.
+
+---
+
 ## Clean-Room & Legal Notice
 
 `switch-wiiu-recomp` is a **100% clean-room** software project.
