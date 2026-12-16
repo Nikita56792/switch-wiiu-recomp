@@ -307,7 +307,7 @@ typedef struct KThreadEx {
     int      last_applied_wiiu_prio; // Last Cafe OS priority applied to base.host (0 = uncached)
     uint32_t sched_gen;              // Monotonic generation bumped under g_klock on every prio/affinity/mode change
     bool     is_presentation_thread; // sead::DelegateThread("Presentation Thread"): Cafe OS prio 13, Core 2 ONLY (0x4)
-    bool     is_ui_load;             // UILoad worker (sw_prio 48): 0x7 in LOAD, 0x2 (boost 15) during ui-load, 0x6 in idle 3D
+    bool     is_ui_load;             // UILoad worker (sw_prio 48): permanently single-core serialized — 0x1 (Core 1) in LOAD, 0x2 (Core 0) in 3D
     bool     aff_retry_pend;         // True if OSSetThreadAffinity() returned false; Core 0 retries on next frame
     char     pinned_host_name[24];   // Human-readable Cafe OS host thread name override
 } KThreadEx;
@@ -1094,26 +1094,28 @@ static uint32_t kernel_detect_pinned_worker_sw_mask(KThread *t) {
             }
             if (strcmp(nbuf, "UILoad") == 0) {
                 uint32_t idx  = __atomic_fetch_add(&s_ui_load_detect_idx, 1u, __ATOMIC_RELAXED);
-                // Serialize BOTH UILoad #0 and UILoad #1 on Core 0 (0x2u) at prio 15 during
-                // active ui-load boost (avoiding cross-core eui::PaneFactory / UIStageHeap races
-                // on cMyDesignEdit -> cMyDesignList and never preempting prio-15 frame/render workers),
-                // while expanding both to 0x7u (all 3 cores incl. Core 1 2 MiB L2) in LOAD mode
-                // and 0x6u (Core 0|2) in idle 3D!
+                // Permanently serialize BOTH UILoad #0 and UILoad #1 onto a single core in ALL
+                // modes (eliminating cross-core eui::PaneFactory / UIStageHeap races in both LOAD
+                // and idle/boosted 3D):
+                //   - LOAD mode (s_worker_3d_mode == 0): Core 1 (0x1u, 2 MiB L2) at prio 15
+                //   - 3D mode (s_worker_3d_mode != 0):   Core 0 (0x2u) at prio 15 during ui-load
+                //     boost (never preempting prio-15 frame/render workers) or base prio (22) idle
                 uint32_t mask = WORKER_SW_MASK_WIIU_CORE0;
                 int boost_wp  = WORKER_UI_LOAD_UILOAD_C0_WIIU_PRIO;
                 tex->is_ui_load     = true;
                 tex->pinned_sw_mask = mask;
                 // Leave tex->pinned_wiiu_prio == 0 so thread_active_wiiu_prio() &
-                // kernel_worker_affinity_for_thread() dynamically set:
-                //   - LOAD mode: prio 15, mask 0x7u (all 3 cores including Core 1 2 MiB L2)
-                //   - ui-load boost in 3D: prio 15@C0 (0x2u, serialized)
-                //   - idle 3D (no UI boost): base prio (22), mask 0x6u (Core 0|2)
+                // kernel_worker_affinity_for_thread() dynamically select:
+                //   - LOAD mode:           prio 15, mask 0x1u (Core 1, 2 MiB L2, serialized)
+                //   - ui-load boost in 3D: prio 15, mask 0x2u (Core 0, serialized)
+                //   - idle 3D:             base prio (22), mask 0x2u (Core 0, serialized)
                 if (tex->pinned_host_name[0] == '\0') {
                     snprintf(tex->pinned_host_name, sizeof(tex->pinned_host_name), "UILoadC0");
                 }
-                LOG("[kernel] tagged UILoad #%u (thr=%llu h=0x%x sw_prio=%d) -> ui-boost Core 0 (boost_mask=0x%x, boost_prio=%d, base_prio=%d)\n",
+                LOG("[kernel] tagged UILoad #%u (thr=%llu h=0x%x sw_prio=%d) -> serialized (3d_mask=0x%x, load_mask=0x%x, boost_prio=%d, base_prio=%d)\n",
                     (unsigned)idx, (unsigned long long)t->id, t->handle, t->prio,
-                    (unsigned)mask, boost_wp, worker_prio_to_wiiu(t->prio));
+                    (unsigned)mask, (unsigned)WORKER_SW_MASK_WIIU_CORE1,
+                    boost_wp, worker_prio_to_wiiu(t->prio));
                 return tex->pinned_sw_mask;
             }
         }
@@ -1134,11 +1136,11 @@ static __attribute__((noinline)) uint32_t kernel_worker_affinity_for_thread(cons
             return WORKER_SW_MASK_WIIU_CORE2;
         }
     }
-    if (!__atomic_load_n(&s_worker_3d_mode, __ATOMIC_ACQUIRE)) return WORKER_SW_MASK_LOADING;
+    if (!__atomic_load_n(&s_worker_3d_mode, __ATOMIC_ACQUIRE)) {
+        return is_ui_load ? WORKER_SW_MASK_WIIU_CORE1 : WORKER_SW_MASK_LOADING;
+    }
     if (is_ui_load) {
-        return ((__atomic_load_n(&s_ui_boost_mask, __ATOMIC_ACQUIRE) & UI_BOOST_BIT_LOAD) != 0u)
-            ? pinned
-            : WORKER_SW_MASK_3D_BG;
+        return WORKER_SW_MASK_WIIU_CORE0;
     }
     if (!t) return WORKER_SW_MASK_3D_BG;
     if (t->prio <= WORKER_FRAME_CRITICAL_PRIO || t->boost_prio != t->prio) {
@@ -1257,8 +1259,8 @@ bool kernel_has_stage_load_hint(void) {
     return __atomic_load_n(&s_stage_load_hint, __ATOMIC_ACQUIRE) != 0u;
 }
 
-// Reconcile Cafe OS priorities & affinities of UILoad (0x7 in LOAD, 0x2 during ui-load boost,
-// 0x6 in idle 3D), ldr workers (sw_prio 47..49), and fs workers (sw_prio 50..54) to match
+// Reconcile Cafe OS priorities & affinities of UILoad (0x1 Core 1 in LOAD, 0x2 Core 0 in 3D),
+// ldr workers (sw_prio 47..49), and fs workers (sw_prio 50..54) to match
 // current (s_worker_3d_mode, s_ui_boost_mask) state, and retry any deferred OSSetThreadAffinity()
 // shrink (aff_retry_pend). Caller must NOT hold g_klock.
 static int kernel_reconcile_ui_load_worker_prios(int *out_ldr, int *out_fs, int *out_uiload) {
@@ -1331,7 +1333,10 @@ static int kernel_reconcile_ui_load_worker_prios(int *out_ldr, int *out_fs, int 
         for (int i = 0; i < nhosts; i++) {
             uint32_t m = (uint32_t)next_masks[i];
             int      p = (int)next_prios[i];
-            if (m == WORKER_SW_MASK_WIIU_CORE0 || m == WORKER_SW_MASK_WIIU_CORE2) {
+            if ((m == WORKER_SW_MASK_WIIU_CORE0 ||
+                 m == WORKER_SW_MASK_WIIU_CORE1 ||
+                 m == WORKER_SW_MASK_WIIU_CORE2) &&
+                (p == 0 || p <= WORKER_LOAD_BOOST_WIIU_PRIO)) {
                 // Pin single-core worker BEFORE elevating priority.
                 mask_ok[i] = wiiu_thread_set_affinity_mask(hosts[i], m);
                 if (p > 0) wiiu_thread_set_priority(hosts[i], p);
@@ -1676,8 +1681,8 @@ void kernel_update_worker_affinity_for_frame(void) {
         mask_ok[i] = true;
         if (did_apply) {
             if (want_3d) {
-                // LOAD -> 3D: drop priority before shrinking 0x7 -> 0x6 so Core 1 AcnhMain
-                // immediately preempts loaders (including UILoad) off Core 1 before OSSetThreadAffinity().
+                // LOAD -> 3D: drop priority before moving loaders off Core 1 (bg 0x7 -> 0x6, UILoad 0x1 -> 0x2)
+                // so Core 1 AcnhMain immediately preempts them before OSSetThreadAffinity().
                 if (boost_prio[i] > 0) {
                     wiiu_thread_set_priority(hosts[i], boost_prio[i]);
                 }
@@ -1685,7 +1690,8 @@ void kernel_update_worker_affinity_for_frame(void) {
                     mask_ok[i] = wiiu_thread_set_affinity_mask(hosts[i], masks[i]);
                 }
             } else {
-                // 3D -> LOAD: widen affinity to 0x7 before boosting priority to 15.
+                // 3D -> LOAD: update affinity (0x7 for loaders, 0x1 Core 1 for serialized UILoad)
+                // before boosting priority to 15.
                 if (masks[i] != 0u) {
                     mask_ok[i] = wiiu_thread_set_affinity_mask(hosts[i], masks[i]);
                 }
@@ -1942,7 +1948,7 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
 
 static void thread_start(KThread *t) {
     char name[32];
-    uint32_t pinned = t->is_main ? 0u : kernel_detect_pinned_worker_sw_mask(t);
+    uint32_t init_aff = t->is_main ? 0u : kernel_worker_affinity_for_thread(t);
     if (t->is_main) {
         snprintf(name, sizeof(name), "AcnhMain");
     } else if (kthread_ex(t)->pinned_host_name[0] != '\0') {
@@ -1953,11 +1959,11 @@ static void thread_start(KThread *t) {
     int wcore = WIIU_CORE_IO;
     if (t->is_main) {
         wcore = WIIU_CORE_MAIN;
-    } else if (pinned == WORKER_SW_MASK_WIIU_CORE0) {
+    } else if (init_aff == WORKER_SW_MASK_WIIU_CORE0) {
         wcore = WIIU_CORE_AUX;
-    } else if (pinned == WORKER_SW_MASK_WIIU_CORE2) {
+    } else if (init_aff == WORKER_SW_MASK_WIIU_CORE2) {
         wcore = WIIU_CORE_IO;
-    } else if (pinned == WORKER_SW_MASK_WIIU_CORE1) {
+    } else if (init_aff == WORKER_SW_MASK_WIIU_CORE1) {
         wcore = WIIU_CORE_MAIN;
     }
     int wprio = thread_active_wiiu_prio(t);

@@ -113,6 +113,7 @@ int g_boot_prefix_zeroed = 0;
 extern void kernel_notify_stage_loading(void) __attribute__((weak));
 extern void kernel_notify_ui_loading(void) __attribute__((weak));
 extern void kernel_note_ui_io_activity(void) __attribute__((weak));
+extern void t12_eui_calc_join_if_pending(void) __attribute__((weak));
 extern bool g_gx2_retail_mem_policy __attribute__((weak));
 extern void acnh_bot_on_actor_heap(const char *name, uint64_t heap_ga) __attribute__((weak));
 extern bool fs_rom_read_wlz4_blob_into(const char *path, uint8_t *dst, size_t dst_cap,
@@ -5860,6 +5861,21 @@ static bool exp_heap_is_ui_child(uint64_t owner, uint64_t owner_parent,
     return false;
 }
 
+#ifdef __WIIU__
+static inline bool exp_heap_is_ui_name(uint64_t owner) {
+    if (owner < GUEST_LO || owner + 0x30ull > GUEST_HI) return false;
+    uint64_t onp = g_ld64(owner + 0x28ull);
+    if (onp < GUEST_LO || onp + 16ull > GUEST_HI) return false;
+    const char *onm = (const char *)g_cptr(onp);
+    return (onm[0] == 'c' ||
+            strncmp(onm, "PageHolder_", 11) == 0 ||
+            strncmp(onm, "Layout/", 7) == 0 ||
+            strncmp(onm, "UIStageHeap", 12) == 0 ||
+            strncmp(onm, "StageUI", 8) == 0 ||
+            strncmp(onm, "Scene", 6) == 0);
+}
+#endif
+
 static void hle_exp_heap_destroy_wrap(Cpu *c) {
     static GuestFn s_orig_destroy = NULL;
     static GuestFn s_orig_free    = NULL;
@@ -5901,6 +5917,18 @@ static void hle_exp_heap_destroy_wrap(Cpu *c) {
     bool is_ui_child_heap    = exp_heap_is_ui_child(owner, owner_parent, o_start, o_size, o_end,
                                                     cur_ui, cur_stage_ui,
                                                     is_ui_destroy, is_stage_ui_destroy);
+
+#ifdef __WIIU__
+    // Wave W.10.3-safe UI Teardown Join Guard: ensure no in-flight async eui::Calc
+    // can race UIStageHeap / Scene / UIStageHeap-child / c* / PageHolder_* teardown.
+    if (wiiu_current_core() == WIIU_CORE_MAIN &&
+        (is_ui_destroy || is_stage_ui_destroy || is_scene_destroy ||
+         is_ui_child_heap || exp_heap_is_ui_name(owner))) {
+        if (t12_eui_calc_join_if_pending) {
+            t12_eui_calc_join_if_pending();
+        }
+    }
+#endif
 
     // BUG #5: Building door entries/exits bypass 0x01304f80; trigger fast 2-frame
     // 3D -> LOAD worker switch on full UIStageHeap / Scene stage teardown (never on
@@ -6089,6 +6117,18 @@ static void exp_heap_dtor_wrap_common(Cpu *c, GuestFn s_orig) {
     bool is_ui_child_heap    = exp_heap_is_ui_child(owner, owner_parent, o_start, o_size, o_end,
                                                     cur_ui, cur_stage_ui,
                                                     is_ui_destroy, is_stage_ui_destroy);
+
+#ifdef __WIIU__
+    // Wave W.10.3-safe UI Teardown Join Guard: ensure no in-flight async eui::Calc
+    // can race direct ~ExpHeap D2/D0 teardown of UIStageHeap / Scene / UI child / c* / PageHolder_*.
+    if (wiiu_current_core() == WIIU_CORE_MAIN &&
+        (is_ui_destroy || is_stage_ui_destroy || is_scene_destroy ||
+         is_ui_child_heap || exp_heap_is_ui_name(owner))) {
+        if (t12_eui_calc_join_if_pending) {
+            t12_eui_calc_join_if_pending();
+        }
+    }
+#endif
 
     // Note: when called from ExpHeap::destroyAndGetAllocatableSize (0x02984220), globals were
     // already cleared and spills were already stamped with dying_tag != 0u, so these operations
