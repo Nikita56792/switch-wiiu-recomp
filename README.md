@@ -22,7 +22,7 @@ This toolkit was extracted from—and is continuously proven across—[`acnh-wii
 
 | Port Repository | Target Title | Status & Milestone | Key Verified Metrics | Distribution (BYOA Only) |
 | :--- | :--- | :--- | :--- | :--- |
-| [`Nikita56792/acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) | *Animal Crossing: New Horizons* (Switch v1.0.0) | **Playable — `Wave W.10.5-safe`** | **21 FPS** outdoors / **26 FPS** indoors on real retail Wii U; fixed `SoundUpdate` preCalc sync & `audren` `voice_apply_stop` stop→play reset; 7,459 audited shaders | Source + BYOA builders via [`parhelio-builders`](https://github.com/Nikita56792/parhelio-builders) & [`parhelio-launcher`](https://github.com/Nikita56792/parhelio-launcher) (zero WUP/WUHB links) |
+| [`Nikita56792/acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) | *Animal Crossing: New Horizons* (Switch v1.0.0) | **Playable — `Wave W.10.5-safe`** · [Gameplay (YouTube)](https://www.youtube.com/watch?v=qVywyFRl4sI) | **21 FPS** outdoors / **26 FPS** indoors on real retail Wii U; fixed `SoundUpdate` preCalc sync & `audren` `voice_apply_stop` stop→play reset; 7,459 audited shaders | Source + BYOA builders via [`parhelio-builders`](https://github.com/Nikita56792/parhelio-builders) & [`parhelio-launcher`](https://github.com/Nikita56792/parhelio-launcher) (zero WUP/WUHB links) |
 | [`Nikita56792/totk-wiiu-recomp`](https://github.com/Nikita56792/totk-wiiu-recomp) | *The Legend of Zelda: Tears of the Kingdom* (Switch v1.0.0) | **Active WIP** | Boots to live 3D `OpeningField / Beneath Hyrule Castle` (**1,312 draws/f, 94 passes**); **4 KiB `TXBC`** **338×** page-miss drop (`527 → 1.56 miss/f`, **6×** Core-1 speedup); Hardware Twin: `T_c1_main = 204.42 ms` / `T_c0_replay = 160.88 ms` / `T_latte_gpu = 43.44 ms` / `T_cpu_crit = 954.88 ms`; Cemu **~2.9–3.3 FPS**; retail `856 MiB` reclamation & visual fixes in active progress | Clean-room source only (BYOA, zero WUP/WUHB links) |
 
 ### Recent Clean-Room Engineering Breakthroughs (TotK & ACNH)
@@ -155,7 +155,7 @@ Bringing a new Nintendo Switch title to real Wii U hardware follows a repeatable
 
 - **Website:** [parhelio.ru](https://parhelio.ru) (RU/CIS) · [global.parhelio.ru](https://global.parhelio.ru) (Global)
 - **Documentation:** [Wii U Porting Methodologies (RU)](https://parhelio.ru/docs/wiiu/porting-methodologies/) · [EN](https://parhelio.ru/docs/en/wiiu/porting-methodologies/) · [Wii U Hardware Architecture (RU)](https://parhelio.ru/docs/wiiu/hardware-architecture/) · [EN](https://parhelio.ru/docs/en/wiiu/hardware-architecture/)
-- **Reference Ports:** [`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) (`Wave W.10.5-safe`, playable) · [`totk-wiiu-recomp`](https://github.com/Nikita56792/totk-wiiu-recomp) (Active WIP)
+- **Reference Ports:** [`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) (`Wave W.10.5-safe`, playable · [Gameplay Video](https://www.youtube.com/watch?v=qVywyFRl4sI)) · [`totk-wiiu-recomp`](https://github.com/Nikita56792/totk-wiiu-recomp) (Active WIP)
 - **BYOA Builders & Launcher:** [`parhelio-builders`](https://github.com/Nikita56792/parhelio-builders) · [`parhelio-launcher`](https://github.com/Nikita56792/parhelio-launcher) · [parhelio.ru/#launcher](https://parhelio.ru/#launcher)
 - **Support / Donate:** [Boosty](https://boosty.to/parhelios/donate) · [ЮMoney](https://yoomoney.ru/to/4100119696403242)
 - **Contact:** [help@parhelio.ru](mailto:help@parhelio.ru)
