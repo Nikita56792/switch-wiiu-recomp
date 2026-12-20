@@ -6,7 +6,7 @@
 [![Target: Nintendo Wii U](https://img.shields.io/badge/Target-Nintendo%20Wii%20U%20(Cafe%20OS)-009AC7.svg)](#hardware-architecture-and-why-static-recompilation-works)
 [![Source: Nintendo Switch](https://img.shields.io/badge/Source-Nintendo%20Switch%20(Horizon%20OS)-E60012.svg)](#hardware-architecture-and-why-static-recompilation-works)
 [![Showcase: acnh-wiiu-recomp](https://img.shields.io/badge/Reference%20Port-acnh--wiiu--recomp%20(W.10.5--safe)-2EA44F.svg)](https://github.com/Nikita56792/acnh-wiiu-recomp)
-[![WIP Port: totk-wiiu-recomp](https://img.shields.io/badge/Active%20WIP-totk--wiiu--recomp-orange.svg)](#showcase--port-status)
+[![WIP Port: totk-wiiu-recomp](https://img.shields.io/badge/Active%20WIP-totk--wiiu--recomp-orange.svg)](https://github.com/Nikita56792/totk-wiiu-recomp)
 
 ---
 
@@ -14,7 +14,7 @@
 
 `switch-wiiu-recomp` is a reusable, end-to-end engineering stack for porting retail Nintendo Switch software to native Nintendo Wii U executables (`.rpx` / `.rpl` / WUP). Rather than attempting real-time dynamic binary translation on 2012 PowerPC hardware, the toolkit lifts 64-bit AArch64 `.nso` binaries statically to portable C (optionally paired with a **4 KiB `TXBC` cold bytecode VM** for huge `~44 MiB` `.text` titles), compiles hot paths with devkitPPC into native 32-bit PowerPC Espresso machine code, lowers Horizon OS and NVN calls onto Cafe OS and Latte GX2, bakes Maxwell shaders and Switch assets offline, and validates every layer against calibrated Hardware-Twins, binary contracts, and sanitizers before deployment.
 
-This toolkit was extracted from—and is continuously proven across—[`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) (*Animal Crossing: New Horizons*, **`Wave W.10.5-safe`** playable on real retail Wii U hardware) and **`Nikita56792/totk-wiiu-recomp`** (*The Legend of Zelda: Tears of the Kingdom* v1.0.0, **Active WIP** booting to live 3D `OpeningField / Beneath Hyrule Castle`). Its modular split between reusable toolchain/runtime (`switch-wiiu-recomp`) and game-specific repositories follows the same separation of concerns used by the `gd2cpp-wiiu` / `cafe-gd-runtime` / `buckshot-roulette-wiiu` architecture.
+This toolkit was extracted from—and is continuously proven across—[`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) (*Animal Crossing: New Horizons*, **`Wave W.10.5-safe`** playable on real retail Wii U hardware) and [`totk-wiiu-recomp`](https://github.com/Nikita56792/totk-wiiu-recomp) (*The Legend of Zelda: Tears of the Kingdom* v1.0.0, **Active WIP** booting to live 3D `OpeningField / Beneath Hyrule Castle`). Its modular split between reusable toolchain/runtime (`switch-wiiu-recomp`) and game-specific repositories follows the same separation of concerns used by the `gd2cpp-wiiu` / `cafe-gd-runtime` / `buckshot-roulette-wiiu` architecture.
 
 > **BYOA Only — Zero WUP/WUHB Downloads:** This repository and its companion builders contain clean-room source code and documentation only. End users supply their own legally dumped Switch game files; no prebuilt WUP/WUHB game packages, ROMs, `.bc`, `.zs`, `.rpx`, `.rpl`, or keys are distributed.
 
@@ -23,7 +23,7 @@ This toolkit was extracted from—and is continuously proven across—[`acnh-wii
 | Port Repository | Target Title | Status & Milestone | Key Verified Metrics | Distribution (BYOA Only) |
 | :--- | :--- | :--- | :--- | :--- |
 | [`Nikita56792/acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) | *Animal Crossing: New Horizons* (Switch v1.0.0) | **Playable — `Wave W.10.5-safe`** | **21 FPS** outdoors / **26 FPS** indoors on real retail Wii U; fixed `SoundUpdate` preCalc sync & `audren` `voice_apply_stop` stop→play reset; 7,459 audited shaders | Source + BYOA builders via [`parhelio-builders`](https://github.com/Nikita56792/parhelio-builders) & [`parhelio-launcher`](https://github.com/Nikita56792/parhelio-launcher) (zero WUP/WUHB links) |
-| `Nikita56792/totk-wiiu-recomp` *(publication pending)* | *The Legend of Zelda: Tears of the Kingdom* (Switch v1.0.0) | **Active WIP** | Boots to live 3D `OpeningField / Beneath Hyrule Castle` (**1,312 draws/f, 94 passes**); **4 KiB `TXBC`** **338×** page-miss drop (`527 → 1.56 miss/f`, **6×** Core-1 speedup); Hardware Twin: `T_c1_main = 204.42 ms` / `T_c0_replay = 160.88 ms` / `T_latte_gpu = 43.44 ms` / `T_cpu_crit = 954.88 ms`; Cemu **~2.9–3.3 FPS**; retail `856 MiB` reclamation & visual fixes in active progress | Clean-room source only (BYOA, zero WUP/WUHB links) |
+| [`Nikita56792/totk-wiiu-recomp`](https://github.com/Nikita56792/totk-wiiu-recomp) | *The Legend of Zelda: Tears of the Kingdom* (Switch v1.0.0) | **Active WIP** | Boots to live 3D `OpeningField / Beneath Hyrule Castle` (**1,312 draws/f, 94 passes**); **4 KiB `TXBC`** **338×** page-miss drop (`527 → 1.56 miss/f`, **6×** Core-1 speedup); Hardware Twin: `T_c1_main = 204.42 ms` / `T_c0_replay = 160.88 ms` / `T_latte_gpu = 43.44 ms` / `T_cpu_crit = 954.88 ms`; Cemu **~2.9–3.3 FPS**; retail `856 MiB` reclamation & visual fixes in active progress | Clean-room source only (BYOA, zero WUP/WUHB links) |
 
 ### Recent Clean-Room Engineering Breakthroughs (TotK & ACNH)
 
@@ -155,7 +155,7 @@ Bringing a new Nintendo Switch title to real Wii U hardware follows a repeatable
 
 - **Website:** [parhelio.ru](https://parhelio.ru) (RU/CIS) · [global.parhelio.ru](https://global.parhelio.ru) (Global)
 - **Documentation:** [Wii U Porting Methodologies (RU)](https://parhelio.ru/docs/wiiu/porting-methodologies/) · [EN](https://parhelio.ru/docs/en/wiiu/porting-methodologies/) · [Wii U Hardware Architecture (RU)](https://parhelio.ru/docs/wiiu/hardware-architecture/) · [EN](https://parhelio.ru/docs/en/wiiu/hardware-architecture/)
-- **Reference Ports:** [`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) (`Wave W.10.5-safe`, playable) · `totk-wiiu-recomp` (Active WIP, publication pending)
+- **Reference Ports:** [`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) (`Wave W.10.5-safe`, playable) · [`totk-wiiu-recomp`](https://github.com/Nikita56792/totk-wiiu-recomp) (Active WIP)
 - **BYOA Builders & Launcher:** [`parhelio-builders`](https://github.com/Nikita56792/parhelio-builders) · [`parhelio-launcher`](https://github.com/Nikita56792/parhelio-launcher) · [parhelio.ru/#launcher](https://parhelio.ru/#launcher)
 - **Support / Donate:** [Boosty](https://boosty.to/parhelios/donate) · [ЮMoney](https://yoomoney.ru/to/4100119696403242)
 - **Contact:** [help@parhelio.ru](mailto:help@parhelio.ru)
