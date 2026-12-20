@@ -1,6 +1,6 @@
 # Espresso PowerPC 750CL & Cafe OS Hardware Optimization Guide
 
-> Production engineering rules distilled from static recompilation and native runtime tuning on retail Wii U hardware (**Espresso 3× PowerPC 750CL @ 1.243 GHz**, **Latte GPU**, **Cafe OS**) and **Cemu 2.6**.
+> Production engineering rules distilled from static recompilation and native runtime tuning on retail Wii U hardware (**Espresso 3× PowerPC 750CL @ 1.243 GHz**, **Latte GPU**, **Cafe OS**) and **Cemu 2.6** across `acnh-wiiu-recomp` (`Wave W.10.5-safe`) and `totk-wiiu-recomp` (Active WIP).
 
 Every rule in this document was derived from real failures, profiling traces, and binary verification gates encountered while running a modern 64-bit ARM64/NVN Nintendo Switch title at sustained frame rates within the Wii U's asymmetric cache hierarchy, strict fixed-priority scheduler, and 1 GiB MEM2 + 32 MiB MEM1 memory envelope.
 
@@ -75,6 +75,7 @@ Core 1 Unified L2 Cache (2,048 KiB)
    $(COLD_RPX_OBJS): CFLAGS := $(COLD_CFLAGS)
    ```
 4. **Mark slow paths `__attribute__((noinline, cold))`:** Keep mutex contention, cache misses, OOM logging, and quarantine reaping out of hot functions so the compiler places them in `.text.unlikely`, preserving L1I density along the fast path.
+5. **Use `4 KiB` Pages in Cold Bytecode VMs (`TXBC`):** When a title's `.text` is too large for full AOT residency inside `cos.xml <= 40 MiB` (e.g., `~44 MiB` in `totk-wiiu-recomp`), keep cold `main`/`subsdk0`/`sdk` pages in a demand-paged `TXBC` VM with **`4 KiB` pages** rather than `32 KiB`. In live 3D `OpeningField / Beneath Hyrule Castle`, moving `32 KiB → 4 KiB` cut page misses **338× (`527 → 1.56 miss/f`, -99.7%)** and yielded a **~6× Core-1 speedup**.
 
 ---
 
@@ -306,6 +307,14 @@ flowchart TD
 2. **Never spin with `lwarx`/`stwcx.` inside wait loops:** While spinning on a guest mutex or barrier, poll with plain `lwbrx` + `isync` (zero `lwarx`/`stwcx.` inside the spin loop) so waiters do not continually invalidate the lock holder's reservation cache line, and yield/sleep cleanly so lower-priority lock holders can run.
 3. **Never prematurely quarantine active NVN/GX2 command-recording helpers:** If a render helper records into a shared command-buffer pool, quarantining it while still in flight risks command-buffer trim races unless the pool keeps its arena pinned until `done_gen == in_flight_gen` is observed on the reap path.
 
+#### 4.3.1 Fixed-Priority Spinlock Starvation Avoidance (Never Bare `OSYieldThread()`)
+
+Because Cafe OS strictly honors numerical priority per core, **calling bare `OSYieldThread()` inside a spinlock does NOT prevent deadlock across priorities** — `OSYieldThread()` only rotates among runnable threads at the **same** priority as the caller. If a priority-14 waiter spins calling `OSYieldThread()` while a priority-16 lock owner waits on the same core, the owner receives **0% CPU forever**.
+
+- **User-space spinlocks & contended barriers:** Spin briefly with plain reads (`lwbrx`/`__ATOMIC_RELAXED` + pause), then **escalate to a timed `100–250 µs` sleep** (`wiiu_sleep_ns(100000..250000)` / `OSSleepTicks`) so lower-priority lock owners are guaranteed scheduler runtime (see `ovf_writer_begin_locked()` in [`runtime/nvn/cmdbuf.c`](../runtime/nvn/cmdbuf.c), which backs off to timed sleep rather than `OSYieldThread()`).
+- **Guest Horizon OS `SVC 0x0B` (`SleepThread(0)`):** Never map guest yield/0-ns sleeps directly to bare `OSYieldThread()` when the guest uses cooperative yielding to wait on locks or events owned by lower-priority threads; escalate contended `SleepThread(0)` spins to timed sleep (`100–250 µs`) on `__WIIU__` to guarantee forward progress on Espresso.
+- **Seqlock reader hygiene:** Even read-side seqlock retry loops (such as `wiiu_fg_owns()` in `runtime/core/wiiu_platform.c`) should be audited in downstream ports for timed-sleep escalation if a writer can execute at lower priority on the same core.
+
 ### 4.4 Single-Core Serialization of Non-Thread-Safe UI Allocators
 
 Recompiled titles often have UI loading workers (`UILoad`) and layout/font subsystems whose internal allocators or state transitions were implicitly serialized by Horizon OS scheduling on Switch, or assume non-reentrant access on one core.
@@ -394,7 +403,8 @@ void *slab_alloc_cache_strict(MEMHeapHandle exp, size_t size, size_t align) {
 ```
 
 **Additional slab hygiene rules:**
-- **Strict spill isolation:** Optional cache allocations (`alloc_strict`) and RT spill (`alloc_rt`) must **never** silently fall back into general MEM2 `dlmalloc` / newlib `_sbrk_r` when the slab is full; enforce explicit native-MEM2 headroom guards (≥ 82–84 MiB floor) instead.
+- **Strict spill isolation (`wiiu_mem2_dl_free_bytes()`):** Optional cache allocations (`alloc_strict`) and RT spill (`alloc_rt`) must **never** silently fall back into general MEM2 `dlmalloc` / newlib `_sbrk_r` when the slab is full. Gate any permitted raw `dlmalloc` fallback strictly on **`wiiu_mem2_dl_free_bytes()`** (which excludes dedicated `stg`/`gpu`/`movie` slabs so aggregate free-RAM numbers cannot mask `dlmalloc` starvation) alongside the native-MEM2 floor (≥ 82–84 MiB on ACNH-class layouts; `68–72 MiB` reserve on `856 MiB` `TXBC` hybrid titles).
+- **NSO prefix-hole host slabs & `VPOOL_SIZE` floor:** On retail `856 MiB` hybrid layouts, permanent host slabs placed inside reclaimed NSO prefix holes **must be excluded from `ptr_in_guest_arena()`** so GX2 never treats them as zero-copy guest arena memory, and the arena top must preserve at least a **`640 KiB` `VPOOL_SIZE` ASLR floor** (never `0`).
 - **UVD 256 MiB segment awareness:** Hardware H.264 decoding (`h264.rpl`) requires its decode buffer to stay within a single 256 MiB physical segment (`base >> 28`). Reserve `movie_slab` early during boot, gate generic fallback allocations until the H.264 reservation flag is cleared (e.g., post-movie shrink < 18 MiB or existing-save skip), and use a lock-free seqlock (`geom_seq`) for fast `slab_owns(ptr)` checks.
 
 ### 5.4 Zero-Copy Linear vs. Tiled Surfaces & Cache Coherence

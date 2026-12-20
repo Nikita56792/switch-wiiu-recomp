@@ -1,6 +1,6 @@
 # Translating Nintendo Switch NVN (Maxwell) to Wii U GX2 (Latte / R700)
 
-This guide is a production engineering reference distilled from `acnh-wiiu-recomp` for translating a modern Nintendo Switch **NVN** (NVIDIA Tegra X1 / Maxwell GM20B) graphics workload onto Nintendo Wii U **GX2** (AMD Latte / TeraScale 2 R700) running on a Big-Endian 3-core Espresso PowerPC 750CL CPU.
+This guide is a production engineering reference distilled from `acnh-wiiu-recomp` (**`Wave W.10.5-safe`**) and `totk-wiiu-recomp` (**Active WIP**) for translating a modern Nintendo Switch **NVN** (NVIDIA Tegra X1 / Maxwell GM20B) graphics workload onto Nintendo Wii U **GX2** (AMD Latte / TeraScale 2 R700) running on a Big-Endian 3-core Espresso PowerPC 750CL CPU.
 
 Every architectural choice, invariant, and workaround documented here reflects real hardware failures encountered and resolved on retail Wii U silicon and Cemu 2.6.
 
@@ -149,6 +149,14 @@ Loading a multi-megabyte shader archive monolithically into MEM2 wastes scarce c
   - At init, the directory table is streamed in `<= 64 KiB` chunks (`chunk_cap = 65536 / 160 = 409` entries per read) directly into the compact `s_pak_slots` metadata array—avoiding a ~1.28 MiB temporary file-read spike at startup.
   - Individual `.gsh` microcode blobs are demand-loaded on first draw match into the 64 KiB scratch buffer, parsed into aligned `GX2VertexShader` / `GX2PixelShader` objects, and evicted by LRU (`evict_pak_slot` / `gx2_shader_trim_to`) whenever MEM2 pressure demands headroom.
 
+### 2.5 `WUSH` 64 B Shader Stubs & `pctl` Control-Blob Collapse
+
+For massive Switch titles with tens of thousands of shader stages inside guest `BNSH`/`BAHS` archives, retaining raw Maxwell SASS bytecode—or even the 256-byte `WUSH`/`HSUW` stubs emitted by [`assets/strip_maxwell_ucode.py`](../assets/strip_maxwell_ucode.py)—consumes precious retail `856 MiB` MEM2.
+
+In `totk-wiiu-recomp`, offline shader compaction tightens these further:
+- **64-byte `WUSH`/`HSUW` stubs:** Replace raw Maxwell shader code with compact **64 B** hash stubs retaining just the `"WUSH"`/`"HSUW"` markers, 64-bit FNV code hash, and original constant-buffer offset/size fields (zero runtime Maxwell bytecode in RAM).
+- **WUSH-backed `pctl` collapse:** Deduplicate and collapse the ~2 KiB NVN control (`pctl`) blobs associated with WUSH-backed stages into a single shared dummy `pctl` per archive (referencing it via negative signed offsets inside `BAHS`, while preserving non-WUSH stages verbatim). Pair with offline **`Font.bfarc` CJK subsetting** to drop unused multi-megabyte glyph atlases from resident MEM2.
+
 ---
 
 ## 3. Cache Coherency & GPU Retirement on Real Latte vs Cemu
@@ -213,6 +221,7 @@ Calling the general allocator `wiiu_mem2_alloc()` inside a mid-draw lazy init pa
 **Production Contract**:
 - All mid-draw lazy pool allocations MUST call strictly non-reclaiming **`wiiu_mem2_movie_alloc(half_bytes, align)`** (allocates from `movie_slab` or raw default heap without ever invoking emergency reclaim callbacks).
 - On `NULL`, the lazy initializer frees any partial half-buffer (`h == 1` cleanup), leaks `0` bytes, and returns `false` so the caller wraps cleanly onto the existing primary tier ring.
+- **Retail `856 MiB` `dlmalloc` & prefix-hole safety:** Outside mid-draw paths, gate any optional raw `dlmalloc` texture/RT spill strictly on **`wiiu_mem2_dl_free_bytes()`** (excluding dedicated `stg`/`gpu`/`movie` slabs so aggregate free counts never mask default-heap starvation). Whenever permanent host slabs are placed in reclaimed NSO prefix holes, **exclude those exact ranges from `ptr_in_guest_arena()`** so GX2 eviction and deferred-free logic never misclassify host slab buffers as zero-copy guest arena memory.
 
 ---
 

@@ -1,6 +1,6 @@
 # Clean-Room Selective Decompilation & Multi-Tier HLE Verification
 
-This guide documents the reverse-engineering, selective clean-room High-Level Emulation (HLE), and multi-tier verification methodology proven across `acnh-wiiu-recomp` (porting a 64-bit AArch64 Nintendo Switch title to 32-bit big-endian PowerPC on retail Wii U hardware).
+This guide documents the reverse-engineering, selective clean-room High-Level Emulation (HLE), and multi-tier verification methodology proven across `acnh-wiiu-recomp` (**`Wave W.10.5-safe`**, 21 FPS outdoors / 26 FPS indoors on real Wii U) and `totk-wiiu-recomp` (**Active WIP** — 10/10 Espresso binary contracts & critical-path Hardware-Twin verification on live 3D `OpeningField / Beneath Hyrule Castle`).
 
 Static recompilation alone gets a complex commercial game booting; **selective clean-room decompilation backed by bit-exact differential verification, static binary contracts, host SMP sanitizers, and a calibrated hardware-twin** is what makes it run fast, deterministically, and safely on 1.243 GHz three-core Espresso hardware.
 
@@ -167,6 +167,8 @@ Because PowerPC 750CL (Espresso) and CafeOS RPL loaders have sharp architectural
 9. **`STAGED_TITLE`**: Checks hash parity between freshly built binaries (`build/acnh.rpx`, `acnh_hot_0.rpl`, etc.) and `build/title/code/`, and rejects stray host/test artifacts (`._*`, `.DS_Store`, `acnh_bot.txt`, `acnh_mem.cfg`, `acnh_gfx_*`, `acnh_prof.txt`).
 10. **`SOURCE_FRESHNESS`**: Fails if any `runtime/*.[ch]` or `specs/*.toml` file is newer than the built `acnh.rpx`, preventing accidental verification or deployment of stale binaries.
 
+> **Hybrid `TXBC` code-area gate (`cos.xml <= 40 MiB`):** On large-`.text` hybrid ports such as `totk-wiiu-recomp` (which stream cold `main`/`subsdk0`/`sdk` code via a 4 KiB `TXBC` VM), enforce `cos.xml max_codesize <= 40 MiB` alongside the 10/10 binary contracts above so Code Area growth never silently eats retail `856 MiB` MEM2 headroom.
+
 ### Tier-1: Host Unit Tests, 14-Language Heap Replay & SMP Sanitizers
 
 Once Tier-0 passes, Tier-1 validates functional correctness, worst-case memory behavior, and multi-threaded safety natively on the development host—where rich instrumentation runs at full speed.
@@ -253,6 +255,25 @@ Calibrated directly against paired Cemu and real retail Wii U telemetry runs:
 - **3-anchor phase-split recalibration (Wave W.6, W.7 & W.8.2):** Reduced residual error further to **`RMSE = 0.611 FPS`** (max absolute error `0.99 FPS`, and `+0.05 FPS` leave-one-wave-out generalization error predicting W.8.2 from W.6/W.7).
 
 Every automated Cemu run now gates on `twin_gates_ok`—catching real-hardware regressions automatically before an SD card is ever touched.
+
+#### Critical-Path Decomposition for Multi-Core Titles (`T_c1_main`, `T_cpu_crit`, `T_c0_replay`, `T_latte_gpu`)
+
+On titles with heavy cross-core worker fan-out (like *Tears of the Kingdom*), projecting `T_c1_main` alone **hides worker-thread critical-path bottlenecks** whenever Cemu runs uncapped below the frame-rate cap. Modern Hardware-Twin reports therefore separate four orthogonal components honestly alongside raw Cemu FPS:
+
+```text
+T_frame_bottleneck_ms = max(T_c1_main, T_cpu_crit, T_c0_replay, T_latte_gpu)
+```
+
+Example snapshot from **`totk-wiiu-recomp`** (*Tears of the Kingdom* v1.0.0 — live 3D `OpeningField / Beneath Hyrule Castle`, **1,312 draws/frame, 94 passes**, **Cemu ~2.9–3.3 FPS** after 4 KiB `TXBC` 338× page-miss fix):
+
+| Hardware-Twin Component | Projected Retail Time | What It Measures |
+| :--- | :---: | :--- |
+| **`T_c1_main`** | **`204.42 ms`** | Core 1 main thread active execution only (excludes kernel waits) |
+| **`T_c0_replay`** | **`160.88 ms`** | Core 0 GX2 owner thread command-buffer replay cost |
+| **`T_latte_gpu`** | **`43.44 ms`** | Projected Latte R700 GPU execution time |
+| **`T_cpu_crit`** | **`954.88 ms`** | Uncapped full CPU critical path including worker-thread fan-out (**true dominating bottleneck**) |
+
+Reporting all four metrics side-by-side prevents false optimism from single-core or Cemu-only FPS numbers and directs engineering effort strictly at the true bottleneck before deploying to retail hardware.
 
 ### Automated Isolated Cemu 2.6 Certification (`tools/packaging/test_cemu.py`)
 

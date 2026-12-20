@@ -2,16 +2,18 @@
 
 > **Target Audience:** Systems engineers porting 64-bit Nintendo Switch titles (`NSO` / Horizon OS / `NVN`) to Nintendo Wii U (`RPX` + `RPL` / Cafe OS / `GX2`) with `switch-wiiu-recomp`.
 >
-> Every pattern, invariant, and hardware limit documented here is distilled from production engineering on `acnh-wiiu-recomp` running on retail Wii U hardware (Aroma / WUP Installer GX2 / NUSspli) and Cemu.
+> Every pattern, invariant, and hardware limit documented here is distilled from production engineering on `acnh-wiiu-recomp` (**`Wave W.10.5-safe`**, 21 FPS outdoors / 26 FPS indoors on retail Wii U) and `totk-wiiu-recomp` (*Tears of the Kingdom* v1.0.0, **Active WIP** booting to live 3D `OpeningField / Beneath Hyrule Castle`).
 
 ---
 
 ## Table of Contents
 
 1. [Feasibility Assessment & Memory Budgeting](#1-feasibility-assessment--memory-budgeting)
+   - [1.5 Retail 856 MiB MEM2 Prefix-Hole Reclamation & VAMM Engineering](#15-retail-856-mib-mem2-prefix-hole-reclamation--vamm-engineering)
 2. [Extracting & Analyzing Switch NSO Binaries](#2-extracting--analyzing-switch-nso-binaries)
 3. [AArch64 -> C -> PowerPC32 Static Recompilation](#3-aarch64--c--powerpc32-static-recompilation)
 4. [Cafe OS Code-Area Partitioning & Relocation Stripping](#4-cafe-os-code-area-partitioning--relocation-stripping)
+   - [4.4 Hybrid AOT + 4 KiB TXBC Cold Bytecode VM (cos.xml <= 40 MiB)](#44-hybrid-aot--4-kib-txbc-cold-bytecode-vm-cosxml--40-mib)
 5. [Wiring Horizon OS Services & Game-Specific HLE Overrides](#5-wiring-horizon-os-services--game-specific-hle-overrides)
 6. [Console Packaging & Compliance](#6-console-packaging--compliance)
 7. [Production Verification Checklist](#7-production-verification-checklist)
@@ -95,6 +97,17 @@ Key production invariants from `acnh-wiiu-recomp`:
        malloc_usable_after_cache  >= 512 KiB                  [hard floor]
    ```
    Verify all 14 locales mathematically inside `gen_memory_budget.py --verify` on every build. A budget change that passes English (`USen`) but starves `JPja` or `CNzh` fails the build immediately.
+
+### 1.5 Retail `856 MiB` MEM2 Prefix-Hole Reclamation & VAMM Engineering
+
+Larger Switch titles (e.g., *Tears of the Kingdom* v1.0.0, `~44 MiB` `.text` plus heavy `subsdk0`/`sdk` modules and Virtual Address Memory Management / alias pools) cannot rely on pure-AOT multi-RPL layouts consuming `148–151 MiB` of `cos.xml` Code Area. On retail Wii U (`842–856 MiB` free MEM2 pre-arena under Aroma), six clean-room reclamation rules proven in `totk-wiiu-recomp` recover tens of megabytes of usable guest RAM without sacrificing stability:
+
+1. **Stream `subsdk0` and `sdk` `.text` via `TXBC`:** Instead of lifting and mapping full `subsdk0`/`sdk` code segments into permanent guest RAM and Cafe OS Code Area, stream cold segments on demand via the **4 KiB `TXBC` Cold Bytecode VM** (see [Section 4.4](#44-hybrid-aot--4-kib-txbc-cold-bytecode-vm-cosxml--40-mib)). This shrinks the fixed guest prefix dramatically and keeps `cos.xml` `max_codesize <= 40 MiB`.
+2. **Place Permanent Host Slabs in Reclaimed NSO Prefix Holes — Excluded from `ptr_in_guest_arena()`:** Reclaimed `.text` ranges inside the low fixed prefix remain part of the contiguous allocation even when unused by guest code. You can safely carve permanent host runtime slabs inside those holes, **provided every reclaimed range is strictly excluded from `ptr_in_guest_arena()`**. Otherwise, GX2 texture eviction, `gx2_textures.c` upload/teardown paths, and deferred-free handlers will misclassify permanent host slab allocations as zero-copy guest arena memory (leaking or corrupting surfaces).
+3. **Keep a `VPOOL_SIZE` `640 KiB` ASLR Floor (Never `0`):** When reclaiming space at the top of the guest arena for dynamic guest heap or VAMM alias pools, never shrink `VPOOL_SIZE` to `0`. Preserve at least a **`640 KiB` ASLR/shmem floor** so Horizon OS virtual-address/shared-memory allocations never collide with the heap ceiling.
+4. **Compact Shader Archives with `WUSH` 64 B Stubs:** Offline-stripped Maxwell microcode stubs can be compacted from 256 B (`assets/strip_maxwell_ucode.py`) down to **64-byte `WUSH`/`HSUW` stubs** carrying only the hash and original constant-buffer offset/size metadata, paired with WUSH-backed `pctl` control-blob collapse inside `BNSH`/`BAHS` archives.
+5. **`Font.bfarc` CJK Subsetting:** Subset unused multi-megabyte CJK glyph sets inside `Font.bfarc.zs` offline before packing WRFX v2, preserving required UI/system codepoints while trimming resident font memory on retail `856 MiB` MEM2.
+6. **Guard Raw `dlmalloc` Spills with `wiiu_mem2_dl_free_bytes()`:** Total free MEM2 metrics that sum dedicated `stg`, `gpu`, and `movie` slabs mask starvation in the general default `dlmalloc` heap. Gate every optional raw `dlmalloc` spill strictly on **`wiiu_mem2_dl_free_bytes()`** (excluding dedicated slabs) plus a safety floor (e.g., `4–8 MiB`) to prevent `dlmalloc` starvation and cascading OOM storms.
 
 ---
 
@@ -323,6 +336,23 @@ Run `tools/recomp/strip_rpl_none_relocs.py` as a post-link step on every `.rpl`/
    Then write the reduced `tempSize` after stripping `R_PPC_NONE` entries — cutting `OSDynLoad` peak scratch RAM by tens of megabytes and accelerating cold boot.
 5. **Recompute `SHT_RPL_CRCS` (`0x80000003`):** Update every section's `zlib.crc32(decompressed_bytes) & 0xFFFFFFFF` entry (leaving `SHT_RPL_CRCS`'s own slot `0`).
 
+### 4.4 Hybrid AOT + 4 KiB `TXBC` Cold Bytecode VM (`cos.xml <= 40 MiB`)
+
+For Switch titles whose `.text` reaches `~44 MiB` (far larger than *Animal Crossing: New Horizons*), lifting 100% of functions ahead-of-time into `.rpl` shards pushes `cos.xml` `max_codesize` past sustainable retail MEM2 budgets and blows out boot/decompression times.
+
+A **hybrid AOT + Cold Bytecode VM (`TXBC` v1)** solves both Code Area and I-cache residency simultaneously:
+
+- **Hot Tier (AOT `.rpx`/`.rpl`):** Only profiled hot functions and native C HLEs compile to native PowerPC machine code, keeping total **`cos.xml` `max_codesize <= 40 MiB`** (leaving far more of the `856 MiB` retail MEM2 pool for guest heap, VAMM alias pools, and GX2).
+- **Cold Tier (`TXBC` v1 Demand-Paged Archive):** Cold `main`, `subsdk0`, and `sdk` `.text` pages are packed offline into a WLZ4-compressed **`TXBC`** container streamed on demand through a compact, SMP-safe, pin-refcounted LRU page cache (`<= 8 MiB` on Wii U with adaptive step-down, `0 MiB` Cafe OS Code Area, zero `OSDynLoad`, zero `ICInvalidateRange`). The VM reuses the toolkit's existing `simd_ops.c` and `cpu_atomics.c` helpers for full ARMv8.0/LSE/NEON/Crypto semantics.
+- **Why Page Size (`32 KiB → 4 KiB`) Is a Game-Changer:** On `totk-wiiu-recomp` (*Tears of the Kingdom* v1.0.0, live 3D `OpeningField / Beneath Hyrule Castle`), large `32 KiB` cold pages caused severe thrashing and working-set bloat inside the bounded LRU cache. Shrinking `TXBC` page granularity from **`32 KiB` to `4 KiB`** (`BC_PAGE_SHIFT = 12`) eliminated **99.7% of page misses**:
+
+| `TXBC` Page Size | Cold Page Misses / Frame | Miss Reduction | Core-1 Cold VM Impact |
+| :--- | :---: | :---: | :--- |
+| `32 KiB` pages | `527 miss/f` | baseline | Heavy WLZ4 decompression & LRU thrashing |
+| **`4 KiB` pages** | **`1.56 miss/f`** | **`-99.7%` (`338×` drop)** | **`~6×` Core-1 speedup**; ~3.9× smaller resident cold working set |
+
+> **Design rule:** Any cold bytecode VM operating under a `<= 8 MiB` console cache budget must default to **`4 KiB` pages** (matching OS virtual-page locality rather than bulk compression block sizes) and verify `main`/`subsdk0`/`sdk` `LDR (literal)` constants at lift time.
+
 ---
 
 ## 5. Wiring Horizon OS Services & Game-Specific HLE Overrides
@@ -360,7 +390,7 @@ Horizon OS services communicate via CMIF IPC buffers (`a`/`b`/`c`/`x` descriptor
 | Horizon OS Service | Cafe OS / WUT Backend | Critical Production Implementation Notes |
 | :--- | :--- | :--- |
 | **`nn::fs`** | `coreinit/filesystem.h` (`FSClient`, `FSReadFileWithPos`) + SD/MLC save path | Route RomFS reads through the **WRFX v2** `.pak` virtual filesystem (64-byte aligned DMA buffers). Route SaveData to Wii U common/account save storage (`meta.xml` `common_save_size`). |
-| **`nn::audio`** (`audren:u`, `audout:u`) | `sndcore2` (AX DSP 48 kHz, TV + GamePad DRC) | Run audio mixing/decoding on **Core 2 (`WIIU_CORE_IO`)**. Decode PCM16, FP32, and 4-bit DSP/IMA-ADPCM; omit heavy software I3DL2 reverb on Espresso. **Hardware pitfall:** AX DMA buffers must be 32-byte aligned, flushed via `DCFlushRange()`, and **never cross a 512 MiB physical bank boundary**. |
+| **`nn::audio`** (`audren:u`, `audout:u`) | `sndcore2` (AX DSP 48 kHz, TV + GamePad DRC) | Run audio mixing/decoding on **Core 2 (`WIIU_CORE_IO`)**. Decode PCM16, FP32, and 4-bit DSP/IMA-ADPCM; omit heavy software I3DL2 reverb on Espresso. **Hardware pitfall:** AX DMA buffers must be 32-byte aligned, flushed via `DCFlushRange()`, and **never cross a 512 MiB physical bank boundary**. **ACNH `Wave W.10.5-safe` fixes:** keep `SoundUpdate` synchronized with pre-calc audio command submission (`preCalc` sync) and reset voice state cleanly on stop→play transitions inside `audren` (`voice_apply_stop`) to avoid silent or stuck voices. |
 | **`nn::hid`** | `vpad` (Wii U GamePad) + `padscore` (Pro / Classic Controller) | Map GamePad touchscreen (`VPADTouchData`) to Horizon touch states, analog sticks + ZL/ZR/L3/R3 cleanly, and expose `ext_dev_urcc = 1` / `ext_dev_classic = 1` in `meta.xml`. |
 | **`nn::vi`** | `gx2` (`GX2SwapScanBuffers`, `GX2WaitForVsync`) | Keep Core 1 as the sole GX2 command-queue owner (`g_gx2_in_rpc` / Core 1 command pump) to prevent Cafe OS GX2 thread-affinity deadlocks and race conditions. |
 | **`nn::nfc`** (`nfp:user`) | `nn_nfp.rpl` (GamePad NFC / amiibo) | **Defer `OSDynLoad_Acquire("nn_nfp.rpl")` and `nn::nfp::Initialize()`** until the first `StartDetection()` call in foreground (zero boot overhead, graceful fallback if unavailable). Convert BE Wii U structs <-> LE CMIF structs; release NFC cleanly on ProcUI background transitions; never signal guest events while holding the NFC mutex. |
@@ -486,6 +516,8 @@ Run every gate below before deploying a build to retail Wii U hardware:
 | **Vtable / Indirect Coverage** | `python3 tools/verify_vtable_coverage.py` | Late-game `BLR` dispatch crashes, unsorted tables, stale staged `.rpl`s. |
 | **RPL `.text` & L2 Bounds** | `rpl_pack.py --max-text-mib 24` + `.text.hot <= 1.35 MiB` | PPC32 branch-range link failures and Core 1 2 MiB L2 cache thrashing. |
 | **Relocation Stripping** | `python3 tools/recomp/strip_rpl_none_relocs.py` | ~64 MiB `OSDynLoad` temp-RAM waste and slow cold boots. |
+| **Hybrid `TXBC` & `cos.xml <= 40 MiB`** | `4 KiB` `TXBC` page config + `max_codesize <= 40 MiB` (for `~44 MiB+` `.text` titles) | Cold-VM LRU thrashing (`527 → 1.56 miss/f` fix) and retail `856 MiB` MEM2 Code Area exhaustion. |
+| **Prefix-Hole, VPool & `dlmalloc` Guards** | Exclude NSO prefix-hole host slabs from `ptr_in_guest_arena()`; `VPOOL_SIZE >= 640 KiB`; gate spills on `wiiu_mem2_dl_free_bytes()` | Misclassified GX2 host-slab frees, ASLR/shmem collisions, and raw `dlmalloc` starvation OOM storms. |
 | **0-ULP HLE Parity** | Host unit test suite + `-ffp-contract=off` | Physics/audio/animation drift between Switch AArch64 and Wii U PPC32. |
 | **Error `157-9999` & FAT32** | `staged_files <= 256`, `00000000.app <= 32 KiB`, `max(.app) < 4 GiB` | WUP Installer rejection and FAT32 SD copy failures. |
 | **Full Crypto Verification** | `python3 tools/packaging/pack_console.py` (AES-CBC + TMD + H0–H3 + FST) | Corrupt title installs, wrong Common Key, or truncated content blocks. |

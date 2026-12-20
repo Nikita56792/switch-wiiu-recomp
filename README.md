@@ -5,15 +5,32 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Target: Nintendo Wii U](https://img.shields.io/badge/Target-Nintendo%20Wii%20U%20(Cafe%20OS)-009AC7.svg)](#hardware-architecture-and-why-static-recompilation-works)
 [![Source: Nintendo Switch](https://img.shields.io/badge/Source-Nintendo%20Switch%20(Horizon%20OS)-E60012.svg)](#hardware-architecture-and-why-static-recompilation-works)
-[![Showcase: acnh-wiiu-recomp](https://img.shields.io/badge/Reference%20Port-acnh--wiiu--recomp-2EA44F.svg)](https://github.com/Nikita56792/acnh-wiiu-recomp)
+[![Showcase: acnh-wiiu-recomp](https://img.shields.io/badge/Reference%20Port-acnh--wiiu--recomp%20(W.10.5--safe)-2EA44F.svg)](https://github.com/Nikita56792/acnh-wiiu-recomp)
+[![WIP Port: totk-wiiu-recomp](https://img.shields.io/badge/Active%20WIP-totk--wiiu--recomp-orange.svg)](#showcase--port-status)
 
 ---
 
 ## Overview
 
-`switch-wiiu-recomp` is a reusable, end-to-end engineering stack for porting retail Nintendo Switch software to native Nintendo Wii U executables (`.rpx` / `.rpl` / WUP). Rather than attempting real-time dynamic binary translation on 2012 PowerPC hardware, the toolkit lifts 64-bit AArch64 `.nso` binaries statically to portable C, compiles them with devkitPPC into native 32-bit PowerPC Espresso machine code, lowers Horizon OS and NVN calls onto Cafe OS and Latte GX2, bakes Maxwell shaders and Switch assets offline, and validates every layer against calibrated hardware twins and sanitizers before deployment.
+`switch-wiiu-recomp` is a reusable, end-to-end engineering stack for porting retail Nintendo Switch software to native Nintendo Wii U executables (`.rpx` / `.rpl` / WUP). Rather than attempting real-time dynamic binary translation on 2012 PowerPC hardware, the toolkit lifts 64-bit AArch64 `.nso` binaries statically to portable C (optionally paired with a **4 KiB `TXBC` cold bytecode VM** for huge `~44 MiB` `.text` titles), compiles hot paths with devkitPPC into native 32-bit PowerPC Espresso machine code, lowers Horizon OS and NVN calls onto Cafe OS and Latte GX2, bakes Maxwell shaders and Switch assets offline, and validates every layer against calibrated Hardware-Twins, binary contracts, and sanitizers before deployment.
 
-This toolkit was extracted from—and proven in production by—[`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp), a full playable port of *Animal Crossing: New Horizons* running on real retail Nintendo Wii U hardware. Its modular split between reusable toolchain/runtime (`switch-wiiu-recomp`) and game-specific showcase repository (`acnh-wiiu-recomp`) follows the same separation of concerns used by the `gd2cpp-wiiu` / `cafe-gd-runtime` / `buckshot-roulette-wiiu` architecture.
+This toolkit was extracted from—and is continuously proven across—[`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) (*Animal Crossing: New Horizons*, **`Wave W.10.5-safe`** playable on real retail Wii U hardware) and **`Nikita56792/totk-wiiu-recomp`** (*The Legend of Zelda: Tears of the Kingdom* v1.0.0, **Active WIP** booting to live 3D `OpeningField / Beneath Hyrule Castle`). Its modular split between reusable toolchain/runtime (`switch-wiiu-recomp`) and game-specific repositories follows the same separation of concerns used by the `gd2cpp-wiiu` / `cafe-gd-runtime` / `buckshot-roulette-wiiu` architecture.
+
+> **BYOA Only — Zero WUP/WUHB Downloads:** This repository and its companion builders contain clean-room source code and documentation only. End users supply their own legally dumped Switch game files; no prebuilt WUP/WUHB game packages, ROMs, `.bc`, `.zs`, `.rpx`, `.rpl`, or keys are distributed.
+
+## Showcase & Port Status
+
+| Port Repository | Target Title | Status & Milestone | Key Verified Metrics | Distribution (BYOA Only) |
+| :--- | :--- | :--- | :--- | :--- |
+| [`Nikita56792/acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) | *Animal Crossing: New Horizons* (Switch v1.0.0) | **Playable — `Wave W.10.5-safe`** | **21 FPS** outdoors / **26 FPS** indoors on real retail Wii U; fixed `SoundUpdate` preCalc sync & `audren` `voice_apply_stop` stop→play reset; 7,459 audited shaders | Source + BYOA builders via [`parhelio-builders`](https://github.com/Nikita56792/parhelio-builders) & [`parhelio-launcher`](https://github.com/Nikita56792/parhelio-launcher) (zero WUP/WUHB links) |
+| `Nikita56792/totk-wiiu-recomp` *(publication pending)* | *The Legend of Zelda: Tears of the Kingdom* (Switch v1.0.0) | **Active WIP** | Boots to live 3D `OpeningField / Beneath Hyrule Castle` (**1,312 draws/f, 94 passes**); **4 KiB `TXBC`** **338×** page-miss drop (`527 → 1.56 miss/f`, **6×** Core-1 speedup); Hardware Twin: `T_c1_main = 204.42 ms` / `T_c0_replay = 160.88 ms` / `T_latte_gpu = 43.44 ms` / `T_cpu_crit = 954.88 ms`; Cemu **~2.9–3.3 FPS**; retail `856 MiB` reclamation & visual fixes in active progress | Clean-room source only (BYOA, zero WUP/WUHB links) |
+
+### Recent Clean-Room Engineering Breakthroughs (TotK & ACNH)
+
+- **4 KiB `TXBC` Cold Bytecode VM:** Switching cold demand-paged WLZ4 bytecode pages from `32 KiB → 4 KiB` eliminated **99.7%** of page misses (`527 → 1.56 miss/f`, **338× drop**) and delivered a **~6× Core-1 speedup** on large `~44 MiB` `.text` Switch titles while keeping `cos.xml` `max_codesize <= 40 MiB`.
+- **Cafe OS Fixed-Priority Spinlock Starvation Avoidance:** Never spin calling bare `OSYieldThread()` (which only rotates same-priority threads on Cafe OS). Escalate user-space spinlocks to **100–250 µs sleeps** and honor `SVC 0x0B` (`SleepThread(0)`) yield semantics so lower-priority lock owners never starve.
+- **Retail `856 MiB` MEM2 Prefix-Hole Reclamation & VAMM Engineering:** Stream `subsdk0`/`sdk` `.text` via `TXBC`, place permanent host slabs in reclaimed NSO prefix holes (strictly excluded from `ptr_in_guest_arena()`), keep a **`VPOOL_SIZE` `640 KiB` ASLR floor** (never `0`), compact shader metadata with **`WUSH` 64 B stubs**, subset **`Font.bfarc` CJK** atlases, and guard `dlmalloc` spills via **`wiiu_mem2_dl_free_bytes()`**.
+- **Hardware-Twin Critical-Path Decomposition & 10/10 Espresso Binary Contracts:** Report `T_c1_main`, `T_cpu_crit`, `T_c0_replay`, and `T_latte_gpu` independently alongside Cemu FPS so worker-thread bottlenecks stay visible; enforce all 10 PowerPC/Cafe OS binary invariants (`lwarx`/`stwcx.` `rA == 0`, `addi r0, r0`, zero `eieio`/`dcbt`/`dcbtst`/`dcbi`, `-ffp-contract=off`, zero ELF TLS, `cos.xml <= 40 MiB`).
 
 ```mermaid
 flowchart LR
@@ -127,10 +144,10 @@ Bringing a new Nintendo Switch title to real Wii U hardware follows a repeatable
 
 | Guide | Focus |
 | :--- | :--- |
-| [`docs/SWITCH_TO_WIIU_GUIDE.md`](docs/SWITCH_TO_WIIU_GUIDE.md) | End-to-end porting handbook: NSO lifting, multi-RPL partitioning, MEM1/MEM2/Foreground Bucket budgeting, offline asset/shader pipelines, and console packaging. |
-| [`docs/ESPRESSO_POWERPC_OPTIMIZATION.md`](docs/ESPRESSO_POWERPC_OPTIMIZATION.md) | Espresso 750CL microarchitecture tuning: Paired-Singles SIMD intrinsics, Core 1 2 MiB L2 pinning, cache-line discipline, lock-free atomics, and selective C HLE patterns. |
-| [`docs/NVN_TO_LATTE_GX2.md`](docs/NVN_TO_LATTE_GX2.md) | NVN → Latte GX2 translation architecture: command-buffer replay, Latte strict validator rules, Maxwell→R600 shader lowering, 8-step 3D-only DRS, Luma-FXAA 3.11, and Direct HW Scanout. |
-| [`docs/DECOMPILATION_AND_HLE_VERIFICATION.md`](docs/DECOMPILATION_AND_HLE_VERIFICATION.md) | Verification discipline: calibrated Wii U Hardware-Twin modeling (`RMSE = 0.805 FPS`), binary ABI & 100% vtable coverage audits, WUT-mock TSan/ASan/UBSan testing, and Cemu/WUP automation. |
+| [`docs/SWITCH_TO_WIIU_GUIDE.md`](docs/SWITCH_TO_WIIU_GUIDE.md) | End-to-end porting handbook: NSO lifting, multi-RPL partitioning, **4 KiB `TXBC` cold VM (`cos.xml <= 40 MiB`)**, **retail `856 MiB` prefix-hole reclamation & VAMM engineering**, offline asset/shader pipelines (`WUSH` 64 B, `Font.bfarc` CJK subsetting), and console packaging. |
+| [`docs/ESPRESSO_POWERPC_OPTIMIZATION.md`](docs/ESPRESSO_POWERPC_OPTIMIZATION.md) | Espresso 750CL microarchitecture tuning: Paired-Singles SIMD intrinsics, Core 1 2 MiB L2 pinning, cache-line discipline, lock-free atomics, **Cafe OS spinlock starvation avoidance (100–250 µs sleep & `SVC 0x0B`)**, and `wiiu_mem2_dl_free_bytes()` memory guards. |
+| [`docs/NVN_TO_LATTE_GX2.md`](docs/NVN_TO_LATTE_GX2.md) | NVN → Latte GX2 translation architecture: command-buffer replay, Latte strict validator rules, Maxwell→R600 shader lowering (**`WUSH` 64 B stubs** & `pctl` collapse), `ptr_in_guest_arena()` prefix-hole exclusion, 8-step 3D-only DRS, Luma-FXAA 3.11, and Direct HW Scanout. |
+| [`docs/DECOMPILATION_AND_HLE_VERIFICATION.md`](docs/DECOMPILATION_AND_HLE_VERIFICATION.md) | Verification discipline: calibrated Wii U Hardware-Twin modeling (**`RMSE = 0.805 FPS`** initial / **`0.611 FPS`** 3-wave + **4-component critical-path split `T_c1_main`/`T_cpu_crit`/`T_c0_replay`/`T_latte_gpu`**), **10/10 Espresso binary ABI contracts**, 100% vtable coverage audits, WUT-mock TSan/ASan/UBSan testing, and Cemu/WUP automation. |
 
 ---
 
@@ -138,8 +155,8 @@ Bringing a new Nintendo Switch title to real Wii U hardware follows a repeatable
 
 - **Website:** [parhelio.ru](https://parhelio.ru) (RU/CIS) · [global.parhelio.ru](https://global.parhelio.ru) (Global)
 - **Documentation:** [Wii U Porting Methodologies (RU)](https://parhelio.ru/docs/wiiu/porting-methodologies/) · [EN](https://parhelio.ru/docs/en/wiiu/porting-methodologies/) · [Wii U Hardware Architecture (RU)](https://parhelio.ru/docs/wiiu/hardware-architecture/) · [EN](https://parhelio.ru/docs/en/wiiu/hardware-architecture/)
-- **Reference Port:** [`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp)
-- **Parhelio Launcher:** [parhelio.ru/#launcher](https://parhelio.ru/#launcher)
+- **Reference Ports:** [`acnh-wiiu-recomp`](https://github.com/Nikita56792/acnh-wiiu-recomp) (`Wave W.10.5-safe`, playable) · `totk-wiiu-recomp` (Active WIP, publication pending)
+- **BYOA Builders & Launcher:** [`parhelio-builders`](https://github.com/Nikita56792/parhelio-builders) · [`parhelio-launcher`](https://github.com/Nikita56792/parhelio-launcher) · [parhelio.ru/#launcher](https://parhelio.ru/#launcher)
 - **Support / Donate:** [Boosty](https://boosty.to/parhelios/donate) · [ЮMoney](https://yoomoney.ru/to/4100119696403242)
 - **Contact:** [help@parhelio.ru](mailto:help@parhelio.ru)
 
@@ -151,9 +168,9 @@ Independent project, not affiliated with Nintendo or original rights holders.
 
 `switch-wiiu-recomp` is a **100% clean-room** software project.
 
-- This repository contains **zero** Nintendo ROMs, game binaries, shaders, textures, audio files, console firmware, cryptographic keys (`prod.keys`, title keys, common keys), or proprietary SDK binaries.
-- All recompilation, shader transpilation, asset conversion, and WUP packaging pipelines operate strictly on files legally dumped by the end user from hardware and software they own.
-- *Nintendo Switch*, *Nintendo Wii U*, and *Animal Crossing: New Horizons* are trademarks of Nintendo Co., Ltd. This project is an independent technical preservation and systems-engineering effort and is not affiliated with, endorsed by, or sponsored by Nintendo.
+- This repository contains **zero** Nintendo ROMs, game binaries, `.bc`/`.zs`/`.rpx`/`.rpl` artifacts, shaders, textures, audio files, console firmware, cryptographic keys (`prod.keys`, title keys, common keys), proprietary SDK binaries, or **WUP/WUHB download links**.
+- All recompilation, shader transpilation, asset conversion, and WUP packaging pipelines operate strictly on files legally dumped by the end user from hardware and software they own (**BYOA — Bring Your Own Assets**).
+- *Nintendo Switch*, *Nintendo Wii U*, *Animal Crossing: New Horizons*, and *The Legend of Zelda: Tears of the Kingdom* are trademarks of Nintendo Co., Ltd. This project is an independent technical preservation and systems-engineering effort and is not affiliated with, endorsed by, or sponsored by Nintendo.
 
 ## License
 
