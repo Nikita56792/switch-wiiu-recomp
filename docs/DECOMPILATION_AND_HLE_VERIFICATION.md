@@ -1,6 +1,6 @@
 # Clean-Room Selective Decompilation & Multi-Tier HLE Verification
 
-This guide documents the reverse-engineering, selective clean-room High-Level Emulation (HLE), and multi-tier verification methodology proven across `acnh-wiiu-recomp` (**`Wave W.10.5-safe`**, 21 FPS outdoors / 26 FPS indoors on real Wii U) and `totk-wiiu-recomp` (**Active WIP** — 10/10 Espresso binary contracts & critical-path Hardware-Twin verification on live 3D `OpeningField / Beneath Hyrule Castle`).
+This guide documents the reverse-engineering, selective clean-room High-Level Emulation (HLE), and multi-tier verification methodology proven across `acnh-wiiu-recomp` (**`Wave W.10.5-safe`**, 21 FPS outdoors / 26 FPS indoors on real Wii U) and `totk-wiiu-recomp` (**Active WIP — Retail `856 MiB` `10/10` Twin Gates PASS** across `deep_walk` & `pause_map`, 10/10 Espresso binary contracts, 22,430/22,430 audited 3D shaders, and 4-component Hardware-Twin critical-path verification).
 
 Static recompilation alone gets a complex commercial game booting; **selective clean-room decompilation backed by bit-exact differential verification, static binary contracts, host SMP sanitizers, and a calibrated hardware-twin** is what makes it run fast, deterministically, and safely on 1.243 GHz three-core Espresso hardware.
 
@@ -167,7 +167,7 @@ Because PowerPC 750CL (Espresso) and CafeOS RPL loaders have sharp architectural
 9. **`STAGED_TITLE`**: Checks hash parity between freshly built binaries (`build/acnh.rpx`, `acnh_hot_0.rpl`, etc.) and `build/title/code/`, and rejects stray host/test artifacts (`._*`, `.DS_Store`, `acnh_bot.txt`, `acnh_mem.cfg`, `acnh_gfx_*`, `acnh_prof.txt`).
 10. **`SOURCE_FRESHNESS`**: Fails if any `runtime/*.[ch]` or `specs/*.toml` file is newer than the built `acnh.rpx`, preventing accidental verification or deployment of stale binaries.
 
-> **Hybrid `TXBC` code-area gate (`cos.xml <= 40 MiB`):** On large-`.text` hybrid ports such as `totk-wiiu-recomp` (which stream cold `main`/`subsdk0`/`sdk` code via a 4 KiB `TXBC` VM), enforce `cos.xml max_codesize <= 40 MiB` alongside the 10/10 binary contracts above so Code Area growth never silently eats retail `856 MiB` MEM2 headroom.
+> **Hybrid `TXBC` code-area gate (`--max-codesize-mib`):** On large-`.text` hybrid ports such as `totk-wiiu-recomp` (which stream cold `main`/`subsdk0`/`sdk` code via a **16 KiB chunked 4 KiB `TXBC` VM** alongside **5 Hot-AOT RPLs = `6,113` fns in `27.834 / 36.00 MiB` `cos.xml`**), enforce `verify_binary_contracts.py --max-codesize-mib 40` alongside the 10/10 binary contracts above so Code Area growth never silently eats retail `856 MiB` MEM2 headroom.
 
 ### Tier-1: Host Unit Tests, 14-Language Heap Replay & SMP Sanitizers
 
@@ -264,14 +264,14 @@ On titles with heavy cross-core worker fan-out (like *Tears of the Kingdom*), pr
 T_frame_bottleneck_ms = max(T_c1_main, T_cpu_crit, T_c0_replay, T_latte_gpu)
 ```
 
-Example snapshot from **`totk-wiiu-recomp`** (*Tears of the Kingdom* v1.0.0 — live 3D `OpeningField / Beneath Hyrule Castle`, **1,312 draws/frame, 94 passes**, **Cemu ~2.9–3.3 FPS** after 4 KiB `TXBC` 338× page-miss fix):
+Example snapshot from **`totk-wiiu-recomp`** (*Tears of the Kingdom* v1.0.0 — **Retail `856 MiB` (`--retail-856m-frag`) `10/10` Twin Gates PASS** across both `deep_walk` and `pause_map` with `0` TEX OOM, `0` `fb-tex`, `0` `upload incomplete`, `0` gameplay OOM; **22,430 / 22,430 audited 3D shaders**, **5 Hot-AOT RPLs = `6,113` fns**, **16 KiB chunked 4 KiB `TXBC` VM**; live Cemu Retail `856 MiB`: **`5.00–5.10 FPS`** sustained 3D, `5.62 FPS` peak, `444–566` draws/f, `17.7 FPS` Title Screen, **`30.0 FPS` Pause Menu**):
 
-| Hardware-Twin Component | Projected Retail Time | What It Measures |
+| Hardware-Twin Component | Projected Retail Time | Implied Ceiling / Role |
 | :--- | :---: | :--- |
-| **`T_c1_main`** | **`204.42 ms`** | Core 1 main thread active execution only (excludes kernel waits) |
-| **`T_c0_replay`** | **`160.88 ms`** | Core 0 GX2 owner thread command-buffer replay cost |
-| **`T_latte_gpu`** | **`43.44 ms`** | Projected Latte R700 GPU execution time |
-| **`T_cpu_crit`** | **`954.88 ms`** | Uncapped full CPU critical path including worker-thread fan-out (**true dominating bottleneck**) |
+| **`T_c1_main`** | **`172.7–223.3 ms`** | Core 1 main thread active execution only (excludes kernel waits) |
+| **`T_c0_replay`** | **`97.7–103.3 ms`** | Core 0 GX2 owner thread command-buffer replay (~`10 FPS` ceiling) |
+| **`T_latte_gpu`** | **`38.2–38.7 ms`** | Projected Latte R700 GPU execution time (~`26 FPS` ceiling) |
+| **`T_cpu_crit`** | **`603.0–667.0 ms`** | Uncapped full CPU critical path including worker-thread fan-out (~**`1.50–1.66 FPS`** projected real hardware — **primary remaining CPU optimization target**) |
 
 Reporting all four metrics side-by-side prevents false optimism from single-core or Cemu-only FPS numbers and directs engineering effort strictly at the true bottleneck before deploying to retail hardware.
 

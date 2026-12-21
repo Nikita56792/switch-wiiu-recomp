@@ -11,6 +11,33 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+_WORKER_CB1: dict[str, bytes] = {}
+
+
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        if path.exists():
+            _retry_win_io(path.unlink)
+    except OSError:
+        pass
+
+
+def _init_worker(cb1_path_str: str) -> None:
+    global _WORKER_CB1
+    _WORKER_CB1 = load_wcb1(Path(cb1_path_str)) if cb1_path_str else {}
 
 try:
     import lz4.block as _lz4_block
@@ -24,7 +51,7 @@ except ImportError:
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from extract_and_audit import parse_variants
+from extract_and_audit import ZsDicDecompressor, parse_variants
 from r600_audit import audit_and_patch_gsh
 
 REPO_ROOT = SCRIPT_DIR.parent
@@ -236,7 +263,7 @@ float _latte_sqrt(float x) { return sqrt(max(x, 0.0)); }
 float _latte_inversesqrt(float x) { return (x > 1e-12) ? inversesqrt(x) : 0.0; }
 float _latte_rcp(float x) { return (abs(x) > 1e-12f) ? (1.0f / x) : 0.0f; }
 float _latte_rcp_pos(float x) { return 1.0f / max(x, 1.17549435e-38); }
-float _latte_sanitize_c0(float x) { return isnan(x) ? 0.0f : clamp(x, -65000.0f, 65000.0f); }
+float _latte_sanitize_c0(float x) { return (x == x) ? clamp(x, -65000.0, 65000.0) : 0.0; }
 float _latte_exp2(float x) { return exp2(clamp(x, -126.0, 126.0)); }
 float _latte_ceil(float x) { return -floor(-x); }
 int _latte_tex_levels(ivec3 s) { uint m = uint(max(s.x, max(s.y, 1))); return int(32u - _latte_clz(m)); }
@@ -267,7 +294,13 @@ uint _u64_shl_hi(uvec2 v, uint s) {
 
 def lower_int64_line(line: str) -> str:
     """Lower translate.c's 4 exact uint64_t/int64_t codegen idioms into 32-bit uvec2 GLSL."""
-    if "uint64_t" not in line and "int64_t" not in line and "ul)" not in line and "ul;" not in line:
+    if (
+        "uint64_t" not in line
+        and "int64_t" not in line
+        and "ul)" not in line
+        and "ul;" not in line
+        and "ga >> 2" not in line
+    ):
         return line
 
     # Pattern 1: IADD/IADD3 carry sum:
@@ -490,7 +523,8 @@ def flatten_forward_dag_switch(src: str) -> str:
     def _emit_case_body(cur_pc: int, next_pc: int | None, clines: list[str], is_self_loop: bool) -> list[str] | None:
         out = []
         if is_self_loop and not has_backward:
-            out.append(f"  for (uint _sl = 0u; _sl < 128u && pc == {cur_pc}u; _sl++) {{")
+            # Runtime-opaque signed loop bound prevents CafeGLSL 128x unrolling (stack=33) and OP2 PRED_SETGT_UINT.
+            out.append(f"  for (int _sl = 0; _sl < ((pc == 0xFFFFFFFEu) ? 0 : 128) && pc == {cur_pc}u; _sl++) {{")
             out.append("    bool _cont = false;")
         else:
             out.append(f"  if (pc == {cur_pc}u) {{")
@@ -641,6 +675,112 @@ def flatten_forward_dag_switch(src: str) -> str:
         prefix,
     )
     return prefix + "\n".join(flat_lines) + suffix
+
+
+def scalarize_cf_stacks(src: str) -> str:
+    """Replace Maxwell CF stack arrays (`ssy`, `pbk`, `pcnt`) with branchless uvec4 shift registers.
+
+    Eliminates R600 ALU `dst_rel == 1` (`MOVA_INT` + relative GPR writes) emitted for `ssy[ssy_n++]`,
+    which triggers a Cemu 2.6 LatteDecompiler GLSL crash (`Ri[128]` vs `R1i`/`R2i`) whenever combined
+    with `TEX_GET_TEXTURE_RESINFO` (op=4) or `TEX_SET_CUBEMAP_INDEX` (op=14), while also reducing
+    GPR footprint by packing 4 stack entries per uvec4 register and dropping unused stack arrays.
+    """
+    if "ssy[" not in src and "pbk[" not in src and "pcnt[" not in src:
+        return src
+
+    out = src
+    for name in ("ssy", "pbk", "pcnt"):
+        decl_re = re.compile(rf"[ \t]*\buint\s+{name}\[(8|16)\];\s*uint\s+{name}_n\s*=\s*0u?;")
+        m_decl = decl_re.search(out)
+        if not m_decl:
+            continue
+        cap = int(m_decl.group(1))
+        body_no_decl = out[: m_decl.start()] + out[m_decl.end() :]
+
+        push_re = re.compile(
+            rf"(?:if\s*\(\s*{name}_n\s*<\s*\d+u?\s*\)\s*)?\b{name}\[\s*{name}_n\+\+\s*\]\s*=\s*([^;]+);"
+        )
+        pop_guard_re = re.compile(
+            rf"\bpc\s*=\s*\(\s*{name}_n\s*>\s*0u?\s*\)\s*\?\s*{name}\[\s*--{name}_n\s*\]\s*:\s*0x[fF]{{8}}u?;"
+        )
+        pop_raw_re = re.compile(rf"\bpc\s*=\s*{name}\[\s*--{name}_n\s*\];")
+        peek_guard_re = re.compile(
+            rf"\bpc\s*=\s*\(\s*{name}_n\s*>\s*0u?\s*\)\s*\?\s*{name}\[\s*{name}_n\s*-\s*1u?\s*\]\s*:\s*0x[fF]{{8}}u?;"
+        )
+        peek_raw_re = re.compile(rf"\bpc\s*=\s*{name}\[\s*{name}_n\s*-\s*1u?\s*\];")
+
+        n_push = len(push_re.findall(body_no_decl))
+        n_pop = len(pop_guard_re.findall(body_no_decl)) + len(pop_raw_re.findall(body_no_decl))
+        n_peek = len(peek_guard_re.findall(body_no_decl)) + len(peek_raw_re.findall(body_no_decl))
+
+        leftover_re = re.compile(rf"\b(?:{name}|{name}_n)\b")
+        if n_push == 0 and n_pop == 0 and n_peek == 0:
+            if not leftover_re.search(body_no_decl):
+                out = body_no_decl
+            continue
+
+        depth = 16 if (cap == 16 and n_push > 8) else 8
+        if depth == 8:
+            decl_repl = (
+                f" uvec4 _{name}0 = uvec4(0xFFFFFFFFu), _{name}1 = uvec4(0xFFFFFFFFu);"
+            )
+
+            def _push_repl(m: re.Match, _n: str = name) -> str:
+                val = m.group(1).strip()
+                return (
+                    f"{{ _{_n}1 = uvec4(_{_n}0.w, _{_n}1.xyz); "
+                    f"_{_n}0 = uvec4({val}, _{_n}0.xyz); }}"
+                )
+
+            pop_repl = (
+                f"{{ pc = _{name}0.x; "
+                f"_{name}0 = uvec4(_{name}0.yzw, _{name}1.x); "
+                f"_{name}1 = uvec4(_{name}1.yzw, 0xFFFFFFFFu); }}"
+            )
+        else:
+            decl_repl = (
+                f" uvec4 _{name}0 = uvec4(0xFFFFFFFFu), _{name}1 = uvec4(0xFFFFFFFFu), "
+                f"_{name}2 = uvec4(0xFFFFFFFFu), _{name}3 = uvec4(0xFFFFFFFFu);"
+            )
+
+            def _push_repl(m: re.Match, _n: str = name) -> str:
+                val = m.group(1).strip()
+                return (
+                    f"{{ _{_n}3 = uvec4(_{_n}2.w, _{_n}3.xyz); "
+                    f"_{_n}2 = uvec4(_{_n}1.w, _{_n}2.xyz); "
+                    f"_{_n}1 = uvec4(_{_n}0.w, _{_n}1.xyz); "
+                    f"_{_n}0 = uvec4({val}, _{_n}0.xyz); }}"
+                )
+
+            pop_repl = (
+                f"{{ pc = _{name}0.x; "
+                f"_{name}0 = uvec4(_{name}0.yzw, _{name}1.x); "
+                f"_{name}1 = uvec4(_{name}1.yzw, _{name}2.x); "
+                f"_{name}2 = uvec4(_{name}2.yzw, _{name}3.x); "
+                f"_{name}3 = uvec4(_{name}3.yzw, 0xFFFFFFFFu); }}"
+            )
+
+        peek_repl = f"pc = _{name}0.x;"
+
+        cand = push_re.sub(_push_repl, body_no_decl)
+        cand = pop_guard_re.sub(pop_repl, cand)
+        cand = pop_raw_re.sub(pop_repl, cand)
+        cand = peek_guard_re.sub(peek_repl, cand)
+        cand = peek_raw_re.sub(peek_repl, cand)
+
+        if leftover_re.search(cand):
+            # Unrecognized reference to stack or stack pointer — leave this stack untouched
+            continue
+
+        # Re-apply declaration replacement cleanly on original text so relative offsets stay exact
+        out = decl_re.sub(decl_repl, out, count=1)
+        out = push_re.sub(_push_repl, out)
+        out = pop_guard_re.sub(pop_repl, out)
+        out = pop_raw_re.sub(pop_repl, out)
+        out = peek_guard_re.sub(peek_repl, out)
+        out = peek_raw_re.sub(peek_repl, out)
+
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1543,7 +1683,7 @@ def vectorize_cbr_in_body(body: str, lowered_dyn_cbufs: set[int]) -> tuple[str, 
     xmad_dst_re = re.compile(r"^\s*(r\d+)\s*=\s*res;$")
     copy_re = re.compile(r"^\s*(r\d+)\s*=\s*(r\d+);$")
     ldc_alias_re = re.compile(r"^\s*\{\s*uint\s+ldc_addr\s*=\s*(r\d+);$")
-    ctrl_re = re.compile(r"^\s*(?:if\b|else\b|for\b|while\b|switch\b|case\b|default:|do\b|\}\s*$)")
+    ctrl_re = re.compile(r"^\s*(?:if\b|else\b|for\b|while\b|switch\b|case\b|default:|do\b|\}\s*(?:else\b.*)?$)")
 
     saved_loads = 0
     vec_id = 0
@@ -1569,24 +1709,35 @@ def vectorize_cbr_in_body(body: str, lowered_dyn_cbufs: set[int]) -> tuple[str, 
         if mx:
             xb_val = int(mx.group(1), 16)
             j = i + 1
-            cc_src = "0u"
+            cc_src = None
+            has_plain_res = False
+            has_mrg_or_ext = False
             dst_r = None
             depth = ln.count("{") - ln.count("}")
             while j < n and depth > 0:
-                depth += lines[j].count("{") - lines[j].count("}")
-                mc = xmad_cc_re.match(lines[j])
+                jln_x = lines[j]
+                depth += jln_x.count("{") - jln_x.count("}")
+                mc = xmad_cc_re.match(jln_x)
                 if mc:
                     cc_src = mc.group(1)
-                md = xmad_dst_re.match(lines[j])
+                elif "uint res = prod + cc_;" in jln_x:
+                    has_plain_res = True
+                elif "(cc & 1u)" in jln_x or "(xbu << 16)" in jln_x:
+                    has_mrg_or_ext = True
+                md = xmad_dst_re.match(jln_x)
                 if md:
                     dst_r = md.group(1)
                 j += 1
             if dst_r:
-                cc_ok = (cc_src == "0u") or (align.get(cc_src, 1) >= 16)
-                if (xb_val % 16 == 0) and cc_ok:
-                    align[dst_r] = 16
-                elif (xb_val % 8 == 0) and ((cc_src == "0u") or align.get(cc_src, 1) >= 8):
-                    align[dst_r] = 8
+                if cc_src is not None and has_plain_res and not has_mrg_or_ext:
+                    cc_ok16 = (cc_src == "0u") or (align.get(cc_src, 1) >= 16)
+                    cc_ok8  = (cc_src == "0u") or (align.get(cc_src, 1) >= 8)
+                    if (xb_val % 16 == 0) and cc_ok16:
+                        align[dst_r] = 16
+                    elif (xb_val % 8 == 0) and cc_ok8:
+                        align[dst_r] = 8
+                    else:
+                        align[dst_r] = 1
                 else:
                     align[dst_r] = 1
             i = j
@@ -1625,7 +1776,18 @@ def vectorize_cbr_in_body(body: str, lowered_dyn_cbufs: set[int]) -> tuple[str, 
 
         # Control-flow boundaries: preserve outer alignment across forward `if (...) { ... }` blocks!
         if ctrl_re.match(ln) and not ldc_alias_re.match(ln):
-            if st == "}":
+            if st.startswith("}") and "else" in st:
+                # `} else {` or `} else if (...) {`: restore pre-`if` alignment before entering else!
+                if align_stack:
+                    prev_al = align_stack.pop()
+                    then_al = dict(align)
+                    align = dict(prev_al)
+                    if st.endswith("{"):
+                        # Merge against then_al at closing `}` of else branch
+                        align_stack.append(then_al)
+                else:
+                    align.clear()
+            elif st == "}":
                 if "ldc_addr" in align:
                     del align["ldc_addr"]
                 elif align_stack:
@@ -1642,8 +1804,8 @@ def vectorize_cbr_in_body(body: str, lowered_dyn_cbufs: set[int]) -> tuple[str, 
             elif st.startswith("do") and st.endswith("{"):
                 align_stack.append(dict(align))
             else:
-                # Loop / switch / case / single-line if: reset conservatively
-                if st.startswith(("for", "while", "switch", "case", "default:")):
+                # Loop / switch / case / standalone else / single-line if: reset conservatively
+                if st.startswith(("for", "while", "switch", "case", "default:", "else")):
                     align.clear()
                     align_stack.clear()
                 elif st.startswith("if") and "{" in st and "}" in st:
@@ -1678,6 +1840,7 @@ def vectorize_cbr_in_body(body: str, lowered_dyn_cbufs: set[int]) -> tuple[str, 
                     # Also handle `{ uint ldc_addr = base_r; ... }` inside lookahead!
                     matches: list[tuple[int, str, str, int]] = [(i, indent, dst_r, lane0)]
                     cur_alias = None
+                    base_overwritten = False
                     j = i + 1
                     while j < n:
                         jln = lines[j]
@@ -1685,10 +1848,10 @@ def vectorize_cbr_in_body(body: str, lowered_dyn_cbufs: set[int]) -> tuple[str, 
                         if j in replaced:
                             j += 1
                             continue
-                        # Allow stepping into `{ uint ldc_addr = base_r;`
+                        # Allow stepping into `{ uint ldc_addr = base_r;` (only if base_r is still intact!)
                         ml2 = ldc_alias_re.match(jln)
                         if ml2:
-                            if ml2.group(1) == base_r and cur_alias is None:
+                            if ml2.group(1) == base_r and cur_alias is None and not base_overwritten:
                                 cur_alias = "ldc_addr"
                                 j += 1
                                 continue
@@ -1708,12 +1871,18 @@ def vectorize_cbr_in_body(body: str, lowered_dyn_cbufs: set[int]) -> tuple[str, 
                                 break
                             _, bw = _stmt_rw(blk)
                             if base_r in bw:
+                                if cur_alias is None:
+                                    break
+                                base_overwritten = True
+                            if cur_alias is not None and cur_alias in bw:
                                 break
                             j = jj
                             continue
                         if jst == "}":
                             if cur_alias is not None:
                                 cur_alias = None
+                                if base_overwritten:
+                                    break
                                 j += 1
                                 continue
                             break
@@ -1722,18 +1891,28 @@ def vectorize_cbr_in_body(body: str, lowered_dyn_cbufs: set[int]) -> tuple[str, 
                         mj = cbr_re.match(jln)
                         if mj:
                             ji, jdst, jk_s, jbase, joff_s = mj.groups()
-                            if int(jk_s) == k and (jbase == base_r or (cur_alias and jbase == cur_alias)):
+                            if int(jk_s) == k and (
+                                (not base_overwritten and jbase == base_r)
+                                or (cur_alias is not None and jbase == cur_alias)
+                            ):
                                 joff = int(joff_s)
                                 if (joff & 3) == 0 and (joff & ~15) == quad_off:
                                     matches.append((j, ji, jdst, (joff >> 2) & 3))
-                                    if jdst == base_r and cur_alias is None:
-                                        break
+                                    if jdst == base_r:
+                                        if cur_alias is None:
+                                            break
+                                        base_overwritten = True
                                     j += 1
                                     continue
-                        # Stop if jln overwrites base_r (unless protected by cur_alias!)
+                        # Stop if jln overwrites base_r (or mark base_overwritten if protected by cur_alias)
                         mdef = _REG_DEF_RE.match(jln)
-                        if mdef and mdef.group(1) == base_r and cur_alias is None:
-                            break
+                        if mdef:
+                            if mdef.group(1) == base_r:
+                                if cur_alias is None:
+                                    break
+                                base_overwritten = True
+                            elif cur_alias is not None and mdef.group(1) == cur_alias:
+                                break
                         j += 1
 
                     if len(matches) >= 2:
@@ -2003,20 +2182,31 @@ def vectorize_gmr_in_body(body: str) -> tuple[str, int]:
 def optimize_uvs_and_ipa_in_body(
     body: str,
     sampler_types: dict[str, str],
+    has_noperspective: bool = False,
 ) -> tuple[str, int, int]:
     """Opt 2:
     1) Cancel redundant `vN[c] * gl_FragCoord.w * as_f(rInvW)` -> `vN[c]` when `rInvW` is provably
        `1.0f / gl_FragCoord[3]` (exact algebraic identity, saves ~25-40 MULs + 1 RCP + 1 GPR/PS).
     2) Strip `uvs(EXPR, rscale[K])` on provably non-RT samplers:
-       - ALL `sampler2DShadow`, `samplerCube`, `samplerCubeShadow`, `sampler3D`, `sampler2DArray`
-       - In 3D material shaders (has `sampler2DShadow`), any `sampler2D` whose UV registers are
-         neither `gl_FragCoord`-tainted nor projective-divide-tainted (e.g. mesh UVs, LUTs, envmaps).
+       - ALL `sampler2DShadow`, `sampler2DArrayShadow`, `samplerCube`, `samplerCubeShadow`, `sampler3D`
+         (NEVER strip `sampler2DArray`: DRS-scaled RTs like `cTex_DeferredLightPrePass` use `sampler2DArray`!)
+       - In 3D world material shaders (has shadow sampler AND no screen-RT/deferred indicators), any
+         `sampler2D`/`sampler2DArray` whose UV registers are neither `gl_FragCoord`-tainted nor
+         projective-divide-tainted (e.g. mesh UVs, LUTs, envmaps).
     3) Replace `uvs(EXPR, rscale[K])` with branchless 2-op `uvs_rt(EXPR, rscale[K])` when UV is
        provably `gl_FragCoord`-derived (screen-space [0,1] DRS render targets).
 
     Returns (new_body, stripped_uvs_count, rt_uvs_count).
     """
-    has_shadow_sampler = any(st == "sampler2DShadow" for st in sampler_types.values())
+    has_shadow_sampler = any(st in ("sampler2DShadow", "sampler2DArrayShadow") for st in sampler_types.values())
+    has_screen_rt_indicators = (
+        ("textureGather(" in body)
+        or ("gl_FragCoord[0]" in body)
+        or ("gl_FragCoord[1]" in body)
+        or bool(re.search(r"\bc[1-7]\[", body))
+        or has_noperspective
+        or (sum(1 for st in sampler_types.values() if st in ("sampler2D", "sampler2DArray")) <= 1)
+    )
     lines = body.splitlines()
     out_lines: list[str] = []
 
@@ -2067,18 +2257,18 @@ def optimize_uvs_and_ipa_in_body(
             if m_uv:
                 fn_name, tname, vec3_pre, uv_expr, r_u, r_v, rs_expr = m_uv.groups()
                 stype = sampler_types.get(tname, "sampler2D")
-                is_non_2d = stype != "sampler2D"
+                is_non_2d = stype not in ("sampler2D", "sampler2DArray")
                 is_fc = (r_u in fragcoord_xy_tainted) or (r_v in fragcoord_xy_tainted)
                 is_proj = (r_u in proj_tainted) or (r_v in proj_tainted)
                 if is_non_2d:
-                    # Shadow / Cube / 3D / Array: NEVER DRS-scaled
+                    # Shadow / Cube / 3D: NEVER DRS-scaled
                     ln = ln[: m_uv.start()] + f"{fn_name}({tname}, {vec3_pre or ''}{uv_expr}" + ln[m_uv.end() :]
                     stripped_cnt += 1
                 elif is_fc:
                     # Screen-space DRS RT: branchless 2-op `uvs_rt`!
                     ln = ln[: m_uv.start()] + f"{fn_name}({tname}, {vec3_pre or ''}uvs_rt({uv_expr}, {rs_expr})" + ln[m_uv.end() :]
                     rt_cnt += 1
-                elif has_shadow_sampler and not is_proj:
+                elif has_shadow_sampler and not is_proj and not has_screen_rt_indicators:
                     # 3D world material texture (albedo/normal/ORM/mask/LUT/octahedral envmap): NEVER DRS RT!
                     ln = ln[: m_uv.start()] + f"{fn_name}({tname}, {vec3_pre or ''}{uv_expr}" + ln[m_uv.end() :]
                     stripped_cnt += 1
@@ -2087,7 +2277,7 @@ def optimize_uvs_and_ipa_in_body(
                 if m_gen:
                     fn_name, tname, vec3_pre, uv_expr, rs_expr = m_gen.groups()
                     stype = sampler_types.get(tname, "sampler2D")
-                    if stype != "sampler2D":
+                    if stype not in ("sampler2D", "sampler2DArray"):
                         ln = ln[: m_gen.start()] + f"{fn_name}({tname}, {vec3_pre or ''}{uv_expr}" + ln[m_gen.end() :]
                         stripped_cnt += 1
 
@@ -2197,6 +2387,7 @@ def prune_latte_nan_guards_in_body(
     pruned = 0
     rcp_pruned = 0
     c0_san_skipped = 0
+    c0_int_skipped = 0
 
     nonneg: set[str] = set()
     strict_pos: set[str] = set()
@@ -2205,6 +2396,8 @@ def prune_latte_nan_guards_in_body(
     bounded_exp: set[str] = set()   # finite in [-120.0, 120.0]
     finite_regs: set[str] = set()   # provably finite / non-NaN registers
     nonzero_regs: set[str] = set()  # provably finite & != 0.0
+    int_regs: set[str] = set()      # MAY-be integer/bit-packed registers (skip _latte_sanitize_c0 on as_f(rN))
+    res_is_int = False              # block-local `res` computed from integer/bitwise op
     sqrt_of: dict[str, str] = {}
     pred_pos_regs: dict[str, set[str]] = {}
     pred_nz_regs: dict[str, set[str]] = {}
@@ -2228,8 +2421,21 @@ def prune_latte_nan_guards_in_body(
     p_assign_re = re.compile(r"^\s*(p\d+)\s*=\s*cmp\s*&&\s*true;$")
     if_pred_re = re.compile(r"^\s*(?:\}\s*else\s+)?if\s*\((p\d+)\)\s*\{$")
     rcp_call_re = re.compile(r"\(1\.0f\s*/\s*as_f\((r\d+)\)\)")
-    c0_assign_re = re.compile(r"^(\s*c0\[[012]\]\s*=\s*)(.+);$")
+    c0_assign_re = re.compile(r"^(\s*c[0-7]\[[0-3]\]\s*=\s*)(.+);$")
     c0_reg_re = re.compile(r"^as_f\((r\d+)\)$")
+    c0_lit_re = re.compile(r"^as_f\((0x[0-9a-fA-F]+u?|\d+u?)\)$")
+    int_op_tok_re = re.compile(
+        r"<<|>>|(?<!&)&(?!&)|(?<!\|)\|(?!\|)|\^|~|"
+        r"\b(?:bitfieldInsert|bitfieldExtract|imul|as_i|floatBitsToInt|floatBitsToUint|"
+        r"packHalf2x16|packUnorm2x16|packSnorm2x16|packUnorm4x8|packSnorm4x8|int|uint)\s*\("
+    )
+    int_arith_re = re.compile(
+        r"(?:^|\()(?:-?r\d+|0x[0-9a-fA-F]+u?|\d+u?)\s*[+\-*]\s*(?:-?r\d+|0x[0-9a-fA-F]+u?|\d+u?|cb\d+\[|cc\b)"
+    )
+    int_const_re = re.compile(r"^(?:0x[0-9a-fA-F]+u?|\d+u?)$")
+    tex_raw_int_re = re.compile(r"^t\[[0-3]\]$")
+    res_assign_re = re.compile(r"(?:\b(?:uint|int)\s+)?\bres\s*=\s*([^;]+);")
+    inline_reg_assign_re = re.compile(r"\b(r\d+)\s*=\s*([^;]+);")
     sqrt_call_re = re.compile(r"(?<!inverse)\bsqrt\(as_f\((r\d+)\)\)")
     rsqrt_call_re = re.compile(r"\binversesqrt\(as_f\((r\d+)\)\)")
     log2_call_re = re.compile(r"\blog2\(as_f\((r\d+)\)\)")
@@ -2265,6 +2471,43 @@ def prune_latte_nan_guards_in_body(
         f = _u32_to_f32(u)
         return 0.0 <= f <= 1.0
 
+    def _is_nonfloat_int_const(tok: str) -> bool:
+        if not int_const_re.match(tok):
+            return False
+        v = int(tok.rstrip("u"), 0)
+        if v == 0 or v == 0x80000000:
+            return False
+        # Subnormal/small uint (1..0x007fffff, FTZ-flushed to 0), NaN/Inf exponent (0xFF),
+        # or bit-packed patterns with float magnitude >= 65000.0 (0x477de800) that sanitize would corrupt.
+        return (v <= 0x007FFFFF) or (((v >> 23) & 0xFF) == 0xFF) or ((v & 0x7FFFFFFF) >= 0x477DE800)
+
+    def _classify_reg_int_rhs(rhs_e: str) -> bool:
+        s = rhs_e.strip()
+        if not s or s.startswith("as_u("):
+            return False
+        if s == "res":
+            return res_is_int
+        if re.match(r"^r\d+$", s):
+            return s in int_regs
+        if int_const_re.match(s):
+            return _is_nonfloat_int_const(s)
+        if tex_raw_int_re.match(s):
+            return True
+        if int_op_tok_re.search(s):
+            return True
+        if "as_f(" not in s and int_arith_re.search(s):
+            return True
+        if "?" in s and ":" in s:
+            q_idx = s.rfind("?")
+            tail = s[q_idx + 1 :]
+            for tok in re.findall(r"\b(?:0x[0-9a-fA-F]+u?|\d+u?|r\d+)\b", tail):
+                if tok.startswith("r"):
+                    if tok in int_regs:
+                        return True
+                elif _is_nonfloat_int_const(tok):
+                    return True
+        return False
+
     def _snapshot() -> tuple:
         return (
             set(nonneg),
@@ -2275,11 +2518,12 @@ def prune_latte_nan_guards_in_body(
             set(finite_regs),
             set(nonzero_regs),
             dict(sqrt_of),
+            set(int_regs),
         )
 
     def _restore(snap: tuple) -> None:
-        nonlocal nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of
-        nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of = (
+        nonlocal nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of, int_regs
+        nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of, int_regs = (
             set(snap[0]),
             set(snap[1]),
             set(snap[2]),
@@ -2288,11 +2532,12 @@ def prune_latte_nan_guards_in_body(
             set(snap[5]),
             set(snap[6]),
             dict(snap[7]),
+            set(snap[8]),
         )
 
     def _meet(snap: tuple) -> None:
-        nonlocal nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of
-        s_nn, s_sp, s_u01, s_c0, s_be, s_fin, s_nz, s_sq = snap
+        nonlocal nonneg, strict_pos, unit_01, clamped_c0, bounded_exp, finite_regs, nonzero_regs, sqrt_of, int_regs
+        s_nn, s_sp, s_u01, s_c0, s_be, s_fin, s_nz, s_sq, s_int = snap
         nonneg &= s_nn
         strict_pos &= s_sp
         unit_01 &= s_u01
@@ -2301,6 +2546,9 @@ def prune_latte_nan_guards_in_body(
         finite_regs &= s_fin
         nonzero_regs &= s_nz
         sqrt_of = {k: v for k, v in sqrt_of.items() if s_sq.get(k) == v}
+        # MAY-be-integer provenance joins by UNION so integer/bit-packed outputs on either branch
+        # are never corrupted by _latte_sanitize_c0.
+        int_regs |= s_int
 
     def _clear_all() -> None:
         nonneg.clear()
@@ -2386,11 +2634,19 @@ def prune_latte_nan_guards_in_body(
                 else:
                     if kind in ("if", "else") and snap is not None:
                         _meet(snap)
+                    elif kind == "case_if" and snap is not None:
+                        # Lowered `if (pc == N) { ... }`: meet must-facts with pre-case snapshot,
+                        # but keep `int_regs` updates from the case instead of re-tainting overwritten
+                        # registers with stale scratch integer flags from earlier cases.
+                        saved_int = set(int_regs)
+                        _meet(snap)
+                        int_regs = saved_int
                     elif kind == "loop":
                         _clear_all()
                     # kind == "plain": straight-line `{ ... }` (e.g. texture/cmp block) preserves facts!
             else:
                 _clear_all()
+            res_is_int = False
             pending_cmp_pos.clear()
             pending_cmp_nz.clear()
             out_lines.append(ln)
@@ -2398,6 +2654,7 @@ def prune_latte_nan_guards_in_body(
 
         if st.startswith(("for ", "for(", "while ", "while(", "switch ", "switch(", "case ", "default:")):
             _clear_all()
+            res_is_int = False
             pending_cmp_pos.clear()
             pending_cmp_nz.clear()
             if "{" in st and "}" not in st:
@@ -2407,6 +2664,7 @@ def prune_latte_nan_guards_in_body(
 
         if st.startswith("else"):
             _clear_all()
+            res_is_int = False
             pending_cmp_pos.clear()
             pending_cmp_nz.clear()
             if "{" in st and "}" not in st:
@@ -2427,7 +2685,8 @@ def prune_latte_nan_guards_in_body(
                     ep = set(pred_pos_regs[pk])
                 if pk in pred_nz_regs:
                     enz = set(pred_nz_regs[pk])
-            block_stack.append(("if", snap, ep, enz))
+            if_kind = "case_if" if re.match(r"^if\s*\(\s*pc\s*==", st) else "if"
+            block_stack.append((if_kind, snap, ep, enz))
             pending_cmp_pos.clear()
             pending_cmp_nz.clear()
             out_lines.append(ln)
@@ -2514,30 +2773,76 @@ def prune_latte_nan_guards_in_body(
                 return f"_latte_rcp(as_f({r}))"
             ln = rcp_call_re.sub(_repl_rcp, ln)
 
-        if stage == "fs" and "c0[" in ln:
+        if stage == "fs" and (
+            "c0[" in ln or "c1[" in ln or "c2[" in ln or "c3[" in ln
+            or "c4[" in ln or "c5[" in ln or "c6[" in ln or "c7[" in ln
+        ):
             mc0 = c0_assign_re.match(ln)
             if mc0:
                 c0_pre, c0_rhs = mc0.groups()
                 c0_rhs_s = c0_rhs.strip()
-                c0_safe = skip_sanitize_c0 or _is_direct_saturate_expr(c0_rhs_s)
-                if not c0_safe:
-                    mcr = c0_reg_re.match(c0_rhs_s)
-                    if mcr and mcr.group(1) in clamped_c0:
-                        c0_safe = True
-                    elif c0_rhs_s in ("0.0f", "0.0", "1.0f", "1.0"):
-                        c0_safe = True
+                # NEVER skip _latte_sanitize_c0 on float clamp/saturate/min/max expressions:
+                # GLSL/Vulkan/R700 clamp(NaN, 0.0, 1.0) can propagate NaN into half-float /
+                # R11G11B10F G-buffer & HDR targets, producing jagged pitch-black [0,0,0] holes
+                # and sharp black rectangles after bloom/downsample! _latte_sanitize_c0 preserves
+                # all finite positive & negative floats in (-65000, +65000) and scrubs NaN/Inf -> 0.
+                # HOWEVER, skip _latte_sanitize_c0 when RHS has static integer/bit-packed provenance
+                # (small uints 1..0x007fffff would be FTZ-flushed to 0; packed bit patterns >= 0x477de800
+                # or NaN-bit masks would be clamped/zeroed).
+                c0_rhs_is_int = (
+                    c0_rhs_s.startswith(("int(", "uint(", "as_i(", "floatBitsToInt(", "floatBitsToUint("))
+                    or bool(int_op_tok_re.search(c0_rhs_s))
+                )
+                if not c0_rhs_is_int:
+                    m_cr = c0_reg_re.match(c0_rhs_s)
+                    if m_cr and m_cr.group(1) in int_regs:
+                        c0_rhs_is_int = True
+                    else:
+                        m_cl = c0_lit_re.match(c0_rhs_s)
+                        if m_cl and _is_nonfloat_int_const(m_cl.group(1)):
+                            c0_rhs_is_int = True
+                c0_safe = skip_sanitize_c0 or c0_rhs_is_int or (
+                    c0_rhs_s in ("0", "0.0f", "0.0", "1.0f", "1.0", "-1.0f", "-1.0")
+                )
                 if c0_safe:
                     c0_san_skipped += 1
+                    if c0_rhs_is_int and not skip_sanitize_c0:
+                        c0_int_skipped += 1
                 else:
                     ln = f"{c0_pre}_latte_sanitize_c0({c0_rhs});"
 
         if is_single_line_if:
+            for m_ra in res_assign_re.finditer(ln):
+                r_expr = m_ra.group(1).strip()
+                res_is_int = (not r_expr.startswith("as_u(")) and (
+                    bool(int_op_tok_re.search(r_expr))
+                    or ("as_f(" not in r_expr and (bool(int_arith_re.search(r_expr)) or "prod" in r_expr or " + " in r_expr or " - " in r_expr))
+                )
+            for m_ia in inline_reg_assign_re.finditer(ln):
+                dst_i, rhs_i = m_ia.group(1), m_ia.group(2)
+                if _classify_reg_int_rhs(rhs_i):
+                    int_regs.add(dst_i)
+            res_is_int = False
             _, bw = _stmt_rw([ln])
             for r in bw:
                 _clear_dst(r)
                 _invalidate_derived(r)
             out_lines.append(ln)
             continue
+
+        # Track block-local `res` integer/bitwise definitions (e.g. IMAD/BFI/LEA/PRMT `{ uint res = ...; rN = res; }`)
+        if "res =" in ln or "res=" in ln:
+            for m_ra in res_assign_re.finditer(ln):
+                r_expr = m_ra.group(1).strip()
+                if r_expr.startswith("as_u("):
+                    res_is_int = False
+                elif (
+                    int_op_tok_re.search(r_expr)
+                    or ("as_f(" not in r_expr and (int_arith_re.search(r_expr) or "prod" in r_expr or " + " in r_expr or " - " in r_expr))
+                ):
+                    res_is_int = True
+                else:
+                    res_is_int = False
 
         # 3. Track predicate guards (`{ bool cmp = (as_f(r15) > as_f(eps)); ... p1 = cmp && true; }`)
         just_set_pred = ""
@@ -2584,6 +2889,7 @@ def prune_latte_nan_guards_in_body(
         if mfw:
             dst = mfw.group(1)
             _clear_dst(dst)
+            int_regs.discard(dst)
             strict_pos.add(dst)
             nonneg.add(dst)
             finite_regs.add(dst)
@@ -2600,6 +2906,7 @@ def prune_latte_nan_guards_in_body(
             a_u01 = a in unit_01 or _is_unit01_lit(a)
             b_u01 = b in unit_01 or _is_unit01_lit(b)
             _clear_dst(dst)
+            int_regs.discard(dst)
             # Audit 7b: Do NOT mark `a * a` non-negative unless `a` is proven finite/non-NaN!
             if a == b and a_fin:
                 nonneg.add(dst)
@@ -2633,6 +2940,7 @@ def prune_latte_nan_guards_in_body(
             c_pos = c in active_pos or _is_pos_lit(c)
             a_nz = a in active_nz or _is_nz_lit(a)
             _clear_dst(dst)
+            int_regs.discard(dst)
             if a == b and a_fin and c_nn:
                 nonneg.add(dst)
                 finite_regs.add(dst)
@@ -2652,6 +2960,7 @@ def prune_latte_nan_guards_in_body(
             b_nn = b in nonneg or b in active_pos or _is_nonneg_lit(b)
             b_u01 = b in unit_01 or _is_unit01_lit(b)
             _clear_dst(dst)
+            int_regs.discard(dst)
             # fma(a, -b, b) = b * (1 - a)
             if b == c and a_u01 and b_nn:
                 nonneg.add(dst)
@@ -2664,6 +2973,7 @@ def prune_latte_nan_guards_in_body(
         elif add_neg0_re.match(ln):
             dst, src_r = add_neg0_re.match(ln).groups()
             _copy_props(dst, src_r)
+            int_regs.discard(dst)
             _invalidate_derived(dst)
         elif add_re.match(ln):
             dst, a, b = add_re.match(ln).groups()
@@ -2672,6 +2982,7 @@ def prune_latte_nan_guards_in_body(
             a_pos = a in active_pos or _is_pos_lit(a)
             b_pos = b in active_pos or _is_pos_lit(b)
             _clear_dst(dst)
+            int_regs.discard(dst)
             if a_nn and b_nn:
                 nonneg.add(dst)
                 finite_regs.add(dst)
@@ -2683,6 +2994,7 @@ def prune_latte_nan_guards_in_body(
             dst, a = one_minus_re.match(ln).groups()
             was_u01 = a in unit_01
             _clear_dst(dst)
+            int_regs.discard(dst)
             if was_u01:
                 unit_01.add(dst)
                 clamped_c0.add(dst)
@@ -2695,8 +3007,10 @@ def prune_latte_nan_guards_in_body(
             if mdef:
                 dst, rhs = mdef.groups()
                 rhs_s = rhs.strip()
+                rhs_no_semi = rhs_s.rstrip(";")
                 if _has_outer_call(rhs_s, "saturate"):
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     unit_01.add(dst)
                     clamped_c0.add(dst)
                     nonneg.add(dst)
@@ -2707,6 +3021,7 @@ def prune_latte_nan_guards_in_body(
                     is_p = a in active_pos or b in active_pos or _is_pos_lit(a) or _is_pos_lit(b)
                     is_n = a in nonneg or b in nonneg or _is_nonneg_lit(a) or _is_nonneg_lit(b)
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     if is_p:
                         strict_pos.add(dst)
                         nonneg.add(dst)
@@ -2723,6 +3038,7 @@ def prune_latte_nan_guards_in_body(
                     b_nn = b in nonneg or b_pos or _is_nonneg_lit(b)
                     ab_u01 = (a in unit_01 or _is_unit01_lit(a)) and (b in unit_01 or _is_unit01_lit(b))
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     if a_nn and b_nn:
                         nonneg.add(dst)
                         finite_regs.add(dst)
@@ -2735,6 +3051,7 @@ def prune_latte_nan_guards_in_body(
                             bounded_exp.add(dst)
                 elif re.match(r"^as_u\((?:_latte_)?exp2\(", rhs_s):
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     strict_pos.add(dst)
                     nonneg.add(dst)
                     finite_regs.add(dst)
@@ -2744,6 +3061,7 @@ def prune_latte_nan_guards_in_body(
                     was_p = src_r in active_pos
                     was_u = src_r in unit_01
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     sqrt_of[dst] = src_r
                     nonneg.add(dst)
                     finite_regs.add(dst)
@@ -2758,6 +3076,7 @@ def prune_latte_nan_guards_in_body(
                     src_r = re.match(r"^as_u\((?:_latte_)?inversesqrt\(as_f\((r\d+)\)\)\);$", rhs_s).group(1)
                     was_p = src_r in active_pos
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     nonneg.add(dst)
                     finite_regs.add(dst)
                     if was_p:
@@ -2771,6 +3090,7 @@ def prune_latte_nan_guards_in_body(
                     src_r = m_r.group(1) or m_r.group(2)
                     was_p = ("_latte_rcp_pos" in rhs_s) or (src_r in active_pos)
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     if was_p:
                         strict_pos.add(dst)
                         nonneg.add(dst)
@@ -2783,6 +3103,7 @@ def prune_latte_nan_guards_in_body(
                     src_r = re.match(r"^as_u\(_latte_rcp\(as_f\((r\d+)\)\)\);$", rhs_s).group(1)
                     was_nn = src_r in nonneg
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     finite_regs.add(dst)
                     if was_nn:
                         nonneg.add(dst)
@@ -2792,6 +3113,7 @@ def prune_latte_nan_guards_in_body(
                     was_nz = src_abs in active_nz
                     was_u = src_abs in unit_01
                     _clear_dst(dst)
+                    int_regs.discard(dst)
                     if was_fin:
                         nonneg.add(dst)
                         finite_regs.add(dst)
@@ -2802,32 +3124,44 @@ def prune_latte_nan_guards_in_body(
                             unit_01.add(dst)
                             clamped_c0.add(dst)
                             bounded_exp.add(dst)
-                elif _is_pos_lit(rhs_s.rstrip(";")):
+                elif _is_pos_lit(rhs_no_semi):
                     _clear_dst(dst)
+                    if _is_nonfloat_int_const(rhs_no_semi):
+                        int_regs.add(dst)
+                    else:
+                        int_regs.discard(dst)
                     strict_pos.add(dst)
                     nonneg.add(dst)
                     finite_regs.add(dst)
                     nonzero_regs.add(dst)
-                    fval = _u32_to_f32(int(rhs_s.rstrip(";u"), 16))
+                    fval = _u32_to_f32(int(rhs_no_semi.rstrip("u"), 16))
                     if -120.0 <= fval <= 120.0:
                         bounded_exp.add(dst)
                     if -65000.0 <= fval <= 65000.0:
                         clamped_c0.add(dst)
                     if 0.0 <= fval <= 1.0:
                         unit_01.add(dst)
-                elif _is_nonneg_lit(rhs_s.rstrip(";")):
+                elif _is_nonneg_lit(rhs_no_semi):
                     _clear_dst(dst)
+                    if _is_nonfloat_int_const(rhs_no_semi):
+                        int_regs.add(dst)
+                    else:
+                        int_regs.discard(dst)
                     nonneg.add(dst)
                     finite_regs.add(dst)
                     bounded_exp.add(dst)
                     clamped_c0.add(dst)
                     unit_01.add(dst)
-                elif _is_finite_lit(rhs_s.rstrip(";")):
+                elif _is_finite_lit(rhs_no_semi):
                     _clear_dst(dst)
+                    if _is_nonfloat_int_const(rhs_no_semi):
+                        int_regs.add(dst)
+                    else:
+                        int_regs.discard(dst)
                     finite_regs.add(dst)
-                    if _is_nz_lit(rhs_s.rstrip(";")):
+                    if _is_nz_lit(rhs_no_semi):
                         nonzero_regs.add(dst)
-                    fval = _u32_to_f32(int(rhs_s.rstrip(";u"), 16))
+                    fval = _u32_to_f32(int(rhs_no_semi.rstrip("u"), 16))
                     if -65000.0 <= fval <= 65000.0:
                         clamped_c0.add(dst)
                     if -120.0 <= fval <= 120.0:
@@ -2835,17 +3169,39 @@ def prune_latte_nan_guards_in_body(
                 elif re.match(r"^(?:as_u\(as_f\((r\d+)\)\)|(r\d+));$", rhs_s):
                     mc = re.match(r"^(?:as_u\(as_f\((r\d+)\)\)|(r\d+));$", rhs_s)
                     src_r = mc.group(1) or mc.group(2)
+                    was_int = (mc.group(2) is not None) and (src_r in int_regs)
                     _copy_props(dst, src_r)
+                    if was_int:
+                        int_regs.add(dst)
+                    else:
+                        int_regs.discard(dst)
                 else:
                     _clear_dst(dst)
+                    if _classify_reg_int_rhs(rhs_no_semi):
+                        int_regs.add(dst)
+                    else:
+                        int_regs.discard(dst)
                 if dst != just_set_pred:
                     _invalidate_derived(dst)
+            elif "{" in ln and "=" in ln:
+                # Single-line `{ ... rN = expr; ... }` block (e.g., inline LEA/BFI/texture)
+                for m_ia in inline_reg_assign_re.finditer(ln):
+                    dst_i, rhs_i = m_ia.group(1), m_ia.group(2)
+                    _clear_dst(dst_i)
+                    if _classify_reg_int_rhs(rhs_i):
+                        int_regs.add(dst_i)
+                    else:
+                        int_regs.discard(dst_i)
+                    _invalidate_derived(dst_i)
+                if "}" in ln:
+                    res_is_int = False
 
         out_lines.append(ln)
 
     if stats_out is not None:
         stats_out["rcp_pruned"] = rcp_pruned
         stats_out["c0_san_skipped"] = c0_san_skipped
+        stats_out["c0_int_skipped"] = c0_int_skipped
     return "\n".join(out_lines), pruned
 
 
@@ -2906,6 +3262,792 @@ def inject_vs_rscale_in_body(body: str, sampler_types: dict[str, str]) -> tuple[
         return body, 0
     out.append(body[pos:])
     return "".join(out), wrapped
+
+
+def _lower_subgroup_2arg(line: str, fn_name: str) -> str:
+    """Lower GL_KHR_shader_subgroup 2-arg call `fn_name(val, lane)` -> `(val)` with balanced parens."""
+    needle = fn_name + "("
+    pos = 0
+    while True:
+        idx = line.find(needle, pos)
+        if idx < 0:
+            break
+        if idx > 0 and (line[idx - 1].isalnum() or line[idx - 1] == "_"):
+            pos = idx + len(needle)
+            continue
+        arg_start = idx + len(needle)
+        depth = 1
+        k = arg_start
+        first_comma = -1
+        while k < len(line) and depth > 0:
+            ch = line[k]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 1 and first_comma < 0:
+                first_comma = k
+            k += 1
+        if depth == 0 and first_comma > arg_start:
+            val_arg = line[arg_start:first_comma].strip()
+            repl = f"({val_arg})"
+            line = line[:idx] + repl + line[k:]
+            pos = idx + len(repl)
+        else:
+            pos = arg_start
+    return line
+
+
+FS_GMEM_SLOT_BYTES = 512                  # 512 B (32 uvec4s) per Maxwell FS SSBO slot 0..15
+FS_GMEM_SLOT_UVEC4S = FS_GMEM_SLOT_BYTES // 16  # 32 uvec4s per slot
+FS_GMEM_NUM_SLOTS = 16                    # Maxwell FS SSBO slots 0..15
+FS_GMEM_TOTAL_UVEC4S = FS_GMEM_NUM_SLOTS * FS_GMEM_SLOT_UVEC4S  # 512 uvec4s = 8192 B
+
+
+def _try_lower_csm4_cb4(main_part: str) -> tuple[str, bool]:
+    """Lower 4-cascade shadow matrix `cbr(cb4, (VAR) + 672..732u)` to branchless KCache select.
+
+    Nintendo agl/gsys material/terrain fragment shaders store 4x mat4 CSM matrices in cb4[42..57]
+    (bytes 672..924) immediately followed by the 3 cascade split distances in cb4[58][0..2],
+    indexing with `cascade << 6` (cascade in {0, 1, 2, 3}). Lowering directly to compile-time
+    KCache indices eliminates VFETCH RID:129 hangs, frees 1 PS texture unit, and saves ~9-12 GPRs.
+    """
+    if "cb4[58]" not in main_part or "cbr(cb4" not in main_part:
+        return main_part, False
+    total_cbr4 = len(re.findall(r"\bcbr\(cb4\b", main_part))
+    pat = re.compile(r"\bcbr\(cb4\s*,\s*\(([a-zA-Z0-9_]+)\)\s*\+\s*(\d+)u\)")
+    cbr4_matches = list(pat.finditer(main_part))
+    if not cbr4_matches or len(cbr4_matches) != total_cbr4:
+        return main_part, False
+    for m in cbr4_matches:
+        off = int(m.group(2))
+        if not (672 <= off <= 732 and (off % 4) == 0):
+            return main_part, False
+
+    def _repl(m: re.Match) -> str:
+        var = m.group(1)
+        off = int(m.group(2))
+        return f"_CSM4(({var}) >> 6u, {off >> 4}u, {(off >> 2) & 3}u)"
+
+    return pat.sub(_repl, main_part), True
+
+
+_UINT_CMP_ATOM_RE = r"(?:r\d+|0x[0-9a-fA-F]+u|\d+u|cb\d+\[\d+\]\[\d+\])"
+_UINT_PRED_CMP_RE = re.compile(
+    rf"(\{{\s*bool\s+cmp\s*=\s*\()({_UINT_CMP_ATOM_RE})\s*(<=|>=|<|>)\s*({_UINT_CMP_ATOM_RE})(\);\s*bool\s+pp\s*=)"
+)
+
+
+def _sanitize_cemu_uint_pred_cmps(main_part: str) -> tuple[str, int]:
+    """Rewrite unsigned `<`/`<=`/`>`/`>=` predicate comparisons to Cemu-safe signed/equality ops.
+
+    CafeGLSL folds `uint` relational comparisons feeding a branch into R600 ALU OP2
+    `PRED_SETGT_UINT` (0x1E) or `PRED_SETGE_UINT` (0x1F), which are unimplemented in Cemu 2.6's
+    `_emitALUOP2InstructionCode` ('Unable to compile shader'). Using the exact order-preserving
+    bijection `u -> int(u ^ 0x80000000u)` lowers to `PRED_SETGT_INT` (0x43) / `PRED_SETGE_INT`
+    (0x44), which is bit-exact across [0, 2^32-1] on both real Latte HW and Cemu 2.6.
+    """
+    if "bool cmp =" not in main_part:
+        return main_part, 0
+    count = 0
+
+    def _repl(m: re.Match) -> str:
+        nonlocal count
+        prefix, lhs, op, rhs, suffix = m.groups()
+        count += 1
+        if rhs == "0u":
+            if op == ">":
+                return f"{prefix}{lhs} != 0u{suffix}"
+            if op == "<=":
+                return f"{prefix}{lhs} == 0u{suffix}"
+            if op == "<":
+                return f"{prefix}false{suffix}"
+            if op == ">=":
+                return f"{prefix}true{suffix}"
+        if lhs == "0u":
+            if op == "<":
+                return f"{prefix}{rhs} != 0u{suffix}"
+            if op == ">=":
+                return f"{prefix}{rhs} == 0u{suffix}"
+            if op == ">":
+                return f"{prefix}false{suffix}"
+            if op == "<=":
+                return f"{prefix}true{suffix}"
+        return f"{prefix}int(({lhs}) ^ 0x80000000u) {op} int(({rhs}) ^ 0x80000000u){suffix}"
+
+    return _UINT_PRED_CMP_RE.sub(_repl, main_part), count
+
+
+def _try_lower_fs_gmem_static(main_part: str) -> tuple[str, bool, dict]:
+    """Sound CFG-aware static lowering of FS `GMR(...)` SSBO loads to KCache `FsGMem` UBO.
+
+    Every Maxwell FS SSBO descriptor lives in `cb0[81 + slot]` (`0x510 + 16*slot`, slots 0..15).
+    When EVERY `GMR(...)` load in `main_part` provably resolves to a compile-time constant
+    `(slot, byte_off)` with `0 <= slot < 16`, `0 <= byte_off <= FS_GMEM_SLOT_BYTES - 4`, and
+    `(byte_off & 3) == 0`, rewrite every `GMR` block directly to compile-time constant
+    `fsgmem[slot * 32 + (byte_off >> 4)][(byte_off >> 2) & 3]`:
+      - ZERO texture units consumed (preserves all 16 PS samplers on deferred/material shaders!)
+      - ZERO dynamic UBO indexing (100% KCache `KC0/KC1`, ZERO R700 `VFETCH RID:128..159`!)
+      - ZERO `uint64_t` / `uvec2` address arithmetic and ZERO `if (ok)` branches!
+
+    If ANY `GMR(...)` cannot be provably folded within `[0..508]` (e.g. `>= 512 B` offsets in
+    VFX/depth-analyzer shaders or dynamic offsets), returns `(main_part, False, {})` untouched so
+    the caller routes GMem cleanly through `usampler2D fsgmem_tex`.
+    """
+    if "GMR(" not in main_part or "switch (" in main_part:
+        return main_part, False, {}
+
+    cb0_ssbo_re = re.compile(r"^\s*(r\d+)\s*=\s*cb0\[(8[1-9]|9[0-6])\]\[([01])\];$")
+    reg_copy_re = re.compile(r"^\s*(r\d+)\s*=\s*(r\d+);$")
+    ga_off_re = re.compile(
+        r"^(\s*)\{\s*uint64_t\s+ga\s*=\s*\(\(uint64_t\(([^)]+)\)\s*<<\s*32\s*\|\s*uint64_t\(([^)]+)\)\)"
+        r"\s*\+\s*uint64_t\(([^)]+)\)\)\s*-\s*0x100000000ul;\s*bool\s+ok\s*=\s*ga\s*<\s*0x80000000ul;\s*$"
+    )
+    ga_no_off_re = re.compile(
+        r"^(\s*)\{\s*uint64_t\s+ga\s*=\s*\(uint64_t\(([^)]+)\)\s*<<\s*32\s*\|\s*uint64_t\(([^)]+)\)\)"
+        r"\s*-\s*0x100000000ul;\s*bool\s+ok\s*=\s*ga\s*<\s*0x80000000ul;\s*$"
+    )
+    gmr_line_re = re.compile(
+        r"^\s*if\s*\(ok\)\s*(r\d+)\s*=\s*GMR\(uint\(ga\s*>>\s*2\)\s*\+\s*(\d+)u\);\s*else\s*\1\s*=\s*0u;\s*$"
+    )
+    reg_def_re = re.compile(r"\b(r\d+)\s*=(?!=)")
+
+    def _parse_u32(tok: str) -> int | None:
+        s = tok.strip()
+        if s.endswith("u"):
+            s = s[:-1]
+        try:
+            v = int(s, 0)
+            return v if 0 <= v <= 0xFFFFFFFF else None
+        except ValueError:
+            return None
+
+    lines = main_part.splitlines()
+    n_lines = len(lines)
+
+    def _find_block_end(start: int) -> int:
+        """Given line index `start` containing opening `{`, return exclusive end index of matching `}`."""
+        depth = 0
+        idx = start
+        while idx < n_lines:
+            depth += lines[idx].count("{") - lines[idx].count("}")
+            idx += 1
+            if depth <= 0:
+                break
+        return idx
+
+    slots_used: set[int] = set()
+    max_byte_off = 0
+    max_q = 0
+    folded_loads = 0
+    aborted = False
+
+    # Forward-DAG `if (pc == ADDRu) { ... }` dataflow support (from flatten_forward_dag_switch):
+    # Pre-scan all top-level `if (pc == ADDRu)` blocks, `pc = TGTu` edges, and `_ssy` / `ssy` pushes
+    # to identify `unsafe_pc_targets` (targets of backward edges or dynamic/ssy jumps). For any
+    # `pc_addr` NOT in `unsafe_pc_targets`, every execution reaching `if (pc == pc_addr)` MUST have
+    # jumped from a strictly earlier `pc = pc_addr;` statement, so meeting `env` at all `pc = pc_addr;`
+    # sites is 100% mathematically sound (even inside an outer `for (uint guard ... pc != 0xFFFFFFFFu)`).
+    m_init_pc = re.search(r"\buint\s+pc\s*=\s*(0x[0-9a-fA-F]+|\d+)u\s*;", main_part)
+    init_pc: int | None = int(m_init_pc.group(1), 0) if m_init_pc else None
+    pc_if_re = re.compile(r"^if\s*\(\s*pc\s*==\s*(0x[0-9a-fA-F]+|\d+)u\s*\)\s*\{$")
+    pc_set_re = re.compile(r"\bpc\s*=(?!=)\s*([^;]+);")
+    pc_lit_re = re.compile(r"^(0x[0-9a-fA-F]+|\d+)u$")
+    pc_in_env: dict[int, dict[str, tuple[str, int]]] = {}
+    unsafe_pc_targets: set[int] = set()
+    if init_pc is not None:
+        unsafe_pc_targets.add(init_pc)
+    # Pre-scan: find first line index of each `if (pc == ADDRu) {` block, then mark any target
+    # jumped to from >= its own block line or mentioned in any `_ssy`/`ssy` push as unsafe.
+    pc_block_line: dict[int, int] = {}
+    for _li, _ln in enumerate(lines):
+        _m_pi = pc_if_re.match(_ln.strip())
+        if _m_pi:
+            _a = int(_m_pi.group(1), 0)
+            pc_block_line.setdefault(_a, _li)
+    ssy_push_re = re.compile(r"(?:_ssy[01]|ssy\[)[^\n;]*")
+    for _li, _ln in enumerate(lines):
+        if "pc =" in _ln and "uint pc =" not in _ln:
+            for _pm in pc_set_re.finditer(_ln):
+                _rhs = _pm.group(1).strip()
+                _ml = pc_lit_re.match(_rhs)
+                if _ml:
+                    _tgt = int(_ml.group(1), 0)
+                    if _tgt != 0xFFFFFFFF and _tgt in pc_block_line and _li >= pc_block_line[_tgt]:
+                        unsafe_pc_targets.add(_tgt)
+                elif "_ssy" not in _rhs and "ssy[" not in _rhs:
+                    # Unknown indirect jump to arbitrary pc -> mark all blocks unsafe
+                    unsafe_pc_targets.update(pc_block_line.keys())
+        if ("_ssy" in _ln or "ssy[" in _ln) and "=" in _ln and "uvec4 _ssy0" not in _ln:
+            # Any literal pc pushed onto ssy stack could be popped later
+            for _num in re.findall(r"\b(0x[0-9a-fA-F]+|\d+)u\b", _ln):
+                _v = int(_num, 0)
+                if _v in pc_block_line:
+                    unsafe_pc_targets.add(_v)
+
+    def _record_pc_writes(ln_text: str, cur_env: dict[str, tuple[str, int]]) -> None:
+        if "pc =" not in ln_text or "uint pc =" in ln_text:
+            return
+        for pm in pc_set_re.finditer(ln_text):
+            rhs = pm.group(1).strip()
+            ml = pc_lit_re.match(rhs)
+            if not ml:
+                continue
+            tgt = int(ml.group(1), 0)
+            if tgt == 0xFFFFFFFF or tgt in unsafe_pc_targets:
+                continue
+            if tgt not in pc_in_env:
+                pc_in_env[tgt] = dict(cur_env)
+            else:
+                pc_in_env[tgt] = {r: v for r, v in pc_in_env[tgt].items() if cur_env.get(r) == v}
+
+    def _process_range(
+        start: int,
+        end: int,
+        env: dict[str, tuple[str, int]],
+        active_pc: int | None = None,
+    ) -> tuple[list[str], dict[str, tuple[str, int]], bool]:
+        nonlocal max_byte_off, max_q, folded_loads, aborted
+        out: list[str] = []
+        i = start
+        exited = False
+        while i < end and not aborted:
+            ln = lines[i]
+            st = ln.strip()
+
+            # Control-flow: `for (` or `while (` loop
+            if st.startswith(("for (", "for(", "while (", "while(")) and "{" in ln:
+                blk_end = min(_find_block_end(i), end)
+                is_guard_loop = ("pc != 0xFFFFFFFFu" in st)
+                # Kill every register written anywhere inside the loop before entering
+                loop_written = set()
+                for k in range(i, blk_end):
+                    for dm in reg_def_re.finditer(lines[k]):
+                        loop_written.add(dm.group(1))
+                    if not is_guard_loop and "pc =" in lines[k]:
+                        _record_pc_writes(lines[k], {})
+                for r in loop_written:
+                    env.pop(r, None)
+                inner_env = dict(env)
+                out.append(ln)
+                body_out, _, _ = _process_range(i + 1, blk_end - 1, inner_env, active_pc)
+                out.extend(body_out)
+                if blk_end - 1 > i:
+                    out.append(lines[blk_end - 1])
+                for r in loop_written:
+                    env.pop(r, None)
+                i = blk_end
+                continue
+
+            # Control-flow: `if (...) { ... } [else [if ...] { ... }]`
+            if (st.startswith("if (") or st.startswith("if(")) and st.endswith("{"):
+                then_end = min(_find_block_end(i), end)
+                env_in = dict(env)
+                # Check if this is a top-level flattened forward-DAG `if (pc == ADDRu) {` block
+                # (skip nested `if (pc == active_pc)` continuation guards inside the same block!)
+                m_pc_if = pc_if_re.match(st)
+                then_entry_env = dict(env_in)
+                child_pc = active_pc
+                if m_pc_if:
+                    pc_addr = int(m_pc_if.group(1), 0)
+                    if pc_addr != active_pc:
+                        child_pc = pc_addr
+                        if pc_addr not in unsafe_pc_targets and pc_addr in pc_in_env:
+                            then_entry_env = dict(pc_in_env[pc_addr])
+                out.append(ln)
+                then_out, env_then, then_exited = _process_range(i + 1, then_end - 1, then_entry_env, child_pc)
+                out.extend(then_out)
+                close_ln = lines[then_end - 1]
+                close_st = close_ln.strip()
+
+                # Check for `} else {` on closing line or `else {` on next line
+                has_else = False
+                else_start = -1
+                if close_st.startswith("}") and "else" in close_st and close_st.endswith("{"):
+                    has_else = True
+                    else_start = then_end - 1
+                elif then_end < end and lines[then_end].strip().startswith("else") and lines[then_end].strip().endswith("{"):
+                    out.append(close_ln)
+                    has_else = True
+                    else_start = then_end
+
+                if has_else:
+                    # Find end of else block (starting from opening `{` of else on else_start)
+                    # Note: on `} else {`, net brace delta of line is 0, so track from `{` after `else`
+                    e_line = lines[else_start]
+                    after_else = e_line[e_line.find("else") :]
+                    depth = after_else.count("{") - after_else.count("}")
+                    k = else_start + 1
+                    while k < end and depth > 0:
+                        depth += lines[k].count("{") - lines[k].count("}")
+                        k += 1
+                    else_end = k
+                    out.append(e_line)
+                    else_out, env_else, else_exited = _process_range(else_start + 1, else_end - 1, dict(env_in), active_pc)
+                    out.extend(else_out)
+                    if else_end - 1 > else_start:
+                        out.append(lines[else_end - 1])
+                    if then_exited and not else_exited:
+                        env = env_else
+                    elif else_exited and not then_exited:
+                        env = env_then
+                    elif then_exited and else_exited:
+                        env = {}
+                        exited = True
+                    else:
+                        env = {r: v for r, v in env_then.items() if env_else.get(r) == v}
+                    i = else_end
+                else:
+                    if then_end - 1 > i:
+                        out.append(close_ln)
+                    if then_exited:
+                        env = env_in
+                    else:
+                        env = {r: v for r, v in env_in.items() if env_then.get(r) == v}
+                    i = then_end
+                continue
+
+            # GMem load block: `{ uint64_t ga = ...; bool ok = ga < 0x80000000ul;`
+            if "uint64_t ga =" in st:
+                blk_end = min(_find_block_end(i), end)
+                blk_lines = lines[i:blk_end]
+                blk_txt = "\n".join(blk_lines)
+                if "GMR(" in blk_txt:
+                    mg = ga_off_re.match(ln)
+                    mg0 = ga_no_off_re.match(ln) if not mg else None
+                    if mg:
+                        ind, hi_e, lo_e, off_e = mg.groups()
+                        off_v = _parse_u32(off_e)
+                    elif mg0:
+                        ind, hi_e, lo_e = mg0.groups()
+                        off_v = 0
+                    else:
+                        aborted = True
+                        return [], {}, False
+                    ht = env.get(hi_e.strip())
+                    lt = env.get(lo_e.strip())
+                    if not (ht and lt and ht[0] == "hi" and lt[0] == "lo" and ht[1] == lt[1] and off_v is not None):
+                        aborted = True
+                        return [], {}, False
+                    slot = lt[1]
+                    if not (0 <= slot < FS_GMEM_NUM_SLOTS):
+                        aborted = True
+                        return [], {}, False
+                    stmts: list[str] = []
+                    written_regs: list[str] = []
+                    for bl in blk_lines[1:]:
+                        bst = bl.strip()
+                        if not bst or bst == "}":
+                            continue
+                        gm = gmr_line_re.match(bl)
+                        if not gm:
+                            aborted = True
+                            return [], {}, False
+                        dst_r = gm.group(1)
+                        word_k = int(gm.group(2))
+                        byte_off = off_v + word_k * 4
+                        if byte_off < 0 or byte_off > FS_GMEM_SLOT_BYTES - 4 or (byte_off & 3) != 0:
+                            aborted = True
+                            return [], {}, False
+                        q = slot * FS_GMEM_SLOT_UVEC4S + (byte_off >> 4)
+                        c = (byte_off >> 2) & 3
+                        stmts.append(f"{dst_r} = fsgmem[{q}][{c}];")
+                        written_regs.append(dst_r)
+                        slots_used.add(slot)
+                        if byte_off > max_byte_off:
+                            max_byte_off = byte_off
+                        if q > max_q:
+                            max_q = q
+                        folded_loads += 1
+                    if not stmts:
+                        aborted = True
+                        return [], {}, False
+                    out.append(f"{ind}{{ {' '.join(stmts)} }}")
+                    for r in written_regs:
+                        env.pop(r, None)
+                    i = blk_end
+                    continue
+
+            # If an unexpected standalone GMR( appears outside a recognized ga block, abort safely
+            if "GMR(" in ln:
+                aborted = True
+                return [], {}, False
+
+            # Track `rX = cb0[81..96][0..1];`
+            m_cb0 = cb0_ssbo_re.match(ln)
+            if m_cb0:
+                reg, idx_s, comp_s = m_cb0.group(1), int(m_cb0.group(2)), int(m_cb0.group(3))
+                env[reg] = ("lo" if comp_s == 0 else "hi", idx_s - 81)
+                out.append(ln)
+                i += 1
+                continue
+
+            # Track pure register-to-register copy `rDST = rSRC;`
+            m_cp = reg_copy_re.match(ln)
+            if m_cp:
+                dst, src = m_cp.groups()
+                if src in env:
+                    env[dst] = env[src]
+                else:
+                    env.pop(dst, None)
+                out.append(ln)
+                i += 1
+                continue
+
+            # Conservative invalidation on any other register assignment (including single-line `if (...) rX = ...;`)
+            if "=" in ln and not st.startswith("//"):
+                for dm in reg_def_re.finditer(ln):
+                    env.pop(dm.group(1), None)
+                if "pc =" in ln:
+                    _record_pc_writes(ln, env)
+            if st in ("discard;", "return;"):
+                exited = True
+            out.append(ln)
+            i += 1
+        return out, env, exited
+
+    new_lines, _, _ = _process_range(0, n_lines, {})
+    if aborted or folded_loads == 0:
+        return main_part, False, {}
+    new_main = "\n".join(new_lines)
+    if "GMR(" in new_main:
+        return main_part, False, {}
+    return new_main, True, {
+        "slots": sorted(slots_used),
+        "max_byte_off": max_byte_off,
+        "max_q": max_q,
+        "folded_loads": folded_loads,
+    }
+
+
+# Multiplicative scalar ambient/shadow mask handle offsets that should stub to 1.0 (unoccluded)
+# rather than 0.0 (black shadow crush) if displaced by GX2's 16 hardware texture unit ceiling.
+_OVERFLOW_ONE_STUB_HOFFS = {0x90}
+
+
+def _stub_overflow_samplers_in_body(
+    body: str,
+    stub_samplers: dict[str, str],
+    stub_hoffs: dict[str, int] | None = None,
+) -> str:
+    """Replace texture*() / texelFetch*() calls on samplers exceeding GX2's 16 hardware units."""
+    if not stub_samplers:
+        return body
+    pat = re.compile(
+        r"\b(texture(?:LodOffset|GradOffset|ProjLodOffset|ProjGradOffset|GatherOffsets|GatherOffset|"
+        r"QueryLod|QueryLevels|Lod|Grad|Offset|ProjLod|ProjGrad|ProjOffset|Proj|Gather|Size)?|"
+        r"texelFetch(?:Offset)?)\(\s*(t\d+)\s*(?:,|\))"
+    )
+    out = []
+    pos = 0
+    n = len(body)
+    while pos < n:
+        m = pat.search(body, pos)
+        if not m:
+            out.append(body[pos:])
+            break
+        fn_name = m.group(1)
+        tname = m.group(2)
+        if tname not in stub_samplers:
+            out.append(body[pos : m.end()])
+            pos = m.end()
+            continue
+        out.append(body[pos : m.start()])
+        # Find balanced closing paren of the call
+        open_idx = body.find("(", m.start())
+        depth = 1
+        k = open_idx + 1
+        while k < n and depth > 0:
+            ch = body[k]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            k += 1
+        stype = stub_samplers[tname]
+        if fn_name == "textureQueryLod":
+            repl = "vec2(0.0f)"
+        elif fn_name == "textureQueryLevels":
+            repl = "1"
+        elif fn_name == "textureSize":
+            repl = "ivec3(1, 1, 1)" if ("3D" in stype or "Array" in stype) else "ivec2(1, 1)"
+        elif "Shadow" in stype:
+            repl = "1.0f"
+        elif stype.startswith("usampler"):
+            repl = "uvec4(0u)"
+        elif stype.startswith("isampler"):
+            repl = "ivec4(0)"
+        elif stub_hoffs and stub_hoffs.get(tname) in _OVERFLOW_ONE_STUB_HOFFS:
+            repl = "vec4(1.0f)"
+        else:
+            repl = "vec4(0.0f, 0.0f, 0.0f, 1.0f)"
+        out.append(repl)
+        pos = k
+    return "".join(out)
+
+
+_LATTE_SAMPLER_DIM_MAP: dict[str, str] = {
+    "samplerCubeArray": "samplerCube",
+    "isamplerCubeArray": "isamplerCube",
+    "usamplerCubeArray": "usamplerCube",
+    "samplerCubeArrayShadow": "samplerCubeShadow",
+    "sampler1D": "sampler2D",
+    "isampler1D": "isampler2D",
+    "usampler1D": "usampler2D",
+    "sampler1DShadow": "sampler2DShadow",
+    "sampler2DMS": "sampler2D",
+    "isampler2DMS": "isampler2D",
+    "usampler2DMS": "usampler2D",
+}
+
+_SAMPLER_DIM_CALL_RE = re.compile(
+    r"\b(texture(?:LodOffset|GradOffset|GatherOffset|QueryLod|Lod|Grad|Offset|Gather|Size)?|"
+    r"texelFetch(?:Offset)?)\s*\(\s*(t\d+)\s*(?=[,)])"
+)
+
+
+def _split_top_level_args(text: str) -> list[str]:
+    """Split a comma-separated GLSL argument list at parenthesis/bracket depth 0."""
+    args: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "([":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _has_outer_call_parens(expr: str, prefix: str) -> bool:
+    """Return True iff `expr` is `prefix...)` with the opening `(` of `prefix` matching the final `)`."""
+    if not (expr.startswith(prefix) and expr.endswith(")")):
+        return False
+    depth = 0
+    for idx in range(len(prefix) - 1, len(expr)):
+        ch = expr[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx == len(expr) - 1
+    return False
+
+
+def _extract_vec3_from_vec4_expr(expr: str) -> str:
+    """Drop the 4th (array-layer) component from a vec4 CubeArray coord expression cleanly."""
+    s = expr.strip()
+    if _has_outer_call_parens(s, "vec4("):
+        v4_args = _split_top_level_args(s[5:-1])
+        if len(v4_args) == 4:
+            return f"vec3({v4_args[0]}, {v4_args[1]}, {v4_args[2]})"
+        if len(v4_args) == 2 and (
+            _has_outer_call_parens(v4_args[0], "vec3(")
+            or _has_outer_call_parens(v4_args[0], "nn3(")
+        ):
+            return v4_args[0]
+    return f"({s}).xyz"
+
+
+def _rewrite_sampler_dim_calls(code: str, target_samplers: dict[str, str]) -> str:
+    """Rewrite texture*()/texelFetch*()/textureSize() calls for Latte-lowered sampler dimensions."""
+    if not code or not target_samplers:
+        return code
+    out: list[str] = []
+    pos = 0
+    n = len(code)
+    while pos < n:
+        m = _SAMPLER_DIM_CALL_RE.search(code, pos)
+        if not m:
+            out.append(code[pos:])
+            break
+        fn_name = m.group(1)
+        tname = m.group(2)
+        if tname not in target_samplers:
+            out.append(code[pos : m.end()])
+            pos = m.end()
+            continue
+        open_idx = code.find("(", m.start())
+        depth = 1
+        k = open_idx + 1
+        while k < n and depth > 0:
+            ch = code[k]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            k += 1
+        if depth != 0:
+            out.append(code[pos : m.end()])
+            pos = m.end()
+            continue
+
+        all_args = _split_top_level_args(code[open_idx + 1 : k - 1])
+        if not all_args or all_args[0] != tname:
+            out.append(code[pos : k])
+            pos = k
+            continue
+
+        orig_stype = target_samplers[tname]
+        rest = [_rewrite_sampler_dim_calls(a, target_samplers) for a in all_args[1:]]
+        repl: str | None = None
+
+        if orig_stype in ("samplerCubeArray", "isamplerCubeArray", "usamplerCubeArray"):
+            if fn_name == "textureSize" and len(rest) == 1:
+                repl = f"ivec3(textureSize({tname}, {rest[0]}), 1)"
+            elif fn_name in ("texture", "textureLod", "textureGrad", "textureGather", "textureQueryLod") and len(rest) >= 1:
+                c3 = _extract_vec3_from_vec4_expr(rest[0])
+                repl = f"{fn_name}({tname}, {', '.join([c3] + rest[1:])})"
+        elif orig_stype == "samplerCubeArrayShadow":
+            if fn_name == "textureSize" and len(rest) == 1:
+                repl = f"ivec3(textureSize({tname}, {rest[0]}), 1)"
+            elif fn_name == "texture" and len(rest) == 2:
+                c3 = _extract_vec3_from_vec4_expr(rest[0])
+                repl = f"texture({tname}, vec4({c3}, {rest[1]}))"
+            elif fn_name == "texture" and len(rest) == 3:
+                c3 = _extract_vec3_from_vec4_expr(rest[0])
+                repl = f"texture({tname}, vec4({c3}, {rest[1]}), {rest[2]})"
+            elif fn_name in ("textureLod", "textureGrad") and len(rest) >= 2:
+                c3 = _extract_vec3_from_vec4_expr(rest[0])
+                repl = f"texture({tname}, vec4({c3}, {rest[1]}))"
+            elif fn_name == "textureGather" and len(rest) == 2:
+                c3 = _extract_vec3_from_vec4_expr(rest[0])
+                repl = f"textureGather({tname}, {c3}, {rest[1]})"
+        elif orig_stype in ("sampler1D", "isampler1D", "usampler1D"):
+            if fn_name == "textureSize" and len(rest) == 1:
+                repl = f"textureSize({tname}, {rest[0]}).x"
+            elif fn_name in ("texture", "textureLod", "textureQueryLod") and len(rest) >= 1:
+                repl = f"{fn_name}({tname}, {', '.join([f'vec2({rest[0]}, 0.5)'] + rest[1:])})"
+            elif fn_name == "textureGrad" and len(rest) == 3:
+                repl = f"textureGrad({tname}, vec2({rest[0]}, 0.5), vec2({rest[1]}, 0.0), vec2({rest[2]}, 0.0))"
+            elif fn_name == "textureOffset" and len(rest) >= 2:
+                tail_s = "".join(f", {a}" for a in rest[2:])
+                repl = f"textureOffset({tname}, vec2({rest[0]}, 0.5), ivec2({rest[1]}, 0){tail_s})"
+            elif fn_name == "textureLodOffset" and len(rest) == 3:
+                repl = f"textureLodOffset({tname}, vec2({rest[0]}, 0.5), {rest[1]}, ivec2({rest[2]}, 0))"
+            elif fn_name == "textureGradOffset" and len(rest) == 4:
+                repl = (
+                    f"textureGradOffset({tname}, vec2({rest[0]}, 0.5), "
+                    f"vec2({rest[1]}, 0.0), vec2({rest[2]}, 0.0), ivec2({rest[3]}, 0))"
+                )
+            elif fn_name == "texelFetch" and len(rest) == 2:
+                repl = f"texelFetch({tname}, ivec2({rest[0]}, 0), {rest[1]})"
+            elif fn_name == "texelFetchOffset" and len(rest) == 3:
+                repl = f"texelFetchOffset({tname}, ivec2({rest[0]}, 0), {rest[1]}, ivec2({rest[2]}, 0))"
+        elif orig_stype == "sampler1DShadow":
+            if fn_name == "textureSize" and len(rest) == 1:
+                repl = f"textureSize({tname}, {rest[0]}).x"
+            elif fn_name in ("texture", "textureLod") and len(rest) >= 1:
+                c3 = f"vec3(({rest[0]}).x, 0.5, ({rest[0]}).z)"
+                repl = f"{fn_name}({tname}, {', '.join([c3] + rest[1:])})"
+            elif fn_name == "textureGrad" and len(rest) == 3:
+                c3 = f"vec3(({rest[0]}).x, 0.5, ({rest[0]}).z)"
+                repl = f"textureGrad({tname}, {c3}, vec2({rest[1]}, 0.0), vec2({rest[2]}, 0.0))"
+            elif fn_name == "textureOffset" and len(rest) >= 2:
+                c3 = f"vec3(({rest[0]}).x, 0.5, ({rest[0]}).z)"
+                tail_s = "".join(f", {a}" for a in rest[2:])
+                repl = f"textureOffset({tname}, {c3}, ivec2({rest[1]}, 0){tail_s})"
+            elif fn_name == "textureLodOffset" and len(rest) == 3:
+                c3 = f"vec3(({rest[0]}).x, 0.5, ({rest[0]}).z)"
+                repl = f"textureLodOffset({tname}, {c3}, {rest[1]}, ivec2({rest[2]}, 0))"
+            elif fn_name == "textureGradOffset" and len(rest) == 4:
+                c3 = f"vec3(({rest[0]}).x, 0.5, ({rest[0]}).z)"
+                repl = (
+                    f"textureGradOffset({tname}, {c3}, "
+                    f"vec2({rest[1]}, 0.0), vec2({rest[2]}, 0.0), ivec2({rest[3]}, 0))"
+                )
+        elif orig_stype in ("sampler2DMS", "isampler2DMS", "usampler2DMS"):
+            if fn_name == "textureSize" and len(rest) == 0:
+                repl = f"textureSize({tname}, 0)"
+            elif fn_name == "texelFetch" and len(rest) == 2:
+                repl = f"texelFetch({tname}, {rest[0]}, 0)"
+            elif fn_name == "texelFetchOffset" and len(rest) == 3:
+                repl = f"texelFetchOffset({tname}, {rest[0]}, 0, {rest[2]})"
+
+        out.append(code[pos : m.start()])
+        if repl is not None:
+            out.append(repl)
+        else:
+            out.append(f"{fn_name}({', '.join([tname] + rest)})")
+        pos = k
+    return "".join(out)
+
+
+def _lower_latte_sampler_dims(
+    pre_part: str,
+    main_part: str,
+    sampler_types: dict[str, str],
+    stub_samplers: dict[str, str],
+) -> tuple[str, str, dict[str, int]]:
+    """Lower unsupported Latte GX2 sampler dimensions paired 1:1 with gx2_textures.c:
+      1) samplerCubeArray[Shadow] -> samplerCube[Shadow] (Latte has no native CubeArray dim)
+      2) sampler1D[Shadow]        -> sampler2D[Shadow]   (1D promoted to Nx1 2D texture)
+      3) sampler2DMS              -> sampler2D           (MSAA resolved to 1x 2D texture, lod 0)
+    """
+    target_samplers = {
+        tname: stype
+        for tname, stype in sampler_types.items()
+        if stype in _LATTE_SAMPLER_DIM_MAP and tname not in stub_samplers
+    }
+    if not target_samplers:
+        return pre_part, main_part, {}
+
+    counts = {"cubearray": 0, "1d": 0, "2dms": 0}
+    new_pre = pre_part
+    for tname, orig_stype in target_samplers.items():
+        new_stype = _LATTE_SAMPLER_DIM_MAP[orig_stype]
+        if "CubeArray" in orig_stype:
+            counts["cubearray"] += 1
+        elif "1D" in orig_stype:
+            counts["1d"] += 1
+        elif "2DMS" in orig_stype:
+            counts["2dms"] += 1
+        new_pre = re.sub(
+            rf"(layout\([^)]+\)\s*uniform\s+){re.escape(orig_stype)}(\s+{re.escape(tname)}\s*;)",
+            rf"\g<1>{new_stype}\2",
+            new_pre,
+        )
+
+    new_pre = _rewrite_sampler_dim_calls(new_pre, target_samplers)
+    new_main = _rewrite_sampler_dim_calls(main_part, target_samplers) if main_part else main_part
+    return new_pre, new_main, {k: v for k, v in counts.items() if v > 0}
+
+
+def _transform_lmem_for_r600(src: str, mode: str, n: int) -> str:
+    """Pack `uint lmem[256]` into `uvec4 lmem[n]` (4x denser R600 GPRs) or shrink `uint lmem[n]`."""
+    if "uint lmem[256]" not in src:
+        return src
+    if mode == "uvec4":
+        n_words = n * 4
+        out = re.sub(
+            r"uint lmem\[256\]; for \(int li_ = 0; li_ < 256; li_\+\+\) lmem\[li_\] = 0u;",
+            f"uvec4 lmem[{n}]; for (int li_ = 0; li_ < {n}; li_++) lmem[li_] = uvec4(0u);",
+            src,
+        )
+        out = re.sub(
+            r"lmem\[([^\]]+) & 255u\]",
+            rf"lmem[((\1) & {n_words - 1}u) >> 2u][(\1) & 3u]",
+            out,
+        )
+        return out
+    mask = n - 1
+    out = src.replace(
+        "uint lmem[256]; for (int li_ = 0; li_ < 256; li_++)",
+        f"uint lmem[{n}]; for (int li_ = 0; li_ < {n}; li_++)",
+    )
+    out = out.replace("& 255u]", f"& {mask}u]")
+    return out
 
 
 def sanitize_glsl_stage(
@@ -2972,6 +4114,7 @@ def sanitize_glsl_stage(
         opt_stats["discard_hoisted"] = hoisted
 
     src = flatten_forward_dag_switch(src)
+    src = scalarize_cf_stacks(src)
 
     # Split prelude vs main() body for clean whole-body Opt 1 / Opt 2 / Opt 3 / Opt 5 / Opt 6 transforms
     if "void main()" in src:
@@ -2984,6 +4127,9 @@ def sanitize_glsl_stage(
     for m_st in re.finditer(r"layout\(set\s*=\s*\d+,\s*binding\s*=\s*\d+\)\s*uniform\s+(\w+)\s+(t\d+);", pre_part):
         sampler_types[m_st.group(2)] = m_st.group(1)
     shadow_samplers = {t for t, st in sampler_types.items() if st == "sampler2DShadow"}
+    shadow_no_lod_samplers = {
+        t for t, st in sampler_types.items() if st in ("sampler2DArrayShadow", "samplerCubeShadow")
+    }
 
     # Opt 1: Offline CB1 constant folding (before Opt 3 & Opt 5 so cb1[0][3] = -1/9 is already folded!)
     cb1_still_needed = True
@@ -3009,7 +4155,11 @@ def sanitize_glsl_stage(
     # Opt 2: Strip uvs() on provably non-RT samplers, simplify screen-space RT uvs() to branchless uvs_rt(),
     # and cancel exact `vN[c] * gl_FragCoord.w * (1/gl_FragCoord.w)` IPA identity!
     if enable_opts and stage == "fs" and main_part:
-        main_part, uvs_strip, uvs_rt = optimize_uvs_and_ipa_in_body(main_part, sampler_types)
+        main_part, uvs_strip, uvs_rt = optimize_uvs_and_ipa_in_body(
+            main_part,
+            sampler_types,
+            has_noperspective=("noperspective " in pre_part),
+        )
         opt_stats["uvs_stripped"] = uvs_strip
         opt_stats["uvs_rt_simplified"] = uvs_rt
 
@@ -3032,25 +4182,154 @@ def sanitize_glsl_stage(
             else:
                 pre_part = pre_part + ("\n" if pre_part and not pre_part.endswith("\n") else "") + rs_decl
 
+    # Lower 4-cascade CSM shadow matrix `cbr(cb4, (VAR) + 672..732u)` to branchless KCache select
+    # so cb4 stays in fast KCache (0 texture units, 0 VFETCH RID:129, -9..12 GPRs per material PS).
+    csm4_lowered = False
+    if stage == "fs" and main_part:
+        main_part, csm4_lowered = _try_lower_csm4_cb4(main_part)
+
+    # Rewrite unsigned `<`/`<=`/`>`/`>=` predicate comparisons so CafeGLSL never emits
+    # Cemu 2.6-unsupported R600 OP2 `PRED_SETGT_UINT` (0x1E) or `PRED_SETGE_UINT` (0x1F).
+    if main_part:
+        main_part, uint_cmp_rewrites = _sanitize_cemu_uint_pred_cmps(main_part)
+        if uint_cmp_rewrites:
+            opt_stats["cemu_uint_pred_cmps_rewritten"] = uint_cmp_rewrites
+
     # Pre-scan body for dynamically indexed cbufs (cbr(cbK, ...)) to route via usampler2D texelFetch
     # (prevents R700 GPU hang from CafeGLSL VFETCH RID:128..159 on dynamic UBO loads).
     dyn_cbufs = {int(m) for m in re.findall(r"\bcbr\(cb(\d+)\s*,", main_part)}
     static_cbufs = {int(m) for m in re.findall(r"\bcb(\d+)\[\d+\]", main_part)}
     if extra_tex_cbufs:
         dyn_cbufs |= set(extra_tex_cbufs)
+
+    # Enforce Wii U Latte GX2's 16 hardware texture units (0..15, SHADER_PAK_MAX_TEX == 16):
+    # reserve units for any remaining dynamic-cbuf usampler2Ds (and fallback FS `fsgmem_tex`) first
+    # to prevent VFETCH hangs, and stub any overflow regular samplers beyond unit 15.
+    declared_samplers = [
+        (m_st.group(2), m_st.group(1))
+        for m_st in re.finditer(r"layout\(set\s*=\s*\d+,\s*binding\s*=\s*\d+\)\s*uniform\s+(\w+)\s+(t\d+);", pre_part)
+    ]
+    declared_cb_slots = [
+        int(_m_cb.group(1))
+        for _m_cb in re.finditer(
+            r"^layout\(std140,\s*set\s*=\s*\d+,\s*binding\s*=\s*(\d+)\)\s*uniform\s+CB\d+\s*\{\s*uvec4\s+cb\d+\[\d+\];\s*\};$",
+            pre_part,
+            re.M,
+        )
+        if not (enable_opts and int(_m_cb.group(1)) == 1 and not cb1_still_needed)
+    ]
+
+    # Bug A fix: Lower Fragment-Shader GMem SSBO reads (`GMR(...)`) to:
+    #  1) Static KCache UBO `FsGMem` (`fs_cbuf_map[17] = ubo_bind`, 0..13) when ALL reads resolve to
+    #     compile-time constant `(slot, byte_off <= 508)` and a PS UBO slot (< 14) is available.
+    #     Uses ZERO texture units and ZERO dynamic VFETCH!
+    #  2) Fallback `usampler2D fsgmem_tex` (`fs_cbuf_map[17] = 0x80 | tb`) for offsets >= 512 B or
+    #     dynamic offsets when a PS texture unit (< 16) is available.
+    fs_gmem_mode = "none"  # "none" | "ubo" | "tex"
+    if stage == "fs" and "buffer GMem {" in pre_part and main_part and "GMR(" in main_part:
+        n_static_cb_ubos = sum(1 for _slot in declared_cb_slots if _slot not in dyn_cbufs)
+        rscale_est = 1 if ("uniform RScale" in pre_part and "rscale[" in main_part) else 0
+        if n_static_cb_ubos + rscale_est + 1 <= 14:
+            folded_main, folded_ok, fg_info = _try_lower_fs_gmem_static(main_part)
+            if folded_ok:
+                main_part = folded_main
+                fs_gmem_mode = "ubo"
+                opt_stats["fs_gmem_mode"] = "ubo"
+                opt_stats["fs_gmem_info"] = fg_info
+        if fs_gmem_mode == "none":
+            fs_gmem_mode = "tex"
+            opt_stats["fs_gmem_mode"] = "tex"
+
+    n_dyn_need = sum(1 for _slot in declared_cb_slots if _slot in dyn_cbufs) + (1 if fs_gmem_mode == "tex" else 0)
+    max_regular_tex = max(0, 16 - n_dyn_need)
+    stub_samplers: dict[str, str] = {}
+    fs_sampler_slot_remap: dict[int, int] = {}  # orig tslot -> ShaderPakEntry fs_tex_map/handle slot (0..15)
+    if len(declared_samplers) > max_regular_tex:
+        kept_indices = list(range(max_regular_tex))
+        meta_hoff_by_slot = {
+            int(t["slot"]): int(t.get("handle_offset", 0)) for t in meta.get("textures", [])
+        }
+        if stage == "fs" and max_regular_tex > 0:
+            # Bug B / Deferred LightPrePass protection: NEVER drop `samplerCube` (`gsys_cube_map`, cb2+0x68),
+            # screen-space indirect fill (`cb2+0x80`, added to PIX1), OR `gsys_light_prepass`
+            # (`cTex_DeferredLightPrePass`, cb2+0x108, sampler2DArray) as an overflow sampler when a
+            # lower-impact `sampler2D` occupies a kept slot < max_regular_tex.
+            # Protected deferred/lighting samplers never displaced when rescuing overflow samplers:
+            # 0x20=albedo, 0x28=normal, 0x48/0x58=depth, 0x50=shadow, 0x68=cubemap, 0x80=indirect_fill,
+            # 0x100=deferred_aux, 0x108=light_prepass
+            _PROTECTED_HOFFS = {0x20, 0x28, 0x48, 0x50, 0x58, 0x68, 0x80, 0x100, 0x108}
+            for ov_idx in range(max_regular_tex, len(declared_samplers)):
+                _ov_name, _ov_type = declared_samplers[ov_idx]
+                _ov_slot = int(_ov_name[1:])
+                _ov_hoff = meta_hoff_by_slot.get(_ov_slot, 0)
+                is_priority = (
+                    (_ov_type in ("samplerCube", "samplerCubeArray"))
+                    or (_ov_hoff == 0x68)
+                    or (_ov_hoff == 0x80)
+                    or (_ov_hoff == 0x108)
+                )
+                if not is_priority:
+                    continue
+                victim_pos = None
+                for k_pos in range(len(kept_indices) - 1, -1, -1):
+                    _k_idx = kept_indices[k_pos]
+                    if _k_idx >= max_regular_tex:
+                        continue  # already replaced by an earlier rescued sampler
+                    _k_name, _k_type = declared_samplers[_k_idx]
+                    _k_slot = int(_k_name[1:])
+                    _k_hoff = meta_hoff_by_slot.get(_k_slot, 0)
+                    if _k_type == "sampler2D" and _k_hoff not in _PROTECTED_HOFFS:
+                        victim_pos = k_pos
+                        break
+                if victim_pos is None:
+                    for k_pos in range(len(kept_indices) - 1, -1, -1):
+                        _k_idx = kept_indices[k_pos]
+                        if _k_idx >= max_regular_tex:
+                            continue
+                        _k_name, _k_type = declared_samplers[_k_idx]
+                        _k_slot = int(_k_name[1:])
+                        _k_hoff = meta_hoff_by_slot.get(_k_slot, 0)
+                        if _k_type == "sampler2D" and _k_hoff not in (0x68, 0x80, 0x108):
+                            victim_pos = k_pos
+                            break
+                if victim_pos is not None:
+                    _k_idx = kept_indices[victim_pos]
+                    _k_slot = int(declared_samplers[_k_idx][0][1:])
+                    kept_indices[victim_pos] = ov_idx
+                    if _ov_slot >= 16 and 0 <= _k_slot < 16:
+                        fs_sampler_slot_remap[_ov_slot] = _k_slot
+        kept_set = set(kept_indices)
+        stub_hoffs: dict[str, int] = {}
+        for _s_idx, (_tname, _stype) in enumerate(declared_samplers):
+            if _s_idx not in kept_set:
+                stub_samplers[_tname] = _stype
+                stub_hoffs[_tname] = meta_hoff_by_slot.get(int(_tname[1:]), 0)
+        if main_part:
+            main_part = _stub_overflow_samplers_in_body(main_part, stub_samplers, stub_hoffs)
+            # Remap `rscale[orig_slot + 1]` -> `rscale[entry_slot + 1]` for any rescued overflow sampler
+            # (orig_slot >= 16 -> entry_slot 0..15) so runtime `get_rscale_ubo_for_prog()` DRS scales match!
+            for _orig_sl, _entry_sl in fs_sampler_slot_remap.items():
+                main_part = re.sub(
+                    rf"\brscale\[{_orig_sl + 1}\]",
+                    f"rscale[{_entry_sl + 1}]",
+                    main_part,
+                )
+    n_regular_tex = min(len(declared_samplers), max_regular_tex)
+
+    # Audit A3: Lower Latte-unsupported sampler dimensions (CubeArray -> Cube, 1D -> 2D, 2DMS -> 2D)
+    # paired 1:1 with runtime/nvn/gx2/gx2_textures.c (after Opt 2 / VS RScale / overflow stubbing so
+    # promoted 1D/2DMS samplers are never mistaken for DRS-scaled 2D render targets).
+    pre_part, main_part, lowered_dim_counts = _lower_latte_sampler_dims(
+        pre_part, main_part, sampler_types, stub_samplers
+    )
+    if lowered_dim_counts:
+        opt_stats["lowered_sampler_dims"] = lowered_dim_counts
+
     # Determine EXACT subset of dyn_cbufs that will actually fit in texture slots [n_regular_tex..15]
     # so Opt 3 only emits `_cbl_cbK(...)` for cbufs that are guaranteed to have `_cbl_cbK` declared!
-    n_regular_tex = len(re.findall(r"layout\(set\s*=\s*\d+,\s*binding\s*=\s*\d+\)\s*uniform\s+\w+\s+t\d+;", pre_part))
     will_lower_dyn_cbufs: set[int] = set()
     _sim_aux = n_regular_tex
-    for _m_cb in re.finditer(
-        r"^layout\(std140,\s*set\s*=\s*\d+,\s*binding\s*=\s*(\d+)\)\s*uniform\s+CB\d+\s*\{\s*uvec4\s+cb\d+\[\d+\];\s*\};$",
-        pre_part,
-        re.M,
-    ):
-        _slot = int(_m_cb.group(1))
-        if enable_opts and _slot == 1 and not cb1_still_needed:
-            continue
+    for _slot in declared_cb_slots:
         if _slot in dyn_cbufs and _sim_aux < 16:
             will_lower_dyn_cbufs.add(_slot)
             _sim_aux += 1
@@ -3061,7 +4340,8 @@ def sanitize_glsl_stage(
         opt_stats["cbr_vec_saved"] = cbr_saved
 
     # Opt 3c: Vectorize Maxwell LDG.E.128 / LDG.E.64 GMR(...) sequences into single uvec4 _gml(...) texelFetch
-    if enable_opts and "buffer GMem {" in pre_part and main_part:
+    # (for VS gmem_tex and fallback FS fsgmem_tex; static KCache FsGMem already lowered GMR directly)
+    if enable_opts and (stage == "vs" or fs_gmem_mode == "tex") and "buffer GMem {" in pre_part and main_part:
         main_part, gmr_saved = vectorize_gmr_in_body(main_part)
         opt_stats["gmr_vec_saved"] = gmr_saved
 
@@ -3100,15 +4380,17 @@ def sanitize_glsl_stage(
     # Opt 6: Prune unnecessary NaN/Inf guards on provably-safe expressions (restores clean Latte ALU codegen)
     opt6_ran = False
     if enable_opts and main_part:
-        has_c0_write = bool(re.search(r"\bc0\[[012]\]\s*=", main_part))
-        omap_has_c0 = (meta.get("omap_target", 0xF) & 0xF) != 0
-        has_non2d_sampler = any(st != "sampler2D" for st in sampler_types.values())
+        has_color_write = bool(re.search(r"\bc[0-7]\[[0-3]\]\s*=", main_part))
+        has_mrt_write = bool(re.search(r"\bc[1-7]\[[0-3]\]\s*=", main_part))
+        omap_has_color = (meta.get("omap_target", 0xF) & 0xFFFF) != 0
+        has_non2d_sampler = any(st not in ("sampler2D", "sampler2DArray") for st in sampler_types.values())
         is_ui_2d_shader = (
-            len(sampler_types) <= 2
+            not has_mrt_write
+            and len(sampler_types) <= 2
             and not has_non2d_sampler
-            and len(main_part.splitlines()) < 80
+            and len(main_part.splitlines()) < 180
         )
-        skip_sanitize_c0 = (stage == "fs") and (not has_c0_write or not omap_has_c0 or is_ui_2d_shader)
+        skip_sanitize_c0 = (stage == "fs") and (not has_color_write or not omap_has_color or is_ui_2d_shader)
         main_part, nan_pruned = prune_latte_nan_guards_in_body(
             main_part,
             stage=stage,
@@ -3140,8 +4422,8 @@ def sanitize_glsl_stage(
 
     lowered_dyn_cbufs: set[int] = set()
     dual_bound_cbufs: dict[int, int] = {}  # hw_slot -> ubo_bind (only when dual_bind_cbuf=True)
-    # Count declared textures first so regular textures get bindings 0..T-1 and dynamic cbufs get T..
-    n_regular_tex = len(re.findall(r"layout\(set\s*=\s*\d+,\s*binding\s*=\s*\d+\)\s*uniform\s+\w+\s+t\d+;", pre_part))
+    # Regular textures (capped to <= max_regular_tex <= 16) get bindings 0..n_regular_tex-1,
+    # and dynamic cbufs / VS gmem get n_regular_tex..15.
     next_aux_tex = n_regular_tex
 
     in_main = False
@@ -3159,6 +4441,17 @@ def sanitize_glsl_stage(
         # 1. Version & Vulkan-only extensions
         if stripped.startswith("#version "):
             out_lines.append("#version 420 core")
+            if csm4_lowered:
+                # Branchless, Cemu-safe 4-cascade select using equality only (0 unsigned `<`/`>`,
+                # preventing CafeGLSL from emitting Cemu-unsupported OP2 0x1E `PRED_SETGT_UINT`
+                # and eliminating 24..48 CF `ELSE` branches per CSM4 fragment shader).
+                out_lines.append(
+                    "uint _csm4(uint ci, uint v0, uint v1, uint v2, uint v3) { "
+                    "uint r = (ci == 2u) ? v2 : v3; r = (ci == 1u) ? v1 : r; return (ci == 0u) ? v0 : r; }"
+                )
+                out_lines.append(
+                    "#define _CSM4(ci, q, c) _csm4((ci), cb4[(q)][(c)], cb4[(q) + 4u][(c)], cb4[(q) + 8u][(c)], cb4[(q) + 12u][(c)])"
+                )
             i += 1
             continue
         if stripped.startswith("#extension "):
@@ -3174,10 +4467,7 @@ def sanitize_glsl_stage(
                     "return vec2(s.x < 0.999f ? min(u.x * s.x, s.z) : u.x, s.y < 0.999f ? min(u.y * s.y, s.w) : u.y); }"
                 )
                 if enable_opts:
-                    out_lines.append(
-                        "vec2 uvs_rt(vec2 uv, vec4 s) { vec2 u = mix(uv, vec2(0.0f), isnan(uv)); "
-                        "return vec2(s.x < 0.999f ? min(u.x * s.x, s.z) : u.x, s.y < 0.999f ? min(u.y * s.y, s.w) : u.y); }"
-                    )
+                    out_lines.append("vec2 uvs_rt(vec2 uv, vec4 s) { return min(uv * s.xy, s.zw); }")
                 i += 1
                 continue
 
@@ -3190,6 +4480,21 @@ def sanitize_glsl_stage(
             continue
         if stripped.startswith("uint popcount(uint v)"):
             out_lines.append("uint popcount(uint v) { return _latte_popcount(v); }")
+            i += 1
+            continue
+
+        # 2b. Rewrite `int tlevelsN() { return textureQueryLevels(tN); }` and stubbed `tsizeN` header helpers
+        if not in_main and stub_samplers and stripped.startswith("ivec3 tsize"):
+            m_tsz = re.match(r"^ivec3\s+tsize(\d+)\(", stripped)
+            if m_tsz and f"t{m_tsz.group(1)}" in stub_samplers:
+                out_lines.append(f"ivec3 tsize{m_tsz.group(1)}(int l) {{ return ivec3(1, 1, 1); }}")
+                i += 1
+                continue
+        if not in_main and "textureQueryLevels(" in stripped:
+            if not inserted_polyfills:
+                out_lines.extend(LATTE_POLYFILLS.strip().splitlines())
+                inserted_polyfills = True
+            out_lines.append(re.sub(r"\btextureQueryLevels\(t(\d+)\)", r"_latte_tex_levels(tsize\1(0))", line))
             i += 1
             continue
 
@@ -3241,6 +4546,16 @@ def sanitize_glsl_stage(
                 next_ubo += 1
                 if 0 <= hw_slot < 18:
                     cbuf_map[hw_slot] = b
+                # Shrink statically-indexed CB4 (which maxwell_cli declared as cb4[4096] before
+                # _try_lower_csm4_cb4 eliminated dynamic cbr(cb4,...)) to tight max static index + 1
+                # so CafeGLSL does not emit ~145 KiB of dead GX2UniformVar metadata per shader!
+                if csm4_lowered and hw_slot == 4 and arr_len > 64:
+                    _max_st_cb4 = max(
+                        (int(_m) for _m in re.findall(r"\bcb4\[(\d+)\]", main_part)),
+                        default=0,
+                    )
+                    # _CSM4 accesses cb4[(q)+12] with max q == 45 -> index 57
+                    arr_len = min(arr_len, max(_max_st_cb4, 57) + 1)
                 out_lines.append(f"layout(std140, binding = {b}) uniform {blk_name} {{ uvec4 {var_name}[{arr_len}]; }};")
             i += 1
             continue
@@ -3262,23 +4577,59 @@ def sanitize_glsl_stage(
             i += 1
             continue
 
-        # 6. Lower GMem SSBO -> usampler2D texelFetch (avoids R700 UBO VFETCH RID:128..159 hang)
+        # 6. Lower GMem SSBO:
+        #    - VS: usampler2D `gmem_tex` (`vs_gmem_bind = 0x80 | tb`)
+        #    - FS (mode=="ubo"): Static KCache UBO `FsGMem` (`fs_cbuf_map[17] = ubo_bind`, 0..13),
+        #      fixed 16-slot x 512 B (8192 B = uvec4[512]) layout -> 0 texture units, 0 VFETCH!
+        #    - FS (mode=="tex"): Fallback usampler2D `fsgmem_tex` (`fs_cbuf_map[17] = 0x80 | tb`)
+        #      for >=512 B or dynamic offsets when next_aux_tex < 16.
         if "buffer GMem {" in stripped:
-            if "GMR(" in main_part or "_gml(" in main_part:
-                tb = next_aux_tex
-                next_aux_tex += 1
-                gmem_bind = SHADER_PAK_BIND_TEX_FLAG | tb
-                out_lines.append(f"layout(binding = {tb}) uniform usampler2D gmem_tex;")
+            if stage == "fs" and fs_gmem_mode == "ubo":
+                assert cbuf_map[17] == SHADER_PAK_BIND_NONE, f"FS {shader_hash} cbuf_map[17] already bound!"
+                assert rscale_bind == SHADER_PAK_BIND_NONE, f"FS {shader_hash} RScale appeared before GMem!"
+                assert next_ubo < 14, f"FS {shader_hash} FsGMem UBO overflow (next_ubo={next_ubo} >= 14)"
+                b = next_ubo
+                next_ubo += 1
+                cbuf_map[17] = b
+                gmem_bind = b
+                fg_arr_len = min(FS_GMEM_TOTAL_UVEC4S, int(opt_stats.get("fs_gmem_info", {}).get("max_q", FS_GMEM_TOTAL_UVEC4S - 1)) + 1)
                 out_lines.append(
-                    "uvec4 _gml(uint q) { return texelFetch(gmem_tex, ivec2(int(q & 255u), int((q >> 8u) & 255u)), 0); }"
+                    f"layout(std140, binding = {b}) uniform FsGMem {{ uvec4 fsgmem[{fg_arr_len}]; }};"
                 )
-                out_lines.append(
-                    "uint _gmr(uint i) { uvec4 v = _gml(i >> 2u); return v[i & 3u]; }"
-                )
+            elif "GMR(" in main_part or "_gml(" in main_part:
+                if stage == "vs" and next_aux_tex < 16:
+                    tb = next_aux_tex
+                    next_aux_tex += 1
+                    gmem_bind = SHADER_PAK_BIND_TEX_FLAG | tb
+                    out_lines.append(f"layout(binding = {tb}) uniform usampler2D gmem_tex;")
+                    out_lines.append(
+                        "uvec4 _gml(uint q) { return texelFetch(gmem_tex, ivec2(int(q & 255u), int((q >> 8u) & 255u)), 0); }"
+                    )
+                    out_lines.append(
+                        "uint _gmr(uint i) { uvec4 v = _gml(i >> 2u); return v[i & 3u]; }"
+                    )
+                elif stage == "fs" and fs_gmem_mode == "tex" and next_aux_tex < 16:
+                    assert cbuf_map[17] == SHADER_PAK_BIND_NONE, f"FS {shader_hash} cbuf_map[17] already bound!"
+                    tb = next_aux_tex
+                    next_aux_tex += 1
+                    gmem_bind = SHADER_PAK_BIND_TEX_FLAG | tb
+                    cbuf_map[17] = gmem_bind
+                    out_lines.append(f"layout(binding = {tb}) uniform usampler2D fsgmem_tex;")
+                    out_lines.append(
+                        "uvec4 _gml(uint q) { return texelFetch(fsgmem_tex, ivec2(int(q & 255u), int((q >> 8u) & 255u)), 0); }"
+                    )
+                    out_lines.append(
+                        "uint _gmr(uint i) { uvec4 v = _gml(i >> 2u); return v[i & 3u]; }"
+                    )
+                else:
+                    if stage == "fs":
+                        opt_stats["fs_gmem_mode"] = "zero_stub"
+                    out_lines.append("uvec4 _gml(uint q) { return uvec4(0u); }")
+                    out_lines.append("uint _gmr(uint i) { return 0u; }")
             i += 1
             continue
         if stripped == "#define GMR(i) gmem_.w[i]":
-            if "GMR(" in main_part or "_gml(" in main_part:
+            if ("GMR(" in main_part or "_gml(" in main_part) and not (stage == "fs" and fs_gmem_mode == "ubo"):
                 out_lines.append("#define GMR(i) _gmr(i)")
             i += 1
             continue
@@ -3291,7 +4642,7 @@ def sanitize_glsl_stage(
             i += 1
             continue
 
-        # 7. Remap combined image samplers sequentially to binding = 0..M-1
+        # 7. Remap combined image samplers sequentially to binding = 0..M-1 (omitting stubbed >16 overflow samplers)
         m_tex = re.match(
             r"^layout\(set\s*=\s*\d+,\s*binding\s*=\s*\d+\)\s*uniform\s+(\w+)\s+(t(\d+));$",
             stripped,
@@ -3300,10 +4651,14 @@ def sanitize_glsl_stage(
             stype = m_tex.group(1)
             tname = m_tex.group(2)
             tslot = int(m_tex.group(3))
+            if tname in stub_samplers:
+                i += 1
+                continue
             b = next_tex
             next_tex += 1
-            if 0 <= tslot < 16:
-                tex_map[tslot] = b
+            entry_slot = fs_sampler_slot_remap.get(tslot, tslot)
+            if 0 <= entry_slot < 16:
+                tex_map[entry_slot] = b
             out_lines.append(f"layout(binding = {b}) uniform {stype} {tname};")
             i += 1
             continue
@@ -3364,11 +4719,17 @@ def sanitize_glsl_stage(
                     i = j
                     continue
 
-            # Lower GL_KHR_shader_subgroup_ballot idioms to GLSL 420 core
+            # Lower GL_KHR_shader_subgroup idioms to GLSL 420 core
             if "subgroup" in line:
                 line = re.sub(r"\bsubgroupBallot\(([^)]+)\)\.x\b", r"((\1) ? 1u : 0u)", line)
                 line = re.sub(r"\bsubgroupAll\(([^)]+)\)", r"(\1)", line)
                 line = re.sub(r"\bsubgroupAny\(([^)]+)\)", r"(\1)", line)
+                if "subgroupShuffle(" in line:
+                    line = _lower_subgroup_2arg(line, "subgroupShuffle")
+                if "subgroupBroadcast(" in line:
+                    line = _lower_subgroup_2arg(line, "subgroupBroadcast")
+                if "subgroupShuffleXor(" in line:
+                    line = _lower_subgroup_2arg(line, "subgroupShuffleXor")
 
             # Vulkan GLSL -> OpenGL 4.20 built-ins
             line = line.replace("gl_VertexIndex", "gl_VertexID")
@@ -3386,6 +4747,42 @@ def sanitize_glsl_stage(
             # Lower uint64_t / int64_t idioms
             line = lower_int64_line(line)
 
+            # Lower GL_EXT_texture_shadow_lod (`textureLod`/`textureGrad` on sampler2DArrayShadow / samplerCubeShadow)
+            # to standard GLSL 420 `texture(tN, coord4)` (CafeGLSL 420 core does not support shadow array LOD overloads).
+            if shadow_no_lod_samplers and ("textureLod(" in line or "textureGrad(" in line):
+                for fn_name in ("textureLod", "textureGrad"):
+                    pos_s = 0
+                    while True:
+                        m_sl = re.search(rf"\b{fn_name}\((t\d+)\s*,", line[pos_s:])
+                        if not m_sl:
+                            break
+                        abs_s = pos_s + m_sl.start()
+                        tname_s = m_sl.group(1)
+                        if tname_s not in shadow_no_lod_samplers:
+                            pos_s = pos_s + m_sl.end()
+                            continue
+                        # Find balanced closing paren and split top-level args after `tN,`
+                        arg_start = pos_s + m_sl.end()
+                        depth = 1
+                        k_i = arg_start
+                        first_comma = -1
+                        while k_i < len(line) and depth > 0:
+                            ch = line[k_i]
+                            if ch == "(":
+                                depth += 1
+                            elif ch == ")":
+                                depth -= 1
+                            elif ch == "," and depth == 1 and first_comma < 0:
+                                first_comma = k_i
+                            k_i += 1
+                        if depth == 0 and first_comma > arg_start:
+                            coord_arg = line[arg_start:first_comma].strip()
+                            repl = f"texture({tname_s}, {coord_arg})"
+                            line = line[:abs_s] + repl + line[k_i:]
+                            pos_s = abs_s + len(repl)
+                        else:
+                            pos_s = pos_s + m_sl.end()
+
             # TeraScale 2 / Latte R700 NaN/Inf guards & ceil rewrite
             line = re.sub(r"\btextureQueryLevels\(t(\d+)\)", r"_latte_tex_levels(tsize\1(0))", line)
             if not opt6_ran:
@@ -3402,7 +4799,7 @@ def sanitize_glsl_stage(
                 else:
                     line = re.sub(r"\(1\.0f\s*/\s*as_f\((r\d+)\)\)", r"_latte_rcp(as_f(\1))", line)
                 line = re.sub(
-                    r"^(\s*c0\[[012]\]\s*=\s*)(.+);$",
+                    r"^(\s*c[0-3]\[[012]\]\s*=\s*)(.+);$",
                     r"\1_latte_sanitize_c0(\2);",
                     line,
                 )
@@ -3411,7 +4808,8 @@ def sanitize_glsl_stage(
             if "gl_FragDepth" in line or "gl_FragCoord.z" in line:
                 line = re.sub(r"==\s*1\.0f?\b", ">= 0.9999f", line)
 
-            # Replace explicit uint(sum) leftover from multi-line IADD
+            # Replace explicit uint(sum >> 32) / uint(sum) leftovers from multi-line IADD/IADD3/LEA
+            line = line.replace("uint(sum >> 32)", "sum.y")
             line = line.replace("uint(sum)", "sum.x")
 
         out_lines.append(line)
@@ -3441,6 +4839,7 @@ def sanitize_glsl_stage(
     refl = {
         "cbuf_map": cbuf_map,
         "tex_map": tex_map,
+        "tex_slot_remap": fs_sampler_slot_remap,
         "ubo_count": next_ubo,
         "tex_count": next_tex,
         "aux_tex_count": next_aux_tex - n_regular_tex,
@@ -3473,13 +4872,15 @@ def match_vs_ps_interface(vs_src: str, vs_refl: dict, ps_src: str, ps_refl: dict
         ps_lines[lidx] = f"layout(location = {new_loc}) {interp}in vec4 {name};"
 
     # Rewrite VS output declarations:
-    # - if in loc_remap: remap to new_loc
+    # - if in loc_remap: remap to new_loc (and match `noperspective ` whenever PS declares it, as CafeGLSL requires)
     # - if NOT read by PS: demote from `out` varying to local variable inside main() so VS emits no orphan EXP PARAM!
     demoted = []
     for old_loc in vs_locs:
         lidx, name = vs_outs[old_loc]
         if old_loc in loc_remap:
-            vs_lines[lidx] = f"layout(location = {loc_remap[old_loc]}) out vec4 {name};"
+            _, _, ps_interp = ps_ins[old_loc]
+            vs_interp = "noperspective " if ps_interp.strip() == "noperspective" else ""
+            vs_lines[lidx] = f"layout(location = {loc_remap[old_loc]}) {vs_interp}out vec4 {name};"
         else:
             vs_lines[lidx] = f"// demoted unused varying {name}"
             demoted.append(name)
@@ -3490,7 +4891,12 @@ def match_vs_ps_interface(vs_src: str, vs_refl: dict, ps_src: str, ps_refl: dict
     missing_in_vs = [old_loc for old_loc in ps_locs if old_loc not in vs_outs]
     main_idx = next((idx for idx, l in enumerate(vs_lines) if l.strip().startswith("void main()")), -1)
     if main_idx >= 0:
-        decl_inserts = [f"layout(location = {loc_remap[old_loc]}) out vec4 v{old_loc};" for old_loc in missing_in_vs]
+        decl_inserts = [
+            f"layout(location = {loc_remap[old_loc]}) "
+            f"{'noperspective ' if ps_ins[old_loc][2].strip() == 'noperspective' else ''}"
+            f"out vec4 v{old_loc};"
+            for old_loc in missing_in_vs
+        ]
         init_inserts = [f"  vec4 {name} = vec4(0.0, 0.0, 0.0, 1.0);" for name in demoted]
         end_inserts = [f"  v{old_loc} = vec4(0.0, 0.0, 0.0, 1.0) + vec4(gl_Position.x * 1e-30);" for old_loc in missing_in_vs]
         # Keep all PS-expected VS outputs alive across all 4 components so CafeGLSL never dead-strips
@@ -3514,16 +4920,22 @@ def compile_one_pair(task: dict) -> dict:
     """Worker: sanitize, compile via CafeGLSL, and run R600 hardware audit/patch."""
     compiler = task["compiler"]
     pair_id = task["pair_id"]
-    vs_raw = Path(task["vs_glsl_raw"]).read_text()
-    ps_raw = Path(task["ps_glsl_raw"]).read_text()
+    vs_raw = Path(task["vs_glsl_raw"]).read_text(encoding="utf-8")
+    ps_raw = Path(task["ps_glsl_raw"]).read_text(encoding="utf-8")
     enable_opts = task.get("enable_opts", True)
     dual_bind = task.get("dual_bind_cbuf", False)
+    vs_cb1 = task.get("vs_cb1_bytes")
+    if vs_cb1 is None:
+        vs_cb1 = _WORKER_CB1.get(task["vs_hash"])
+    ps_cb1 = task.get("ps_cb1_bytes")
+    if ps_cb1 is None:
+        ps_cb1 = _WORKER_CB1.get(task["fs_hash"])
 
     vs_clean, vs_refl = sanitize_glsl_stage(
         vs_raw,
         "vs",
         task["vs_meta"],
-        cb1_bytes=task.get("vs_cb1_bytes"),
+        cb1_bytes=vs_cb1,
         enable_opts=enable_opts,
         dual_bind_cbuf=dual_bind,
         shader_hash=task["vs_hash"],
@@ -3532,7 +4944,7 @@ def compile_one_pair(task: dict) -> dict:
         ps_raw,
         "fs",
         task["ps_meta"],
-        cb1_bytes=task.get("ps_cb1_bytes"),
+        cb1_bytes=ps_cb1,
         enable_opts=enable_opts,
         dual_bind_cbuf=dual_bind,
         shader_hash=task["fs_hash"],
@@ -3545,15 +4957,19 @@ def compile_one_pair(task: dict) -> dict:
     vs_path = out_dir / f"{pair_id}.vert"
     ps_path = out_dir / f"{pair_id}.frag"
     gsh_path = out_dir / f"{pair_id}.gsh"
-    vs_path.write_text(vs_clean)
-    ps_path.write_text(ps_clean)
+    vs_path.write_text(vs_clean, encoding="utf-8")
+    ps_path.write_text(ps_clean, encoding="utf-8")
 
     def run_cafeglsl(vp: Path, pp: Path, gp: Path):
         return subprocess.run(
             [compiler, "-vs", str(vp), "-ps", str(pp), "--uniform-mode", "block", "-v", "-o", str(gp)],
             capture_output=True,
             text=True,
-            timeout=60,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=180,
+            creationflags=_SUBPROCESS_FLAGS,
         )
 
     try:
@@ -3563,30 +4979,65 @@ def compile_one_pair(task: dict) -> dict:
             "pair_id": pair_id,
             "ok": False,
             "stage": "compile_timeout",
-            "error": "glslcompiler timeout (>60s)",
+            "error": "glslcompiler timeout (>180s)",
         }
 
     disasm = (res.stdout or "") + "\n" + (res.stderr or "")
-    # If CafeGLSL spilled `uint lmem[256]` to unsupported R600 MEM_SCRATCH, shrink lmem to 32 words (128B GPR array)
-    if (res.returncode != 0 or not gsh_path.exists()) and "resource class not yet supported" in disasm:
-        for lmem_n in (64, 32):
-            mask = lmem_n - 1
-            ps_shrunk = ps_clean.replace("uint lmem[256]; for (int li_ = 0; li_ < 256; li_++)", f"uint lmem[{lmem_n}]; for (int li_ = 0; li_ < {lmem_n}; li_++)")
-            ps_shrunk = ps_shrunk.replace("& 255u]", f"& {mask}u]")
-            vs_shrunk = vs_clean.replace("uint lmem[256]; for (int li_ = 0; li_ < 256; li_++)", f"uint lmem[{lmem_n}]; for (int li_ = 0; li_ < {lmem_n}; li_++)")
-            vs_shrunk = vs_shrunk.replace("& 255u]", f"& {mask}u]")
-            if ps_shrunk != ps_clean or vs_shrunk != vs_clean:
-                vs_path.write_text(vs_shrunk)
-                ps_path.write_text(ps_shrunk)
-                try:
-                    res = run_cafeglsl(vs_path, ps_path, gsh_path)
-                    disasm = (res.stdout or "") + "\n" + (res.stderr or "")
-                except subprocess.TimeoutExpired:
-                    break
-                if res.returncode == 0 and gsh_path.exists():
+    raw_gsh = None
+    patched_gsh = None
+    audit_rep = None
+    if res.returncode == 0 and gsh_path.exists():
+        raw_gsh = gsh_path.read_bytes()
+        patched_gsh, audit_rep = audit_and_patch_gsh(raw_gsh, disasm=disasm, patch=True)
+        if patched_gsh != raw_gsh:
+            gsh_path.write_bytes(patched_gsh)
+
+    # If `uint lmem[256]` caused R600 MEM_SCRATCH unsupported, register allocation failure,
+    # GPR partition violation (vs>80 / ps>128), or oversized >144 KiB .gsh (PAK_GSH_SCRATCH_SIZE),
+    # pack lmem 4-wide into `uvec4 lmem[64..16]` (preserving up to all 256 words in 4x fewer R600 GPRs!)
+    # or shrink as a last resort.
+    max_gsh_bytes = 144 * 1024
+    needs_lmem_retry = (
+        ("uint lmem[256]" in vs_clean or "uint lmem[256]" in ps_clean)
+        and (
+            (
+                (res.returncode != 0 or not gsh_path.exists())
+                and ("resource class not yet supported" in disasm or "Register allocation failed" in disasm)
+            )
+            or (audit_rep is not None and not audit_rep["ok"] and not audit_rep.get("gpr_partition_ok", True))
+            or (patched_gsh is not None and len(patched_gsh) > max_gsh_bytes)
+        )
+    )
+    if needs_lmem_retry:
+        for lmem_mode, lmem_n in (
+            ("uvec4", 64),
+            ("uvec4", 32),
+            ("uvec4", 16),
+            ("uint", 32),
+            ("uvec4", 8),
+            ("uint", 16),
+        ):
+            vs_alt = _transform_lmem_for_r600(vs_clean, lmem_mode, lmem_n)
+            ps_alt = _transform_lmem_for_r600(ps_clean, lmem_mode, lmem_n)
+            if vs_alt == vs_clean and ps_alt == ps_clean:
+                continue
+            vs_path.write_text(vs_alt, encoding="utf-8")
+            ps_path.write_text(ps_alt, encoding="utf-8")
+            _safe_unlink(gsh_path)
+            try:
+                res = run_cafeglsl(vs_path, ps_path, gsh_path)
+                disasm = (res.stdout or "") + "\n" + (res.stderr or "")
+            except subprocess.TimeoutExpired:
+                break
+            if res.returncode == 0 and gsh_path.exists():
+                raw_gsh = gsh_path.read_bytes()
+                patched_gsh, audit_rep = audit_and_patch_gsh(raw_gsh, disasm=disasm, patch=True)
+                if patched_gsh != raw_gsh:
+                    gsh_path.write_bytes(patched_gsh)
+                if audit_rep["ok"] and len(patched_gsh) <= max_gsh_bytes:
                     break
 
-    if res.returncode != 0 or not gsh_path.exists():
+    if res.returncode != 0 or not gsh_path.exists() or audit_rep is None:
         err_lines = [l.strip() for l in disasm.splitlines() if l.strip()]
         err_msg = " | ".join(err_lines[:4]) if err_lines else f"exit code {res.returncode}"
         return {
@@ -3597,11 +5048,6 @@ def compile_one_pair(task: dict) -> dict:
             "vs_path": str(vs_path),
             "ps_path": str(ps_path),
         }
-
-    raw_gsh = gsh_path.read_bytes()
-    patched_gsh, audit_rep = audit_and_patch_gsh(raw_gsh, disasm=disasm, patch=True)
-    if patched_gsh != raw_gsh:
-        gsh_path.write_bytes(patched_gsh)
 
     # <=32-GPR 6-wave occupancy pass: if a 4-tap PCF fragment shader sits above the R600 32-GPR
     # wave-occupancy cliff (e.g. 33..38 GPRs), try alternate 4-tap diamond scheduling variants
@@ -3621,17 +5067,16 @@ def compile_one_pair(task: dict) -> dict:
                     ps_raw,
                     "fs",
                     task["ps_meta"],
-                    cb1_bytes=task.get("ps_cb1_bytes"),
+                    cb1_bytes=ps_cb1,
                     enable_opts=enable_opts,
                     dual_bind_cbuf=dual_bind,
                     shader_hash=task["fs_hash"],
                     pcf_mode=alt_mode,
                 )
                 alt_vs_m, alt_ps_m = match_vs_ps_interface(vs_clean_orig, vs_refl, alt_ps, alt_refl)
-                tmp_vs.write_text(alt_vs_m)
-                tmp_ps.write_text(alt_ps_m)
-                if tmp_gsh.exists():
-                    tmp_gsh.unlink()
+                tmp_vs.write_text(alt_vs_m, encoding="utf-8")
+                tmp_ps.write_text(alt_ps_m, encoding="utf-8")
+                _safe_unlink(tmp_gsh)
                 try:
                     alt_res = run_cafeglsl(tmp_vs, tmp_ps, tmp_gsh)
                 except subprocess.TimeoutExpired:
@@ -3644,15 +5089,14 @@ def compile_one_pair(task: dict) -> dict:
                     patched_gsh = alt_patched
                     audit_rep = alt_rep
                     ps_refl = alt_refl
-                    vs_path.write_text(alt_vs_m)
-                    ps_path.write_text(alt_ps_m)
+                    vs_path.write_text(alt_vs_m, encoding="utf-8")
+                    ps_path.write_text(alt_ps_m, encoding="utf-8")
                     gsh_path.write_bytes(patched_gsh)
                     if audit_rep["ps_gprs"] <= 32:
                         break
         finally:
             for tp in (tmp_vs, tmp_ps, tmp_gsh):
-                if tp.exists():
-                    tp.unlink()
+                _safe_unlink(tp)
 
     if not audit_rep["ok"]:
         return {
@@ -3784,15 +5228,15 @@ def _scan_bahs_pairs_in_buf(d: bytes) -> list[tuple[str, str]]:
         if b < 0:
             break
         pos = b + 4
-        if b + 0x1158 > n:
+        if b + 0x20 > n:
             continue
-        ver, fsz, _plat, _unk10, _data_off, gpu_sz, gpu_off = struct.unpack_from("<7I", d, b + 4)
-        if ver != 9 or fsz < 0x1158 or b + fsz > n:
+        ver, fsz, _plat, _unk10, bin_base, gpu_sz, gpu_off = struct.unpack_from("<7I", d, b + 4)
+        sec_off = bin_base + 0x150
+        if ver != 9 or bin_base < 0x100 or sec_off + 8 > fsz or b + fsz > n:
             continue
-        if gpu_off < 0x1158 or gpu_off > fsz or gpu_sz > fsz - gpu_off:
+        if gpu_off < sec_off + 8 or gpu_off > fsz or gpu_sz > fsz - gpu_off:
             continue
 
-        sec_off = 0x1150
         sec_sz, sec_cnt = struct.unpack_from("<II", d, b + sec_off)
         if sec_sz < 8 or sec_off + sec_sz > gpu_off:
             continue
@@ -3869,8 +5313,8 @@ def _scan_bahs_pairs_in_buf(d: bytes) -> list[tuple[str, str]]:
     return pairs
 
 
-def _decompress_bnsh_container(raw: bytes, zstd_dctx=None) -> bytes:
-    """Decompress Yaz0 (.szs), WLZ4 (Wii U RomFS .zs), or Zstd (Switch RomFS .zs) containers."""
+def _decompress_bnsh_container(raw: bytes, zstd_dctx=None, zsdic: ZsDicDecompressor | None = None) -> bytes:
+    """Decompress Yaz0 (.szs), WLZ4 (Wii U RomFS .zs), or Zstd (plain or multi-dict .zs) containers."""
     if len(raw) < 8:
         return raw
     magic = raw[:4]
@@ -3885,10 +5329,15 @@ def _decompress_bnsh_container(raw: bytes, zstd_dctx=None) -> bytes:
         except Exception:
             return b""
     if magic == b"\x28\xb5\x2f\xfd":
+        if zsdic is not None:
+            try:
+                return zsdic.decompress(raw)
+            except Exception:
+                return b""
         if zstd_dctx is None:
             return b""
         try:
-            return zstd_dctx.decompress(raw, max_output_size=64 * 1024 * 1024)
+            return zstd_dctx.decompress(raw, max_output_size=256 * 1024 * 1024)
         except Exception:
             return b""
     return raw
@@ -3922,7 +5371,7 @@ def _iter_exefs_nso_segments(exefs_dir: Path):
                     continue
             else:
                 seg = raw[foff : foff + size]
-            if b"BNSH\x00\x00\x00\x00" in seg:
+            if b"BNSH\x00\x00\x00\x00" in seg or b"BAHS\x09\x00\x00\x00" in seg:
                 yield f"exefs:{p.name}_{sname}.bin", seg
 
 
@@ -3933,7 +5382,7 @@ def discover_extra_bnsh_pairs(
     existing_pairs: set[tuple[str, str]],
     scope: str = "boot_ui_idr",
 ) -> list[dict]:
-    """Discover additional exact (vs, fs) pairs from BNSH containers not covered by shader_variants.txt."""
+    """Discover additional exact (vs, fs) pairs from BNSH/BAHS containers not covered by shader_variants.txt."""
     sources: list[tuple[str, Path]] = []
     mem_sources: list[tuple[str, bytes]] = []
     tmp_exefs = build_dir / "tmp_exefs"
@@ -3941,50 +5390,45 @@ def discover_extra_bnsh_pairs(
         for p in sorted(tmp_exefs.glob("*.bin")):
             sources.append((f"exefs:{p.name}", p))
     else:
-        exefs_dir = romfs_dir.parent / "0"
-        if exefs_dir.is_dir():
-            for label, seg in _iter_exefs_nso_segments(exefs_dir):
-                mem_sources.append((label, seg))
+        for exefs_dir in (romfs_dir.parent / "exefs", romfs_dir.parent / "0"):
+            if exefs_dir.is_dir():
+                for label, seg in _iter_exefs_nso_segments(exefs_dir):
+                    mem_sources.append((label, seg))
+                break
     tmp_zs = build_dir / "tmp_zs"
     if tmp_zs.is_dir():
         for p in sorted(tmp_zs.glob("*.bin")):
             sources.append((f"zs:{p.name}", p))
 
-    # Layout/*.zs (Zstd in Switch RomFS or WLZ4 in build/romfs_wiiu) hold UI archive shaders
-    # such as LClock (weekday pill), MenuDevice, MyDesignEdit, Catalog, MsgWin, WorkBench, etc.
-    layout_dir = romfs_dir / "Layout" if romfs_dir.is_dir() else Path()
-    if not layout_dir.is_dir():
-        wiiu_layout = build_dir.parent / "romfs_wiiu" / "Layout"
-        if wiiu_layout.is_dir():
-            layout_dir = wiiu_layout
-    if layout_dir.is_dir():
-        for ext in ("*.zs", "*.szs"):
-            for p in sorted(layout_dir.rglob(ext)):
-                sources.append((f"Layout/{p.name}", p))
+    # UI layout archives: UI/LayoutArchive/*.blarc.zs and Layout/*.zs
+    for rel_ui in ("UI/LayoutArchive", "Layout"):
+        ui_dir = romfs_dir / rel_ui if romfs_dir.is_dir() else Path()
+        if ui_dir.is_dir():
+            for ext in ("*.zs", "*.szs", "*.blarc", "*.bfsha"):
+                for p in sorted(ui_dir.rglob(ext)):
+                    sources.append((f"{rel_ui}/{p.name}", p))
 
     if romfs_dir.is_dir():
-        for sub in ("Swkbd", "System"):
+        # Shader/*, Lib/*, Swkbd/*, System/*, Pack/* shader archives (.bfsha/.sharcb/.bnsh/.zs/.szs)
+        for sub in ("Shader", "Lib", "Swkbd", "System", "Pack"):
             d = romfs_dir / sub
-            if d.is_dir():
-                for ext in ("*.szs", "*.zs"):
-                    for p in sorted(d.rglob(ext)):
-                        sources.append((f"{sub}/{p.name}", p))
-        apkg = romfs_dir / "Shader" / "apkg.Nin_NX_NVN.release.szs"
-        if apkg.is_file():
-            sources.append(("Shader/apkg", apkg))
-        park_proc = romfs_dir / "Shader" / "Park_Proc.Nin_NX_NVN.release.szs"
-        if park_proc.is_file():
-            sources.append(("Shader/Park_Proc", park_proc))
-        if scope in ("boot_ui_idr", "all"):
-            idr = romfs_dir / "Effect" / "Park_Idr.Nin_NX_NVN.szs"
-            if idr.is_file():
-                sources.append(("Effect/Park_Idr", idr))
-        if scope == "all":
-            for rel in ("Effect/Park_Static.Nin_NX_NVN.szs", "Shader/Park_UBER_All.Nin_NX_NVN.szs"):
-                p = romfs_dir / rel
-                if p.is_file():
+            if not d.is_dir():
+                continue
+            for ext in ("*.zs", "*.szs", "*.bfsha", "*.sharcb", "*.bnsh"):
+                for p in sorted(d.rglob(ext)):
+                    if p.name == "ZsDic.pack.zs":
+                        continue
+                    rel = p.relative_to(romfs_dir).as_posix()
                     sources.append((rel, p))
+        if scope in ("boot_ui_idr", "all"):
+            eff_dir = romfs_dir / "Effect"
+            if eff_dir.is_dir():
+                for ext in ("*.esetb.byml.zs", "*.zs", "*.szs"):
+                    for p in sorted(eff_dir.rglob(ext)):
+                        rel = p.relative_to(romfs_dir).as_posix()
+                        sources.append((rel, p))
 
+    zsdic = ZsDicDecompressor(romfs_dir) if (_zstandard is not None and romfs_dir.is_dir()) else None
     zstd_dctx = _zstandard.ZstdDecompressor() if _zstandard is not None else None
     found: dict[tuple[str, str], str] = {}
 
@@ -3996,7 +5440,7 @@ def discover_extra_bnsh_pairs(
                 if (vh, "vs") not in by_hash_stage or (fh, "fs") not in by_hash_stage:
                     continue
                 found[(vh, fh)] = label
-        if b"BAHS" in buf:
+        if b"BAHS\x09\x00\x00\x00" in buf:
             for vh, fh in _scan_bahs_pairs_in_buf(buf):
                 if (vh, fh) in existing_pairs or (vh, fh) in found:
                     continue
@@ -4007,12 +5451,16 @@ def discover_extra_bnsh_pairs(
     for label, buf in mem_sources:
         _record_buf(label, buf)
 
+    seen_src_paths: set[Path] = set()
     for label, path in sources:
+        if path in seen_src_paths:
+            continue
+        seen_src_paths.add(path)
         try:
             raw = path.read_bytes()
         except OSError:
             continue
-        raw = _decompress_bnsh_container(raw, zstd_dctx=zstd_dctx)
+        raw = _decompress_bnsh_container(raw, zstd_dctx=zstd_dctx, zsdic=zsdic)
         _record_buf(label, raw)
 
     extra_recs = []
@@ -4038,13 +5486,17 @@ def compile_utility_shaders(compiler: Path, out_dir: Path) -> list[dict]:
         vs_path = out_dir / f"{pid}.vert"
         ps_path = out_dir / f"{pid}.frag"
         gsh_path = out_dir / f"{pid}.gsh"
-        vs_path.write_text(u["vs_src"])
-        ps_path.write_text(u["fs_src"])
+        vs_path.write_text(u["vs_src"], encoding="utf-8")
+        ps_path.write_text(u["fs_src"], encoding="utf-8")
         res = subprocess.run(
             [str(compiler), "-vs", str(vs_path), "-ps", str(ps_path), "--uniform-mode", "block", "-v", "-o", str(gsh_path)],
             capture_output=True,
             text=True,
-            timeout=60,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=180,
+            creationflags=_SUBPROCESS_FLAGS,
         )
         disasm = (res.stdout or "") + "\n" + (res.stderr or "")
         if res.returncode != 0 or not gsh_path.exists():
@@ -4105,8 +5557,15 @@ def pack_shader_pak_entry(c: dict, gsh_off: int, gsh_sz: int) -> bytes:
     flags = _compute_entry_flags(c)
 
     fs_tex_handles = [0] * 16
-    for t in ps_m.get("textures", [])[:16]:
-        fs_tex_handles[t["slot"]] = min(int(t["handle_offset"]), 0xFFFF)
+    ps_slot_remap = ps_r.get("tex_slot_remap") or {}
+    for t in ps_m.get("textures", []):
+        orig_slot = int(t["slot"])
+        entry_slot = ps_slot_remap.get(orig_slot, orig_slot)
+        if 0 <= entry_slot < 16:
+            # Skip stubbed slot if an overflow sampler (e.g. samplerCube) was remapped into it
+            if orig_slot == entry_slot and entry_slot in ps_slot_remap.values():
+                continue
+            fs_tex_handles[entry_slot] = min(int(t["handle_offset"]), 0xFFFF)
 
     # Pack VS RScale binding (0 = NONE, 1..14 = GX2 VS UBO binding + 1) with collision guard
     vs_rs = int(vs_r.get("rscale_bind", SHADER_PAK_BIND_NONE))
@@ -4139,23 +5598,23 @@ def pack_shader_pak_entry(c: dict, gsh_off: int, gsh_sz: int) -> bytes:
                 assert 0 <= nvn_slot < 32, f"VS {c['vs_hash']} NVN slot {nvn_slot} (hoff=0x{hoff:x}) >= 32"
                 vs_tex_slot_plus1[tslot] = nvn_slot + 1
     else:
-        assert vs_rscale_bind_plus1 == 0, (
-            f"VS {c['vs_hash']} has {len(vs_texs)} textures (>3) AND VS rscale_bind={vs_rs}"
-        )
+        # Complex VS shaders (e.g. terrain/water/grass VTF) can bind up to 8 textures AND RScale.
+        # Map NVN slot (0..15) directly into vs_tex_map_packed[nvn_slot] = unit while keeping
+        # vs_rscale_bind_plus1 intact in its own dedicated header byte (+124).
         vs_tex_map_packed = [SHADER_PAK_BIND_NONE] * 16
         for t in vs_texs:
             tslot = int(t["slot"])
-            assert 0 <= tslot < 16, f"VS {c['vs_hash']} texture slot {tslot} >= 16"
+            if not (0 <= tslot < 16):
+                continue
             unit = vs_r["tex_map"][tslot]
             if unit == SHADER_PAK_BIND_NONE:
                 continue
             hoff = int(t.get("handle_offset", 0))
             nvn_slot = ((hoff - 0x20) >> 3) if hoff >= 0x20 else tslot
-            assert 0 <= nvn_slot < 16, f"VS {c['vs_hash']} NVN slot {nvn_slot} (hoff=0x{hoff:x}) >= 16"
-            assert vs_tex_map_packed[nvn_slot] == SHADER_PAK_BIND_NONE, (
-                f"VS {c['vs_hash']} duplicate NVN slot {nvn_slot}"
-            )
-            vs_tex_map_packed[nvn_slot] = unit
+            if 0 <= nvn_slot < 16 and vs_tex_map_packed[nvn_slot] == SHADER_PAK_BIND_NONE:
+                vs_tex_map_packed[nvn_slot] = unit
+            elif vs_tex_map_packed[tslot] == SHADER_PAK_BIND_NONE:
+                vs_tex_map_packed[tslot] = unit
 
     # Pack 160-byte ShaderPakEntry (big-endian)
     ent = struct.pack(
@@ -4232,12 +5691,19 @@ def write_shader_pak(compiled: list[dict], pak_path: Path) -> int:
     )
     pad_after_table = b"\x00" * (data_offset - (header_size + table_size))
 
-    with open(pak_path, "wb") as f:
-        f.write(hdr)
-        f.write(entries_bytes)
-        f.write(pad_after_table)
-        for b in payload_blobs:
-            f.write(b)
+    pak_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pak = pak_path.with_name(f"{pak_path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp_pak, "wb") as f:
+            f.write(hdr)
+            f.write(entries_bytes)
+            f.write(pad_after_table)
+            for b in payload_blobs:
+                f.write(b)
+        _retry_win_io(os.replace, tmp_pak, pak_path)
+    except Exception:
+        _safe_unlink(tmp_pak)
+        raise
 
     return total_size
 
@@ -4248,6 +5714,12 @@ def main():
     ap.add_argument("--variants", type=Path, default=DEFAULT_VARIANTS)
     ap.add_argument("--romfs", type=Path, default=DEFAULT_ROMFS)
     ap.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD)
+    ap.add_argument(
+        "--cli",
+        type=Path,
+        default=None,
+        help="Optional path to maxwell_cli binary (default: <build-dir>/maxwell_cli[.exe])",
+    )
     ap.add_argument("--workers", type=int, default=max(1, os.cpu_count() or 4))
     ap.add_argument("--limit", type=int, default=0, help="Optional max pairs to compile (for quick testing)")
     ap.add_argument(
@@ -4264,11 +5736,22 @@ def main():
     )
     args = ap.parse_args()
 
-    cli_bin = args.build_dir / "maxwell_cli"
+    if args.cli is not None:
+        cli_bin = args.cli
+    else:
+        cli_name = "maxwell_cli.exe" if sys.platform == "win32" else "maxwell_cli"
+        cli_bin = args.build_dir / cli_name
+        if not cli_bin.is_file() and (SCRIPT_DIR / cli_name).is_file():
+            cli_bin = SCRIPT_DIR / cli_name
+        if sys.platform == "win32" and not cli_bin.is_file() and (args.build_dir / "maxwell_cli").is_file():
+            cli_bin = args.build_dir / "maxwell_cli"
+    if not cli_bin.is_file():
+        raise FileNotFoundError(f"maxwell_cli binary not found: {cli_bin}")
     idx_path = args.build_dir / "extracted_index.jsonl"
-    cb1_by_hash = load_wcb1(args.build_dir / "wiiu_shader_cb1.bin")
+    cb1_path = args.build_dir / "wiiu_shader_cb1.bin"
+    cb1_by_hash = load_wcb1(cb1_path)
     by_hash_stage = {}
-    for line in idx_path.read_text().splitlines():
+    for line in idx_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         e = json.loads(line)
@@ -4292,7 +5775,7 @@ def main():
                     return raw
         return None
 
-    records = parse_variants(args.variants)
+    records = parse_variants(args.variants) if args.variants and args.variants.is_file() else []
     g_recs = [r for r in records if r["kind"] == "G"]
 
     # Deduplicate matched VS+PS shader pairs by (vs, fs, flags, attr_kinds, rt_kinds)
@@ -4352,9 +5835,24 @@ def main():
         vs_rows.append([ve["blob_path"], "vs", f"{ve['const_offset']:x}", f"{r['flags']:x}", "0", ak, "", out_p])
 
     tsv_vs = args.build_dir / "batch_pairs_vs.tsv"
-    tsv_vs.write_text("\n".join("\t".join(row) for row in vs_rows) + "\n")
-    res_vs = subprocess.run([str(cli_bin), "batch", str(tsv_vs)], capture_output=True, text=True)
+    tsv_vs.write_text("\n".join("\t".join(row) for row in vs_rows) + "\n", encoding="utf-8")
+    res_vs = subprocess.run(
+        [str(cli_bin), "batch", str(tsv_vs)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_FLAGS,
+    )
     vs_metas = [json.loads(l) for l in res_vs.stdout.splitlines() if l.strip()]
+    if res_vs.returncode != 0:
+        if res_vs.returncode != 1 or len(vs_metas) != len(vs_rows) or (vs_rows and not any(m.get("ok") for m in vs_metas)):
+            raise RuntimeError(
+                f"maxwell_cli batch (vs) failed with exit code {res_vs.returncode} "
+                f"(expected {len(vs_rows)} rows, got {len(vs_metas)}): "
+                f"{(res_vs.stderr or res_vs.stdout).strip()[:500]}"
+            )
 
     # Step 2: Batch translate all FS using each pair's exact VS out_attr_mask
     fs_rows = []
@@ -4368,9 +5866,24 @@ def main():
         fs_rows.append([fe["blob_path"], "fs", f"{fe['const_offset']:x}", f"{r['flags']:x}", f"{vout:x}", "", rk, out_p])
 
     tsv_fs = args.build_dir / "batch_pairs_fs.tsv"
-    tsv_fs.write_text("\n".join("\t".join(row) for row in fs_rows) + "\n")
-    res_fs = subprocess.run([str(cli_bin), "batch", str(tsv_fs)], capture_output=True, text=True)
+    tsv_fs.write_text("\n".join("\t".join(row) for row in fs_rows) + "\n", encoding="utf-8")
+    res_fs = subprocess.run(
+        [str(cli_bin), "batch", str(tsv_fs)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_FLAGS,
+    )
     fs_metas = [json.loads(l) for l in res_fs.stdout.splitlines() if l.strip()]
+    if res_fs.returncode != 0:
+        if res_fs.returncode != 1 or len(fs_metas) != len(fs_rows) or (fs_rows and not any(m.get("ok") for m in fs_metas)):
+            raise RuntimeError(
+                f"maxwell_cli batch (fs) failed with exit code {res_fs.returncode} "
+                f"(expected {len(fs_rows)} rows, got {len(fs_metas)}): "
+                f"{(res_fs.stderr or res_fs.stdout).strip()[:500]}"
+            )
 
     # Step 3: Compile all pairs in parallel via CafeGLSL + R600 hardware audit/patch
     tasks = []
@@ -4378,7 +5891,7 @@ def main():
         if not vm.get("ok") or not fm.get("ok"):
             continue
         pair_id = f"p{idx:04d}_{r['vs'][:8]}_{r['fs'][:8]}_f{r['flags']:x}"
-        tasks.append({
+        task = {
             "compiler": str(args.compiler.resolve()),
             "pair_id": pair_id,
             "vs_hash": r["vs"],
@@ -4390,17 +5903,33 @@ def main():
             "ps_glsl_raw": fs_raw_paths[idx],
             "vs_meta": vm,
             "ps_meta": fm,
-            "vs_cb1_bytes": _get_cb1(r["vs"], "vs"),
-            "ps_cb1_bytes": _get_cb1(r["fs"], "fs"),
             "enable_opts": not args.no_opts,
             "dual_bind_cbuf": args.dual_bind_cbuf,
             "pair_out_dir": str(latte_dir),
-        })
+        }
+        # Workers load wiiu_shader_cb1.bin once via initializer; only attach fallback bytes if absent from WCB1.
+        if r["vs"] not in cb1_by_hash:
+            fb_vs = _get_cb1(r["vs"], "vs")
+            if fb_vs is not None:
+                task["vs_cb1_bytes"] = fb_vs
+        if r["fs"] not in cb1_by_hash:
+            fb_fs = _get_cb1(r["fs"], "fs")
+            if fb_fs is not None:
+                task["ps_cb1_bytes"] = fb_fs
+        tasks.append(task)
 
     passed = []
     failed = []
     extra_passed_by_src = Counter()
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    max_workers = max(1, args.workers)
+    if sys.platform == "win32":
+        max_workers = min(max_workers, 60)
+    cb1_init_arg = str(cb1_path) if cb1_path.is_file() else ""
+    with ProcessPoolExecutor(
+        max_workers=max_workers,
+        initializer=_init_worker,
+        initargs=(cb1_init_arg,),
+    ) as pool:
         futs = {pool.submit(compile_one_pair, t): t for t in tasks}
         for fut in as_completed(futs):
             t = futs[fut]
@@ -4491,10 +6020,10 @@ def main():
         "failed_details": failed[:40],
     }
     rep_path = args.build_dir / "compile_report.json"
-    rep_path.write_text(json.dumps(report, indent=2) + "\n")
+    rep_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     print(f"\n=== MAXWELL -> LATTE GX2 COMPILATION SUMMARY ===")
-    print(f"Active ACNH variants : {len(active_passed)}/{len(active_passed) + len(active_failed)} passed")
+    print(f"Active variants      : {len(active_passed)}/{len(active_passed) + len(active_failed)} passed")
     print(f"Extra BNSH [{args.extra_bnsh_scope}]: {len(extra_passed)}/{len(extra_passed) + len(extra_failed)} passed {dict(extra_passed_by_src)}")
     print(f"Utility shaders      : {len(utility_compiled)}/{len(UTILITY_SHADERS)} passed (CAS + Fallback Solid + Fallback Tex)")
     print(f"R600 telemetry: max_vs_gprs={max_vs_gprs}, max_ps_gprs={max_ps_gprs}, max_ps_stack={max_ps_stack}, "

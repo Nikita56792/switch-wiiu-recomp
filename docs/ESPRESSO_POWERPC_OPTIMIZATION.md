@@ -1,6 +1,6 @@
 # Espresso PowerPC 750CL & Cafe OS Hardware Optimization Guide
 
-> Production engineering rules distilled from static recompilation and native runtime tuning on retail Wii U hardware (**Espresso 3× PowerPC 750CL @ 1.243 GHz**, **Latte GPU**, **Cafe OS**) and **Cemu 2.6** across `acnh-wiiu-recomp` (`Wave W.10.5-safe`) and `totk-wiiu-recomp` (Active WIP).
+> Production engineering rules distilled from static recompilation and native runtime tuning on retail Wii U hardware (**Espresso 3× PowerPC 750CL @ 1.243 GHz**, **Latte GPU**, **Cafe OS**) and **Cemu 2.6** across `acnh-wiiu-recomp` (`Wave W.10.5-safe`) and `totk-wiiu-recomp` (Active WIP — Retail `856 MiB` `10/10` Twin Gates PASS).
 
 Every rule in this document was derived from real failures, profiling traces, and binary verification gates encountered while running a modern 64-bit ARM64/NVN Nintendo Switch title at sustained frame rates within the Wii U's asymmetric cache hierarchy, strict fixed-priority scheduler, and 1 GiB MEM2 + 32 MiB MEM1 memory envelope.
 
@@ -75,7 +75,7 @@ Core 1 Unified L2 Cache (2,048 KiB)
    $(COLD_RPX_OBJS): CFLAGS := $(COLD_CFLAGS)
    ```
 4. **Mark slow paths `__attribute__((noinline, cold))`:** Keep mutex contention, cache misses, OOM logging, and quarantine reaping out of hot functions so the compiler places them in `.text.unlikely`, preserving L1I density along the fast path.
-5. **Use `4 KiB` Pages in Cold Bytecode VMs (`TXBC`):** When a title's `.text` is too large for full AOT residency inside `cos.xml <= 40 MiB` (e.g., `~44 MiB` in `totk-wiiu-recomp`), keep cold `main`/`subsdk0`/`sdk` pages in a demand-paged `TXBC` VM with **`4 KiB` pages** rather than `32 KiB`. In live 3D `OpeningField / Beneath Hyrule Castle`, moving `32 KiB → 4 KiB` cut page misses **338× (`527 → 1.56 miss/f`, -99.7%)** and yielded a **~6× Core-1 speedup**.
+5. **Use `16 KiB` Chunked `4 KiB` Pages in Cold Bytecode VMs (`TXBC`):** When a title's `.text` is too large for full AOT residency inside `cos.xml <= 36–40 MiB` (e.g., `~44 MiB` in `totk-wiiu-recomp`, using **5 Hot-AOT RPLs = `6,113` fns in `27.834 / 36.00 MiB` `cos.xml`**), keep cold `main`/`subsdk0`/`sdk` pages in a demand-paged `TXBC` VM with **`4 KiB` pages** allocated in **`16 KiB` chunks (`4 × 4 KiB`)** rather than a single contiguous buffer. Moving `32 KiB → 4 KiB` cut page misses **338× (`527 → 1.56 miss/f`, -99.7%, ~6× Core-1 speedup)**, and 16 KiB chunking fits `1024` slots (`4 MiB` Retail) inside `dlmalloc`'s fragmented `fordblks` holes with **`0` `dl_tail` fragmentation** and zero `mem2-sub.gpu` starvation.
 
 ---
 
@@ -93,6 +93,7 @@ Espresso inherits the PowerPC 750CL **Paired-Singles** extension: each of the 32
   - `ps_muls0 fD, fA, fC` / `ps_madds0 fD, fA, fC, fB`: multiplies both lanes of `fA` by scalar broadcast `fC.ps0` (and optionally adds `fB`) — ideal for constant-gain audio mixing and matrix-column scaling.
   - `ps_madd fD, fA, fC, fB`: 2-wide fused multiply-add `(fA * fC) + fB`.
   - `ps_merge00` / `ps_merge01` / `ps_merge10` / `ps_merge11`: zero-stall lane permutations `(A.ps0, B.ps0)`, `(A.ps0, B.ps1)`, `(A.ps1, B.ps0)`, `(A.ps1, B.ps1)` for quaternion cross-products, 4×4 matrix transposes, and stereo/sample pairing.
+- **Espresso `FPSCR[NI]=1` (FTZ + Default-NaN) & Zero-Swap NEON Helpers (`rpl_shared.h` / `simd.h`):** Espresso PPC750CL executes hardware FP with `FPSCR[NI]=1` (Flush-to-Zero + Default-NaN). Switch engines (especially Havok physics and worker threads) frequently set `FPCR.FZ=1` or `FPCR.DN|FZ=1`. On `__WIIU__`, setting `FPCR_SLOW = FPCR_RM` and `FPCR_FZ_FAST_GUARD = 0` lets native hardware float and Paired-Singles fast paths execute directly when only `FZ`/`DN` is enabled instead of falling back to slow software emulation, while [`runtime/include/rpl_shared.h`](../runtime/include/rpl_shared.h) provides zero-swap inline helpers (`turbo_v_ld2_2s`, `turbo_v_st2_2s`, `turbo_v_ld1r_s`, `turbo_v_un_not`, `turbo_v_un_rev64_32`, `ps_stage4_le`/`ps_unstage4_le`) and `le_st64_lo32_off`/`le_st64_zero_off` omit redundant upper-32-bit swaps on proven `<= u32` stores.
 
 ### 2.2 Strict `-ffp-contract=off` Discipline
 
@@ -404,7 +405,7 @@ void *slab_alloc_cache_strict(MEMHeapHandle exp, size_t size, size_t align) {
 
 **Additional slab hygiene rules:**
 - **Strict spill isolation (`wiiu_mem2_dl_free_bytes()`):** Optional cache allocations (`alloc_strict`) and RT spill (`alloc_rt`) must **never** silently fall back into general MEM2 `dlmalloc` / newlib `_sbrk_r` when the slab is full. Gate any permitted raw `dlmalloc` fallback strictly on **`wiiu_mem2_dl_free_bytes()`** (which excludes dedicated `stg`/`gpu`/`movie` slabs so aggregate free-RAM numbers cannot mask `dlmalloc` starvation) alongside the native-MEM2 floor (≥ 82–84 MiB on ACNH-class layouts; `68–72 MiB` reserve on `856 MiB` `TXBC` hybrid titles).
-- **NSO prefix-hole host slabs & `VPOOL_SIZE` floor:** On retail `856 MiB` hybrid layouts, permanent host slabs placed inside reclaimed NSO prefix holes **must be excluded from `ptr_in_guest_arena()`** so GX2 never treats them as zero-copy guest arena memory, and the arena top must preserve at least a **`640 KiB` `VPOOL_SIZE` ASLR floor** (never `0`).
+- **NSO prefix-hole host slabs, `16 KiB` chunked `TXBC` cache & `MSF | B` sub-heap budgeting:** On retail `856 MiB` hybrid layouts, permanent host slabs placed inside reclaimed NSO prefix holes **must be excluded from `ptr_in_guest_arena()`** so GX2 never treats them as zero-copy guest arena memory, and the arena top must preserve at least a **`640 KiB` `VPOOL_SIZE` ASLR floor** (never `0`). Allocate 4 KiB `TXBC` page caches in **16 KiB chunks (`4 × 4 KiB`)** so `1024` slots (`4 MiB` Retail) occupy `dlmalloc`'s fragmented `fordblks` holes without touching contiguous `dl_tail` or starving `mem2-sub.gpu`, and size open-world sub-heaps (`ActorInstanceHeap` vs `BancModule`) cleanly above the `MSF | B` fragmentation cliff.
 - **UVD 256 MiB segment awareness:** Hardware H.264 decoding (`h264.rpl`) requires its decode buffer to stay within a single 256 MiB physical segment (`base >> 28`). Reserve `movie_slab` early during boot, gate generic fallback allocations until the H.264 reservation flag is cleared (e.g., post-movie shrink < 18 MiB or existing-save skip), and use a lock-free seqlock (`geom_seq`) for fast `slab_owns(ptr)` checks.
 
 ### 5.4 Zero-Copy Linear vs. Tiled Surfaces & Cache Coherence

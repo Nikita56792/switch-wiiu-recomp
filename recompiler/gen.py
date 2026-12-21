@@ -8,7 +8,9 @@ Usage:
          [--chunk N] [--chunk-bytes N] [--big-fn N] [--limit N]
 """
 import argparse
+import array
 import bisect
+import gc
 import io
 import json
 import math
@@ -31,1020 +33,87 @@ from nso import Nso, R_AARCH64_RELATIVE
 from simd_c import vfp_expand_imm
 
 SCRATCH_MEM = 0x7300000000
-JT_WINDOW = 48
+JT_WINDOW = 96
 
-HOOKS = {
-    0x01001620,  # hook_app_static_heap_size (loader.c)
-    0x01001630,  # hook_ui_heap_size (loader.c)
-    0x01001640,  # hook_save_heap_size (loader.c)
-    0x01005740,  # hook_res_mgr_static_size (loader.c)
-    0x01690fc0,  # hook_mydesign_copy_1x (loader.c)
-    0x02983e10,  # hook_exp_heap_try_create (loader.c)
-    0x01058f00,  # hook_matrix34_set_inverse (loader.c - hot 3D math HLE)
-    0x029a8a10,  # hook_matrix44_set_inverse (loader.c - hot 3D math HLE)
-    0x01047660,  # hook_frustum_is_in_sphere (loader.c - hot 3D culling HLE)
-    0x029daa30,  # hook_agl_set_uniform (loader.c - hot UBO writer HLE)
-}
+# Optional game-specific VA profile tables (loaded via --profile <json>; ALL EMPTY by default!).
+# Zero hardcoded game VAs exist here so any Switch title can use this lifter cleanly.
+HOOKS = set()
+GAME_HOT_HLE_ADDRS = set()
+EXCLUDE_FROM_HOT_EMIT = set()
+RESCUED_HOT_T0_T1_ADDRS = set()
+COLD_O2_PROMOTE = set()
+NO_DIRECT_CALL = set()
+INLINE_BYPASS_VAS = {}       # {module_name: {va: (kind, sym)}}
+NO_INLINE_LD64_VAS = set()   # VAs where ADRP+LDR64 must stay out-of-line g_ld64_r
+NO_RTCACHE_VAS = set()       # VAs excluded from hot_0 inline-cache / rtcache
+SDK_FONTLL_RANGE = None      # optional (lo, hi) tuple for SDK internal PLT bypass
+HLE_VA_RANGE = (0, 0)        # dynamically loaded from rt.h (HLE_BASE, HLE_BASE + HLE_SIZE)
+GUEST_LO_VA = 0              # dynamically loaded from rt.h (GUEST_LO; asserts 0 lifted loads < GUEST_LO)
+EXPORT_SYM_NAME = 'acnh_rpl_get_module'
+RT_MODULE_NAME = 'acnh_rt'
 
-# Main & SDK addresses intercepted by hle_override() in runtime/core/loader.c, dispatch.c, and runtime/hle/game_hot_hle.c.
-# NEVER emit direct intra-RPL `f_<addr>(c)` calls to these targets, and NEVER emit them in acnh_hot_0.rpl!
-GAME_HOT_HLE_ADDRS = {
-    # Tier-1 native gameplay HLEs (runtime/hle/game_hot_hle.c)
-    0x015680b0, 0x01713e20, 0x0171d710, 0x0171dcd0, 0x01728800, 0x0172a300,
-    0x01ab8d30, 0x02665ea0, 0x02963b30, 0x02965680, 0x029659b0, 0x02a01070,
-    0x02ad9310, 0x02f469c0, 0x02f46d20, 0x02f56a10, 0x02f577f0,
-    0x02f57b20, 0x02f57ed0, 0x02f57fe0,
-    # Tier-2 native gameplay HLEs (runtime/include/game_hot_hle_t2.h)
-    0x0266a2c0, 0x017b0230, 0x01058f00, 0x029a8a10, 0x02aa5890,
-    0x02aa3890, 0x02aa8e10, 0x02aa3570, 0x02a3a3f0, 0x029a9a80, 0x029a9960,
-    # Tier-3 native gameplay HLEs (runtime/include/game_hot_hle_t3.h)
-    0x0152d260, 0x0166cf30, 0x0171d660, 0x0171dd40,
-    0x0175cdb0, 0x01761420, 0x0292edc0, 0x02959320, 0x0295a1d0, 0x02960c30,
-    0x02abd050, 0x02ad78f0, 0x02ad8170,
-    # Tier-4 high-ROI compute-heavy native gameplay & worker HLEs (runtime/include/game_hot_hle_t4.h)
-    0x0173ca90, 0x0173f7b0, 0x0201e810, 0x02a39990, 0x02aa3e80, 0x02aa6f60,
-    0x02b41700, 0x02d5cf30, 0x05149d30,
-    # Tier-5 heavy SIMD/compute native gameplay HLEs (runtime/include/game_hot_hle_t5.h)
-    0x01202000, 0x0171abb0, 0x028d8760, 0x02963080, 0x02aa4a40, 0x02aa72f0,
-    # Tier-6 Wave 10 heavy .pbc/Phive/AnimCurve/Audio native gameplay HLEs (runtime/include/game_hot_hle_t6.h)
-    0x01162ab0, 0x0118b5e0, 0x0118b570, 0x02f5fe70, 0x019f0c80, 0x01173690,
-    0x0294fa50, 0x0204c9e0,
-    # Tier-7 Wave 11 pure-3D field/VFX/Ptcl/cull native gameplay HLEs (runtime/include/game_hot_hle_t7.h)
-    0x01493dc0, 0x02b52790, 0x028d7d70, 0x020bf820, 0x015685d0, 0x017610f0,
-    0x02b52cd0, 0x02af9640,
-}
 
-# Pure replacement HLEs that NEVER call dispatch_lookup() on their own guest PC.
-# Safe to omit from acnh_hot_0.rpl emission (wrapper/alias HLEs stay emitted in hot_0 so dispatch_lookup finds them!).
-# NOTE: 0x0178e580 now routes directly to hle_game_0178e580 (dispatch_lookup only under ACNH_PERF_HOOKS_STANDALONE).
-EXCLUDE_FROM_HOT_EMIT = GAME_HOT_HLE_ADDRS | {
-    0x01047660,  # hle_frustum_is_in_sphere (pure C replacement)
-    0x029a25a0,  # hle_sead_cs_lock (pure C replacement)
-    0x029a25b0,  # hle_sead_cs_try_lock (pure C replacement)
-    0x029a25c0,  # hle_sead_cs_unlock (pure C replacement)
-    # Wave 18 A2: Verified pure-replacement Tier-6/8..12 + sead sync HLEs (0 dispatch_lookup callers!)
-    0x0294fb80,  # Tier-6 Model/Anim pure HLE
-    # Tier-8 pure HLEs (12)
-    0x0172c120, 0x0295a910, 0x0295bf10, 0x0294ef60, 0x02ad9910, 0x0295d330,
-    0x010d3d80, 0x0176c7a0, 0x02f57270, 0x02f57750, 0x01172b00, 0x01172740,
-    # Tier-9 pure HLEs (10; 0x0178e580 kept emitted for acnh_perf_hooks.c dispatch_lookup!)
-    0x02b54cb0, 0x02aa8250, 0x029a6f70, 0x029a6c70, 0x0179d920,
-    0x01163250, 0x01da4020, 0x01ef8150, 0x03201100, 0x028d9d00,
-    # Tier-10 pure HLEs (8)
-    0x01028cb0, 0x01032970, 0x029b6550, 0x029b7460, 0x0297a220, 0x0297a1d0,
-    0x02a26100, 0x02f06900,
-    # Tier-11 pure HLEs (9)
-    0x029a5230, 0x02ad76c0, 0x029a7800, 0x028d92f0, 0x014de3a0,
-    0x019f0730, 0x019f2ad0, 0x031ff0e0, 0x0152fef0,
-    # Tier-11 Worker pure HLEs (6)
-    0x015395f0, 0x01539320, 0x01539a10, 0x01530690, 0x01a13eb0, 0x01619570,
-    # Tier-12 Model/Anim pure HLEs (6; 0x02ad78f0 already in GAME_HOT_HLE_ADDRS)
-    0x02b31460, 0x02b30310, 0x02b30720, 0x02b30b60, 0x02b30fc0, 0x02ab7f90,
-    # Tier-12 NVN Bridge pure HLEs (6)
-    0x029d03f0, 0x029d9dc0, 0x029ca700, 0x01661000, 0x0166d670, 0x029a6380,
-    # Tier-12 Sys/UI/Worker/Leaf pure HLEs (14; 0x010d3d80 in Tier-8, 0x020bf820 in GAME_HOT_HLE_ADDRS)
-    0x02da7150, 0x029b6e40, 0x029b6c90, 0x01049f90, 0x01af3440, 0x01b1c560,
-    0x02d9f220, 0x01527fe0, 0x031ff260, 0x02a09530, 0x020bf660, 0x010700f0,
-    0x019f11a0, 0x01050910,
-    # sead::Event & sead::MessageQueue sync pure HLEs (8)
-    0x029a27d0, 0x029a27e0, 0x029a2810, 0x029a2820,
-    0x029a28e0, 0x029a2900, 0x029a2950, 0x029a29a0,
-    # Wave 18 verified pure-replacement HLEs (16; 0 dispatch_lookup callers; 0x01768dc0 wrapper stays emitted!)
-    0x0290afe0, 0x01049cd0, 0x01af34d0, 0x01037a50, 0x0101e660, 0x02fb7d70,
-    0x02fb7de0, 0x02f56d70, 0x0318a380, 0x030a3dd0, 0x030b2120, 0x01162dc0,
-    0x0176d7e0, 0x02adc4e0, 0x01667700, 0x025c0760,
-    # Wave 20 L2 Reclaim: 10 Wave 19 pure-replacement HLEs + 0x0178e580 (+60.7 KiB Core 1 L2 reclaimed!)
-    0x028f5c30, 0x0104a1d0, 0x028d7a50, 0x031ff560, 0x031fedf0, 0x0290ad70,
-    0x02959cc0, 0x03200b70, 0x02dd43b0, 0x02adba50, 0x0178e580,
-    # Wave 21 L2 Reclaim: 12 verified pure-replacement HLEs (0 dispatch_lookup callers in runtime/)
-    0x02adea80, 0x0292f060, 0x02929e10, 0x0311cc80, 0x02f57ac0,
-    0x02b91690, 0x02b91780, 0x02b92ad0, 0x02bd5320, 0x02da7ac0,
-    0x02da7390, 0x02ab8640,
-    # Wave 26 L2 Reclaim: 45 verified pure-replacement Tier-23 HLEs (t23_gsys, t23_p1, t23_phive, t23_world)
-    0x02ab78e0, 0x02ab7990, 0x02ab7c60, 0x02aef0e0, 0x02af1670, 0x02af2670,
-    0x02b4e5c0,
-    0x01030fe0, 0x010317f0, 0x01044020, 0x017bde90, 0x017cbe60, 0x018e0fd0,
-    0x01ca4290, 0x01da9420, 0x01e8be40,
-    0x02f25930, 0x02f41180, 0x02f518b0, 0x02f5ec70, 0x02f5edb0, 0x02f5f360,
-    0x02f5f500, 0x02f831a0, 0x03097320,
-    0x011549b0, 0x01158680, 0x01684780, 0x01719a00, 0x01739d70, 0x0173c520,
-    0x0173fae0, 0x0176ad10, 0x01794d70, 0x01794dc0, 0x026475e0, 0x0264ad00,
-    0x0264ec50, 0x0264f4e0, 0x026500d0, 0x02653ec0, 0x02655ce0, 0x026566b0,
-    0x02c57340, 0x02c57390,
-    # Wave 27 L2 Reclaim + Route Fix: t22_render_smp (4) + t24_p1_hot (12) + t25_phive_grp (13) + t20_hot (0x02b59150) + MurmurHash3 (2)
-    0x02a27fe0, 0x02a282f0, 0x02b4ced0, 0x02b4e9a0,
-    0x0115f290, 0x029daa30, 0x01fe8ab0, 0x0152b260, 0x01c1e2e0, 0x017bdaa0,
-    0x01c79240, 0x01be9480, 0x0101c360, 0x0149a6e0, 0x0148f1a0, 0x011a5770,
-    0x03085a30, 0x02a10870, 0x02f51670, 0x02f59220, 0x02f4a330, 0x02f2f640,
-    0x02f2bb50, 0x02f2f4d0, 0x02f2bb40, 0x02f46fa0, 0x02f57a20, 0x0102e470,
-    0x017d8270,
-    0x02b59150, 0x01025220, 0x01025230,
-    # Wave 27C L2 Reclaim + Route Fix: t26_island_hot (26 PCs: 20 primary + 6 thunks) + t20_cloth2 new (3 PCs)
-    0x02c3b850, 0x02c49140, 0x0152c9e0, 0x01660e60, 0x02afa1c0, 0x02b25fb0,
-    0x0101adc0, 0x02c75760, 0x01885950, 0x01895560, 0x01897150, 0x0189b800,
-    0x018a3350, 0x018be3b0, 0x018c5f30, 0x01793d00, 0x0176c880, 0x017c24a0,
-    0x02f94330, 0x01071570, 0x01c8e460, 0x02b001d0, 0x01176b10, 0x02b50b30,
-    0x02abd170, 0x0115eb20,
-    0x030a94a0, 0x03125c50, 0x03126070,
-    # Wave 28 Tier-27: Cold-RPL Monsters & Top Pure Leaves (24 PCs)
-    0x02abd160, 0x02990780, 0x0298b400, 0x029da180,
-    0x01f59280, 0x02c4cda0, 0x0173cbd0, 0x01f2c420,
-    0x0118f700, 0x03084330, 0x030b59a0, 0x030a31b0,
-    0x01794d20, 0x01055e20, 0x011743b0, 0x011758e0,
-    0x01175d70, 0x01176200, 0x01176680, 0x02f5e6d0,
-    0x02b4c7c0, 0x02b4e5b0, 0x0149aab0, 0x02ae7b10,
-    # Wave 28 Eng 3: Atomic FieldUnit bitset HLEs (2 PCs, unlocks Phase-1 Villager Core-2 SMP)
-    0x014ddf40, 0x014de080,
-    # Wave 29 Tier-28: World/Island Hotspots & Scene Orchestrator (12 PCs)
-    0x01fe5dc0, 0x02ae7b00, 0x010317d0, 0x01044c70,
-    0x01f41b80, 0x01047660, 0x0149a930, 0x011889b0,
-    0x01175600, 0x01172c60, 0x01760550, 0x01748120,
-    # Wave 29 Eng 3: P1 017f95b0/014dca10 + grp Camera/Player/HumanBase/Wind/ActorHandle (12 PCs)
-    0x0103fef0, 0x017f95b0, 0x014dca10, 0x01114dd0,
-    0x01114910, 0x01102e50, 0x01116d90, 0x010b2b50,
-    0x017be620, 0x01da96d0, 0x01da9cc0, 0x01da95d0,
-    # Wave 30 Tier-29: gsys::ModelScene::drawView chain + Player action chain + World/Shadow (14 PCs)
-    0x02af14d0, 0x02affd70, 0x02b193c0, 0x02b1d9e0,
-    0x02b1ea30, 0x02b1afb0, 0x02b25fe0, 0x010d6e30,
-    0x01045ad0, 0x01da7ef0, 0x01dabc30, 0x01e13cc0,
-    0x017493b0, 0x02b23f30,
-    # Wave 30 Eng 1: Player P3 (01da9f40/017be9c0/01dbd580/017d25e0/017d2520) + P1 leaves (13 unique PCs; 01045ad0 & 010d6e30 above)
-    0x017cf9a0, 0x017d45f0, 0x017eadf0, 0x01046c90,
-    0x017bee00, 0x017be9c0, 0x01e5a570, 0x01da9f40,
-    0x017d25e0, 0x01dbd580, 0x017d2520, 0x020806d0,
-    0x020785b0,
-    # Wave 2B Tier-30: Baseline Walking + Dialogue UI Draw GAP HLEs (18 PCs)
-    0x02a27e80, 0x01fe5d70, 0x02c805d0, 0x02dd44c0,
-    0x02dd4560, 0x02da4db0, 0x02b58190, 0x0293c550,
-    0x0292d2b0, 0x0290f010, 0x0290f130, 0x029369e0,
-    0x0294bee0, 0x0294baf0, 0x0294bd90, 0x02b57f30,
-    0x0293bc60, 0x0292fb20,
-    # Wave C: 68 new 0-ULP HLEs (t30:11, t28:30, t32:8, t23:19) — excluded from hot_0 to shrink L2 footprint!
-    0x02a27dd0, 0x02a2b790, 0x02b73f80, 0x02b73ff0, 0x02b78c00,
-    0x02d9f660, 0x02da4cd0, 0x02da6600, 0x02da66e0, 0x02da6790, 0x02dd3b00,
-    0x010b2540, 0x010cf220, 0x0148c520, 0x015652f0, 0x0156feb0,
-    0x017f6710, 0x01851d00, 0x01b12d30, 0x01f1dae0, 0x01f1db10,
-    0x01ff1bf0, 0x021014c0, 0x02665d20, 0x02a2ac80, 0x02a2b0c0,
-    0x02ad0c80, 0x02ad0cd0, 0x02ad0d50, 0x02ad0db0, 0x02ad0e10,
-    0x02ad0e70, 0x02ad0ed0, 0x02aef8a0, 0x02aef8d0, 0x02aef8e0,
-    0x02aef950, 0x02aef960, 0x02aefd90, 0x02af11d0, 0x02af1350,
-    0x010466a0, 0x017d1f10, 0x017d2810, 0x017d2ac0, 0x017d2cf0,
-    0x017d35e0, 0x01da97a0, 0x02ab6ad0,
-    0x02afef70, 0x02aff100, 0x02aff120, 0x02aff240, 0x02aff320,
-    0x02aff540, 0x02aff650, 0x02aff870, 0x02aff9b0, 0x02affa20,
-    0x02affb30, 0x02affbc0, 0x02affcb0, 0x02affd10, 0x02affdd0,
-    0x02affe40, 0x02affec0, 0x02afff80, 0x02afffa0,
-    # Wave H Eng 7 L2 Reclaim: 642 audited dead pure-replacement pre-Wave H main HLEs (0 dispatch_lookup / 0 HOOKS / 0 perf-wrappers)
-    0x01001bf0, 0x0100a730, 0x010192e0, 0x0101ace0, 0x0101ae40, 0x0101aec0, 0x0101c3a0, 0x0101c510,
-    0x0101c520, 0x0101c640, 0x0101c780, 0x0101c9d0, 0x0101cb70, 0x0101cbd0, 0x0101ce00, 0x0101d3d0,
-    0x0101d4f0, 0x010262b0, 0x01029090, 0x0102e370, 0x0102e380, 0x0103eb60, 0x0103fe00, 0x01040f00,
-    0x01043e50, 0x01044be0, 0x01045300, 0x010455a0, 0x01046dc0, 0x01046e10, 0x01046f20, 0x01047040,
-    0x01047060, 0x01047080, 0x010470a0, 0x01048580, 0x0104ac30, 0x0104b9d0, 0x01050110, 0x010582a0,
-    0x01069670, 0x0106bc10, 0x0106e160, 0x010716b0, 0x0107d2a0, 0x0107ebb0, 0x0107ed60, 0x010827a0,
-    0x01088870, 0x0108b6e0, 0x010c2a10, 0x01110dd0, 0x01112840, 0x01115ab0, 0x01155b90, 0x011570e0,
-    0x01157270, 0x011573e0, 0x011577a0, 0x01158620, 0x011587d0, 0x0115cf80, 0x0115e120, 0x0115e200,
-    0x0115eb10, 0x011752c0, 0x011771f0, 0x01177e50, 0x01186a30, 0x01186a40, 0x01186a50, 0x01186b00,
-    0x01186c30, 0x01186c40, 0x01186c50, 0x01186d10, 0x0118b470, 0x0118ba40, 0x01197130, 0x011978b0,
-    0x011981a0, 0x011a9970, 0x01201170, 0x01462f80, 0x01463130, 0x01463450, 0x01463740, 0x014638a0,
-    0x01493070, 0x014931f0, 0x014933e0, 0x014937b0, 0x0149f6e0, 0x014bd270, 0x014be250, 0x014db950,
-    0x014db9d0, 0x014de220, 0x0152aad0, 0x0152b280, 0x0152b3e0, 0x0152e910, 0x0152e960, 0x015397c0,
-    0x01539890, 0x015425f0, 0x015652a0, 0x01565530, 0x0156b470, 0x01585630, 0x01585800, 0x01585970,
-    0x015866e0, 0x01586800, 0x01586bd0, 0x01587610, 0x01587980, 0x01598cb0, 0x01599e10, 0x0159a250,
-    0x015abc60, 0x015e4130, 0x015e4b80, 0x015e6020, 0x015e6ec0, 0x015ed170, 0x015fcab0, 0x015fcae0,
-    0x015fce60, 0x015fcf10, 0x0160b100, 0x01618720, 0x01619280, 0x01619320, 0x01619530, 0x0163e9a0,
-    0x016415f0, 0x0164ea20, 0x01653e60, 0x01747fc0, 0x01759810, 0x017599f0, 0x017a0f10, 0x017bc0b0,
-    0x017bccf0, 0x017bd740, 0x017bfcd0, 0x017c05d0, 0x017c1d20, 0x017c83d0, 0x017c95d0, 0x017caf10,
-    0x017cc070, 0x017cc9e0, 0x017cf3f0, 0x017cfc10, 0x017d04a0, 0x017d1030, 0x017d14f0, 0x017d3620,
-    0x017d36d0, 0x017d3f60, 0x017d4000, 0x017d4130, 0x017d42a0, 0x017d57f0, 0x017d5830, 0x017d5970,
-    0x017d59b0, 0x017d59f0, 0x017d6d40, 0x017d6eb0, 0x017d7200, 0x017d8e10, 0x017e2ab0, 0x017e30f0,
-    0x017e5770, 0x017e58c0, 0x017e5910, 0x017efd40, 0x017f1220, 0x017f4180, 0x017f91c0, 0x018047d0,
-    0x018051e0, 0x018055b0, 0x01805630, 0x01805fc0, 0x01806040, 0x01885a70, 0x01891210, 0x01892410,
-    0x018988d0, 0x01899e70, 0x018a7d40, 0x018b12a0, 0x018b33c0, 0x018b8600, 0x018ba980, 0x018c0410,
-    0x018c3200, 0x018d9070, 0x018db900, 0x018dba80, 0x01a9c290, 0x01a9dba0, 0x01a9e240, 0x01a9e2b0,
-    0x01a9e320, 0x01a9f140, 0x01aae7f0, 0x01b12d20, 0x01b26270, 0x01bc82d0, 0x01bec1f0, 0x01bec4b0,
-    0x01bec630, 0x01bf66a0, 0x01c5f350, 0x01c64a00, 0x01c65080, 0x01c87710, 0x01c8a750, 0x01c8a760,
-    0x01c8a880, 0x01c8b1f0, 0x01c8ccd0, 0x01c8cd10, 0x01c8d770, 0x01c8e1a0, 0x01c8e3b0, 0x01c8e620,
-    0x01ca3460, 0x01ca3760, 0x01ca3820, 0x01d18dd0, 0x01d1fcf0, 0x01d29710, 0x01da3fc0, 0x01da4210,
-    0x01da7b20, 0x01da93c0, 0x01dacd40, 0x01dad780, 0x01dbab20, 0x01dc63c0, 0x01dc63d0, 0x01dd28f0,
-    0x01dd5bf0, 0x01e2ce20, 0x01e66710, 0x01e66950, 0x01e66b40, 0x01e66b60, 0x01e6f860, 0x01e6fb50,
-    0x01e6fbf0, 0x01e70ea0, 0x01e8b500, 0x01e8b600, 0x01e8bcb0, 0x01f58d00, 0x01fe8230, 0x01fed850,
-    0x02001360, 0x020017d0, 0x0204f540, 0x020713c0, 0x0207ea20, 0x0207f8b0, 0x0207f900, 0x02145260,
-    0x02155650, 0x02308160, 0x025ccdb0, 0x025cd370, 0x025f6260, 0x0264a440, 0x0264ac00, 0x0264d810,
-    0x0264d8e0, 0x0264d8f0, 0x0264d900, 0x0264ec90, 0x0264f350, 0x02650550, 0x02653e80, 0x02655410,
-    0x02655a90, 0x02655c00, 0x02656700, 0x02656710, 0x02656d80, 0x02656de0, 0x0265ea90, 0x02660ff0,
-    0x02661520, 0x02661530, 0x026629f0, 0x02662e60, 0x02663570, 0x02664e40, 0x02664f90, 0x02668b60,
-    0x02668d20, 0x02668ee0, 0x02669020, 0x02669200, 0x02669240, 0x026692a0, 0x026693b0, 0x0266ed00,
-    0x0267d630, 0x0267d840, 0x0267db60, 0x0267f2b0, 0x0267f340, 0x0267f3f0, 0x02680a90, 0x028fa270,
-    0x028fa490, 0x028faff0, 0x028fb070, 0x02902330, 0x029023e0, 0x029028d0, 0x02902b10, 0x02902c90,
-    0x02902e20, 0x029030b0, 0x02903340, 0x029037b0, 0x02904810, 0x029048e0, 0x02904d00, 0x029084f0,
-    0x02908b20, 0x02908c00, 0x02909250, 0x029096c0, 0x02909e90, 0x0290a7d0, 0x0290b690, 0x0290b720,
-    0x0290b7b0, 0x0290c0f0, 0x02910ad0, 0x02911eb0, 0x029165e0, 0x029165f0, 0x02916eb0, 0x02916ec0,
-    0x0291b2b0, 0x0291c2e0, 0x0291c360, 0x029235f0, 0x029288f0, 0x0292a1c0, 0x0292a500, 0x0292acb0,
-    0x0292b810, 0x0292bf40, 0x0292c060, 0x0292c210, 0x0292c3c0, 0x0292ca00, 0x0292cd70, 0x0292d010,
-    0x0292d0f0, 0x0292df90, 0x0292e210, 0x0292f4c0, 0x02930240, 0x02930350, 0x02930430, 0x02935010,
-    0x02935620, 0x02935c10, 0x02935d90, 0x02936b20, 0x0293b610, 0x0293b810, 0x0293d030, 0x0293d070,
-    0x0293e610, 0x0293e7a0, 0x0294b020, 0x0294b310, 0x0294b6e0, 0x0294ba20, 0x02955540, 0x02955670,
-    0x0295fb70, 0x02977c50, 0x02977d00, 0x02977e30, 0x02978330, 0x02979420, 0x0297cc70, 0x029a2a80,
-    0x029a2a90, 0x029a30d0, 0x029a3520, 0x029a35d0, 0x029aa0e0, 0x029c3350, 0x029c33f0, 0x029c3a70,
-    0x029c4910, 0x029cdee0, 0x029d9eb0, 0x029da6e0, 0x029dab90, 0x02a250d0, 0x02a27d40, 0x02a28650,
-    0x02a286d0, 0x02a28730, 0x02a29050, 0x02a29b80, 0x02a29d10, 0x02a2a7f0, 0x02a2b710, 0x02a2eda0,
-    0x02a69780, 0x02a6c9c0, 0x02a6cb50, 0x02a88870, 0x02a8f6c0, 0x02a93a20, 0x02aa17a0, 0x02ab4980,
-    0x02ab6b50, 0x02ab6e20, 0x02ab77a0, 0x02ab81e0, 0x02ab84e0, 0x02abca30, 0x02abd760, 0x02abdb20,
-    0x02aca390, 0x02acd1c0, 0x02ad0630, 0x02ad0b70, 0x02ad7880, 0x02adbfb0, 0x02adc100, 0x02adc220,
-    0x02adedf0, 0x02ae39e0, 0x02ae3d90, 0x02aefb70, 0x02aefda0, 0x02af0340, 0x02af05a0, 0x02af0ac0,
-    0x02af1220, 0x02af13a0, 0x02af1420, 0x02af2190, 0x02af2bb0, 0x02af3540, 0x02afa720, 0x02b09500,
-    0x02b1ce20, 0x02b1d5f0, 0x02b1e8f0, 0x02b20340, 0x02b20fe0, 0x02b21260, 0x02b25110, 0x02b25290,
-    0x02b255c0, 0x02b25a10, 0x02b2b6f0, 0x02b2bd00, 0x02b2c2b0, 0x02b2c630, 0x02b2c9c0, 0x02b2cd70,
-    0x02b2d160, 0x02b2d5a0, 0x02b2da20, 0x02b2deb0, 0x02b2e370, 0x02b2e6f0, 0x02b2ea80, 0x02b2ee00,
-    0x02b2f190, 0x02b2f5d0, 0x02b2fa50, 0x02b2fe90, 0x02b31b90, 0x02b31f90, 0x02b33af0, 0x02b34f80,
-    0x02b35100, 0x02b35140, 0x02b351c0, 0x02b35ab0, 0x02b35ac0, 0x02b3c7b0, 0x02b3f3d0, 0x02b48ea0,
-    0x02b4f1a0, 0x02b58000, 0x02b581b0, 0x02b58da0, 0x02b59f70, 0x02b5d440, 0x02b61fe0, 0x02b62820,
-    0x02b62880, 0x02b69d50, 0x02b6b600, 0x02b87da0, 0x02b8f130, 0x02c575b0, 0x02c57610, 0x02c58630,
-    0x02c586e0, 0x02c58790, 0x02c58910, 0x02c6fea0, 0x02c703a0, 0x02c703b0, 0x02c703c0, 0x02c703d0,
-    0x02c703e0, 0x02c703f0, 0x02c98df0, 0x02c99170, 0x02cb0660, 0x02cb0710, 0x02cb0850, 0x02cd51a0,
-    0x02cd51e0, 0x02cd5680, 0x02cf1590, 0x02cf1600, 0x02cf1740, 0x02cf1860, 0x02da4000, 0x02da50f0,
-    0x02da5170, 0x02da51f0, 0x02da5620, 0x02da5680, 0x02da5710, 0x02da5780, 0x02da6870, 0x02da6970,
-    0x02da6a10, 0x02da6b50, 0x02da6c70, 0x02da7030, 0x02da7430, 0x02da7440, 0x02da75a0, 0x02f00280,
-    0x02f06750, 0x02f068d0, 0x02f24270, 0x02f255c0, 0x02f27c80, 0x02f27d20, 0x02f29820, 0x02f29b60,
-    0x02f29c70, 0x02f29d90, 0x02f29fb0, 0x02f2ada0, 0x02f44270, 0x02f449b0, 0x02f46bc0, 0x02f46ec0,
-    0x02f48500, 0x02f485d0, 0x02f485e0, 0x02f48880, 0x02f48a10, 0x02f48b50, 0x02f48d30, 0x02f48ed0,
-    0x02f49150, 0x02f49c30, 0x02f49e80, 0x02f4a1a0, 0x02f4e4f0, 0x02f4e690, 0x02f4eaa0, 0x02f4f400,
-    0x02f4f840, 0x02f4fa60, 0x02f4fbe0, 0x02f51df0, 0x02f51f80, 0x02f53060, 0x02f533e0, 0x02f537b0,
-    0x02f539c0, 0x02f53bf0, 0x02f55e20, 0x02f55f40, 0x02f565d0, 0x02f56640, 0x02f56a30, 0x02f56fa0,
-    0x02f58110, 0x02f588e0, 0x02f58c60, 0x02f59530, 0x02f59710, 0x02f59d10, 0x02f59d40, 0x02f5fa00,
-    0x02f614b0, 0x02f61700, 0x02f69bf0, 0x02f69ee0, 0x02f86e40, 0x0305cf70, 0x0305d5e0, 0x03097330,
-    0x03098c50, 0x03098ce0, 0x03099110, 0x03099510, 0x03099940, 0x030a2d30, 0x030a3da0, 0x030b20f0,
-    0x030c35e0, 0x030c37a0, 0x0311f850, 0x03124910, 0x03126500, 0x03139f40, 0x031877e0, 0x0318a350,
-    0x031fe930, 0x03201820,
-    # Wave H: 241 audited pure-replacement HLEs (0 dispatch_lookup callers; excludes PLT 0x0320e5c0/e0)
-    0x0101aee0, 0x0101c6a0, 0x0102a940, 0x01044c50, 0x01047130, 0x010d1e00, 0x010e4d50, 0x010f69a0,
-    0x01157120, 0x01157260, 0x0115e690, 0x011749c0, 0x01176df0, 0x0118d860, 0x0118d8f0, 0x011f3d40,
-    0x0147c1d0, 0x0149d960, 0x0149fb00, 0x0149fcd0, 0x0149fe30, 0x0149ff60, 0x014a1d90, 0x014a1f70,
-    0x014be1c0, 0x0151e0a0, 0x01529de0, 0x01529e50, 0x01529fc0, 0x0152aac0, 0x0152b340, 0x0152b4c0,
-    0x015300a0, 0x015301d0, 0x01542650, 0x01542660, 0x0154f1b0, 0x0154f1f0, 0x0154f200, 0x0154f280,
-    0x0154f3b0, 0x01550560, 0x015505b0, 0x01565070, 0x015726b0, 0x01586a90, 0x01587120, 0x01587340,
-    0x01587b60, 0x015883f0, 0x01588d40, 0x01588db0, 0x01589920, 0x015e6eb0, 0x01665440, 0x016654f0,
-    0x01667160, 0x0166c2a0, 0x01711980, 0x01723de0, 0x0173bc60, 0x01765eb0, 0x0178dce0, 0x0179fab0,
-    0x017c6a90, 0x017c6ab0, 0x01884e20, 0x01885de0, 0x01893d00, 0x01893f90, 0x0189af60, 0x018b1910,
-    0x018bb130, 0x01a1e8c0, 0x01b25900, 0x01b262a0, 0x01b2c9d0, 0x01bdb290, 0x01c1e2c0, 0x01c2d1e0,
-    0x01c86650, 0x01c87090, 0x01c87ce0, 0x01c87ea0, 0x01c88310, 0x01ca3500, 0x01cb5370, 0x01cc2ae0,
-    0x01d23660, 0x01d26b70, 0x01dd7040, 0x01dd7d50, 0x01dfd2f0, 0x01dfdf20, 0x01e5a550, 0x01e70300,
-    0x01e712f0, 0x01e887f0, 0x01e99b10, 0x01ee9640, 0x02082c90, 0x02082cd0, 0x02089140, 0x0249bd80,
-    0x024c2740, 0x024c28b0, 0x025bda30, 0x0265f8d0, 0x02685ec0, 0x028fa070, 0x0290ac80, 0x0290acd0,
-    0x0290d4d0, 0x02920500, 0x0292a1a0, 0x0292ac90, 0x02930000, 0x02931f70, 0x0294b010, 0x02957cd0,
-    0x0295f8a0, 0x0295fa40, 0x02965b80, 0x029679b0, 0x02967a20, 0x02967c40, 0x02967c60, 0x02967c90,
-    0x029907a0, 0x029a34f0, 0x029a4eb0, 0x029a6d50, 0x029a9e20, 0x029b9890, 0x029ca8a0, 0x029e7ed0,
-    0x029e81c0, 0x029f9720, 0x029f98b0, 0x02a08200, 0x02a09740, 0x02a25050, 0x02a25090, 0x02a26ce0,
-    0x02a27210, 0x02a272f0, 0x02a43d50, 0x02a9c560, 0x02a9c600, 0x02ac1100, 0x02ad0410, 0x02ad9020,
-    0x02adaa40, 0x02aeb550, 0x02af2580, 0x02af9410, 0x02afa4a0, 0x02b00000, 0x02b004d0, 0x02b00500,
-    0x02b08c20, 0x02b08c70, 0x02b18c40, 0x02b18c90, 0x02b190d0, 0x02b191c0, 0x02b191f0, 0x02b19ce0,
-    0x02b1cd80, 0x02b1d4e0, 0x02b1d520, 0x02b1d590, 0x02b1e920, 0x02b1e980, 0x02b1ef60, 0x02b21b10,
-    0x02b21bd0, 0x02b21c40, 0x02b24990, 0x02b447c0, 0x02b47990, 0x02b481f0, 0x02b49c30, 0x02b51fe0,
-    0x02b52450, 0x02b52f80, 0x02b53020, 0x02b56ee0, 0x02b58870, 0x02b5fdf0, 0x02b61410, 0x02b62470,
-    0x02b63320, 0x02b64b30, 0x02b64e00, 0x02b67fd0, 0x02b74000, 0x02b79630, 0x02c40b30, 0x02c5cb60,
-    0x02c5cbc0, 0x02c5cc20, 0x02c5cc80, 0x02c5cce0, 0x02c5cd40, 0x02c5cdb0, 0x02c5ce30, 0x02c5ceb0,
-    0x02c5cf30, 0x02c5cfb0, 0x02c5d030, 0x02c5d090, 0x02c5d0f0, 0x02c6fad0, 0x02c75710, 0x02c75800,
-    0x02c765c0, 0x02c76600, 0x02c76e20, 0x02cac6a0, 0x02cd6480, 0x02da6c80, 0x02dcb290, 0x02dcb3d0,
-    0x02dd44a0, 0x02ef2e40, 0x02efde80, 0x02efe540, 0x02efe6c0, 0x02f067b0, 0x02f23cd0, 0x02f23f80,
-    0x02f24910, 0x02f27850, 0x02f27c00, 0x02f2ac70, 0x02f34220, 0x02f43e20, 0x02f44020, 0x031fe280,
-    0x031fe290,
-    # Wave I: 100 audited pure-replacement HLEs (Eng1 t31:4, Eng3 t39:1+t40:22, Eng4 t28:1, Eng5 t43:50+t34:22)
-    0x010316f0, 0x01031710, 0x010322f0, 0x01032310, 0x01034ad0, 0x01034f20, 0x0103fa40, 0x0103fcc0,
-    0x0105ce40, 0x01062e50, 0x01150650, 0x0179f720, 0x017d1e60, 0x017d1e80, 0x01a9d000, 0x01a9f670,
-    0x01b8b1a0, 0x01bc5af0, 0x01bc5b00, 0x01bc82f0, 0x01bc85b0, 0x01bc8610, 0x01bc8790, 0x01c1e950,
-    0x01c5f400, 0x01c8ccb0, 0x01cc1b00, 0x01da3fb0, 0x01db6da0, 0x01db8cd0, 0x01dbcd60, 0x01dbcfd0,
-    0x01e664a0, 0x01e665e0, 0x01e66810, 0x01e669b0, 0x01e669c0, 0x01e669e0, 0x01e6f120, 0x01e76cd0,
-    0x01e76d70, 0x01f4a810, 0x01f589b0, 0x01f589e0, 0x02011170, 0x020112d0, 0x02013290, 0x02013410,
-    0x028f0120, 0x028f0430, 0x029cca10, 0x02a24400, 0x02a25480, 0x02a27a90, 0x02a27b50, 0x02a2b8c0,
-    0x02a2ecd0, 0x02a2ed20, 0x02a52940, 0x02a53680, 0x02a62a80, 0x02a69790, 0x02a7cd60, 0x02a7cd90,
-    0x02aaa670, 0x02acd1a0, 0x02acd1b0, 0x02ae0880, 0x02b1e830, 0x02b20570, 0x02f23620, 0x02f236a0,
-    0x02f24480, 0x02f24560, 0x02f246a0, 0x02f25630, 0x02f26620, 0x02f26690, 0x02f2a7e0, 0x02f2b530,
-    0x02f2de00, 0x02f2de30, 0x02f2de90, 0x02f32f50, 0x02f34b80, 0x02f35f90, 0x02f37800, 0x02f37c50,
-    0x02f37ed0, 0x02f38490, 0x02f38730, 0x02f38760, 0x02f38770, 0x02f38780, 0x02f38790, 0x02f38880,
-    0x02f3e380, 0x02f3ecc0, 0x02f40d80, 0x02f40ea0,
-    # Wave J: 88 new pure-replacement HLEs (Eng1:7, Eng2:3, Eng3:12, Eng4:32, Eng5:34; excludes wrapper hooks 0x0201d1c0/0x0201a7f0)
-    0x01043de0, 0x01070170, 0x010aab90, 0x01102450, 0x01134440, 0x0115bbf0, 0x01163370, 0x01174070,
-    0x01174fd0, 0x01178690, 0x01179950, 0x01182290, 0x01198cd0, 0x0152ba70, 0x0152c0e0, 0x01573350,
-    0x01575070, 0x015aa2b0, 0x0161cbf0, 0x0163d140, 0x0163e940, 0x0165d910, 0x01662e90, 0x0173c5c0,
-    0x0179cf30, 0x017c2d00, 0x017cbcc0, 0x017d0b00, 0x017d7330, 0x017f2c00, 0x01880cb0, 0x01a9c3a0,
-    0x01aa9310, 0x01aaf8b0, 0x01af3200, 0x01af8650, 0x01b02870, 0x01b2a650, 0x01b2b400, 0x01b2bd60,
-    0x01b2fa00, 0x01c62cb0, 0x01c647b0, 0x0201c830, 0x0201ef00, 0x0201f350, 0x0201f4c0, 0x0202f8c0,
-    0x0202f9a0, 0x026598a0, 0x0265c4b0, 0x02663040, 0x028efe90, 0x0292e900, 0x02951f30, 0x0295a070,
-    0x0295a100, 0x0295cd80, 0x0295d380, 0x0295d3e0, 0x029a3970, 0x029a3da0, 0x029a4300, 0x029a4530,
-    0x029ca240, 0x029ca4a0, 0x029ca9b0, 0x029cb4e0, 0x029cc690, 0x029d10f0, 0x029e70d0, 0x02ad1a50,
-    0x02adcbf0, 0x02ade860, 0x02adf390, 0x02adf3e0, 0x02ae4680, 0x02ae82f0, 0x02ae8410, 0x02af9a90,
-    0x02b09700, 0x02b24a80, 0x02b24c40, 0x02b42080, 0x02b520d0, 0x02bf8880, 0x02d5ded0, 0x02f64410,
-    # Wave K: 176 audited 0-ULP pure-replacement HLEs (t45:63, t46:64, t47:50 minus 1 shared/already-excluded)
-    0x0101caa0, 0x01064a20, 0x010b2d70, 0x010b2ed0, 0x010c6870, 0x010c6980, 0x010c7c00, 0x0113c440,
-    0x01174c90, 0x01178050, 0x01178cd0, 0x01179310, 0x0117abf0, 0x01181dd0, 0x01186960, 0x011869e0,
-    0x011875b0, 0x01197f00, 0x01197f10, 0x01197f20, 0x01493960, 0x0149e6a0, 0x014ac500, 0x0152b3a0,
-    0x0152bc00, 0x0152c950, 0x0152c960, 0x0152c970, 0x0152c9b0, 0x01618b30, 0x0161a080, 0x0161a3b0,
-    0x0163d660, 0x01759730, 0x017be3e0, 0x017c0c50, 0x017cfaf0, 0x017d0be0, 0x017d1150, 0x017d1710,
-    0x017f42f0, 0x017f60c0, 0x018857a0, 0x01885b50, 0x01886ec0, 0x01886ee0, 0x0189a7c0, 0x0189aa50,
-    0x0189ac50, 0x018d8c70, 0x01954e00, 0x01954e10, 0x01954e20, 0x01a13760, 0x01a13820, 0x01c62200,
-    0x01c62830, 0x01c634f0, 0x01c63ed0, 0x01da5a90, 0x01da7b10, 0x01da82e0, 0x01daaad0, 0x01daabe0,
-    0x01daadf0, 0x01dab080, 0x01dab4d0, 0x01db2b40, 0x01db3210, 0x01db35d0, 0x01db37b0, 0x01db89c0,
-    0x01dbab30, 0x01dbce10, 0x01dbd0f0, 0x01dc80a0, 0x01e16570, 0x01e1ac10, 0x01e5a560, 0x01e6f350,
-    0x01e70590, 0x01e7a090, 0x01e8b200, 0x01e9b2e0, 0x02154c20, 0x02155470, 0x02665500, 0x0267ead0,
-    0x026801e0, 0x02681430, 0x028fa0e0, 0x028fa2f0, 0x028fa620, 0x028fa680, 0x028fa790, 0x028fb0e0,
-    0x028fee10, 0x028fee70, 0x029021d0, 0x02902200, 0x02909490, 0x02909d70, 0x02909e00, 0x02916e80,
-    0x029236a0, 0x02924130, 0x029242e0, 0x02924da0, 0x0292e990, 0x0292fe30, 0x029306c0, 0x02930710,
-    0x029324a0, 0x029503d0, 0x02953b80, 0x02960600, 0x02963cf0, 0x02965ca0, 0x029904f0, 0x029a60e0,
-    0x029b5df0, 0x029b6290, 0x029b62c0, 0x029b6340, 0x029b6380, 0x029c8860, 0x029c8870, 0x029cae80,
-    0x029cc9c0, 0x029cddb0, 0x029d8af0, 0x029d8ba0, 0x029d8c60, 0x029d92b0, 0x02a09130, 0x02a29a70,
-    0x02ab6310, 0x02ab6da0, 0x02abf9b0, 0x02ac4220, 0x02adcf60, 0x02aeefe0, 0x02af2f70, 0x02b08c60,
-    0x02b0a630, 0x02b52030, 0x02b53b70, 0x02b55a10, 0x02b89090, 0x02b89fe0, 0x02b8c910, 0x02b8f090,
-    0x02b90c00, 0x02b9c7d0, 0x02b9fe30, 0x02ba17b0, 0x02ba1a20, 0x02ba1a70, 0x02ba1af0, 0x02bb0900,
-    0x02bb2040, 0x02c4a900, 0x02c4b3e0, 0x02c56a80, 0x02c9ed60, 0x02cb0900, 0x02d97520, 0x02f2a500,
-    0x02f2a620, 0x02f2a780, 0x02f2a850, 0x02f2a8a0, 0x02f353d0, 0x02f3d0c0, 0x02f520d0, 0x031ed6c0,
-    # Wave L: 66 new audited 0-ULP pure-replacement HLEs (Eng3:8, Eng4:26, Eng5 t48:18, Eng6 t49:14; 0x029d7540 wrapped by loader.c, 0x02f5ec70 already in t23_phive)
-    0x01046e30, 0x010881e0, 0x010b2730, 0x011343d0, 0x01155b60, 0x011578a0, 0x01157ab0, 0x01174680,
-    0x01176fd0, 0x01177410, 0x01177630, 0x01177850, 0x01177a50, 0x01177c50, 0x01187240, 0x0149e8b0,
-    0x0149ed60, 0x0149ef40, 0x0149f040, 0x014d9d60, 0x014d9e20, 0x015683a0, 0x016636f0, 0x0166c710,
-    0x01794f70, 0x017bcec0, 0x017bf0e0, 0x017c0fe0, 0x017c5740, 0x017f1570, 0x017f64a0, 0x017f80c0,
-    0x01880740, 0x01b27880, 0x01be97b0, 0x01c655c0, 0x01ca4370, 0x01dc0800, 0x01e167e0, 0x01fef6b0,
-    0x02650090, 0x026623f0, 0x02662d70, 0x02665e50, 0x02665e60, 0x02665e80, 0x026681b0, 0x029b8e90,
-    0x029baa20, 0x029cb730, 0x029cc2d0, 0x029fa3d0, 0x02a08b00, 0x02a28bd0, 0x02a2cf90, 0x02a697f0,
-    0x02a6a8a0, 0x02ac3670, 0x02adcdf0, 0x02addf10, 0x02ae76c0, 0x02afa160, 0x02b673a0, 0x02c3eaf0,
-    0x02c40cb0, 0x02f29940,
-    # Wave M: 61 new audited 0-ULP pure-replacement main HLEs (t10:1, t52:6, Eng3:15, t50:18, t51/t15/t11/t26:21; 0x0109be90 & 0x02f5fb80 wrapped by perf_hooks & already in NO_DIRECT_CALL)
-    0x01059400, 0x0109beb0, 0x010b6270, 0x01110320, 0x01115f30, 0x0115cde0, 0x011714b0, 0x01179f90,
-    0x0117a5c0, 0x01180d20, 0x01197d10, 0x011b2680, 0x014939e0, 0x014944a0, 0x014a8880, 0x014a9470,
-    0x01528e60, 0x0152c330, 0x01545c00, 0x01545de0, 0x0154cbb0, 0x01568130, 0x0156bf80, 0x0171e180,
-    0x01794e00, 0x01795300, 0x017d9720, 0x017d9790, 0x018d9080, 0x01953bc0, 0x01953bd0, 0x01953ec0,
-    0x01a0eb70, 0x01a14d00, 0x01b2b070, 0x01dacb10, 0x01e1a4d0, 0x01e2c510, 0x01e9ec80, 0x01e9eff0,
-    0x01ea7780, 0x01f58f20, 0x025b7680, 0x02669bd0, 0x0266a130, 0x0292a8e0, 0x02950c30, 0x02953910,
-    0x02962bf0, 0x02977960, 0x02a6b420, 0x02ab6b80, 0x02adf330, 0x02ae3bf0, 0x02b08d40, 0x02b265b0,
-    0x02c43970, 0x02c55260, 0x02c77e60, 0x02c86440, 0x02c94820,
-    # Wave N: 25 new audited 0-ULP pure-replacement main HLEs (t28:7, t21:1, t11:1, t42:7, t51:9)
-    0x01096ba0, 0x01096da0, 0x010b5f40, 0x010b6250, 0x0118b4f0, 0x01af2fc0, 0x01af2fd0, 0x01af30f0,
-    0x01b27900, 0x01b2b2c0, 0x01b2c3e0, 0x01d18ec0, 0x01e7a130, 0x01ffbc90, 0x02977f20, 0x02a26070,
-    0x02a28a80, 0x02a28b60, 0x02a28b70, 0x02c4b070, 0x02c4f800, 0x02c55fb0, 0x02c56fd0, 0x02c77740,
-    0x02c940b0,
-    # Wave O: 25 new audited 0-ULP pure-replacement main HLEs (t51:20, t40 VFX:5)
-    0x01096700, 0x017129d0, 0x01793c10, 0x025c5580, 0x025ca690, 0x025cb3e0, 0x025e77c0, 0x0265b0e0,
-    0x0265dd50, 0x02661d10, 0x02662620, 0x02662800, 0x028d34a0, 0x028d3860, 0x028d75e0, 0x028db9a0,
-    0x028dfc50, 0x02957250, 0x02ab4570, 0x02f20c80, 0x02f20da0, 0x02f27e80, 0x02f28e80, 0x02f28f70,
-    0x02f296c0,
-    # Wave Q5 Eng 6 (t53_wave_q4): 12 pure-replacement 0-ULP main HLEs (0x017371c0 stays emitted for perf_hooks dispatch_lookup safety)
-    0x01057590, 0x010d9cc0, 0x0160dad0, 0x01884fb0, 0x018d9090, 0x01c90350, 0x01c90360,
-    0x02935020, 0x029eb740, 0x029eeaf0, 0x02ae75c0, 0x02c78c20,
-    # Wave W.6 L2 Reclaim: 116 audited pure-replacement Waves Q3..W.4 HLEs (0 dispatch_lookup / 0 HOOKS / 0 PLT)
-    # + 3 Wave W.6 pure-replacement HLEs (0x029d4d90, 0x02a2ce50, 0x0297f1c0; 0x02aa1380 stays emitted for perf_hooks!)
-    0x01029ae0, 0x01034150, 0x0103fb30, 0x01040900, 0x01049bc0, 0x010967e0, 0x010b5f20, 0x010d45c0,
-    0x01116740, 0x01155ab0, 0x01155b20, 0x01165030, 0x0118ef20, 0x0119bdf0, 0x011b2fc0, 0x011fd800,
-    0x01494960, 0x014a28f0, 0x014aa070, 0x014ac510, 0x0159a700, 0x0159bd70, 0x01667850, 0x0166d220,
-    0x0166d490, 0x01684030, 0x01718f90, 0x01719620, 0x01748f20, 0x01756540, 0x0177ac10, 0x01791080,
-    0x017a1f40, 0x017f2f00, 0x017faa60, 0x017fabb0, 0x018108d0, 0x01876e70, 0x01c20df0, 0x01dbb050,
-    0x01e254a0, 0x01e25980, 0x01e25d00, 0x01e6f3f0, 0x01ed7a90, 0x01f2c350, 0x01f41b20, 0x0201de90,
-    0x020422e0, 0x02056e00, 0x020d3610, 0x02154530, 0x024a09f0, 0x024b8540, 0x0257e030, 0x02664520,
-    0x02669a90, 0x0266ebc0, 0x0266eca0, 0x026d7cc0, 0x028d1440, 0x028d3ad0, 0x028d3cd0, 0x028f0a60,
-    0x02913c20, 0x02914980, 0x02956970, 0x02960960, 0x02977840, 0x0297cb30, 0x0297ce80, 0x0297f1c0,
-    0x02983e00, 0x029a6140, 0x029a73d0, 0x029c33b0, 0x029c36d0, 0x029c7700, 0x029d0770, 0x029d1110,
-    0x029d4d90, 0x029d7540, 0x029edd40, 0x02a08280, 0x02a08370, 0x02a2b7d0, 0x02a2ce50, 0x02a3aea0,
-    0x02aa11d0, 0x02aa2630, 0x02aa32e0, 0x02aa7160, 0x02ab4090, 0x02ab8440, 0x02ad7750, 0x02ad7820,
-    0x02ad8280, 0x02ad8350, 0x02ade3e0, 0x02b246f0, 0x02b26150, 0x02b451d0, 0x02c42f20, 0x02c45c40,
-    0x02c4edc0, 0x02c94520, 0x02c951a0, 0x02d98200, 0x02da4790, 0x02da4960, 0x02da4a20, 0x02da4b20,
-    0x02da4c20, 0x02dd3e70, 0x02ef0990, 0x02eff3d0, 0x02f5fc50, 0x02f63040, 0x0311ed90,
-    # Wave W.8 L2 Reclaim: 3 audited pure-replacement HLEs still in hot_0 (0 production dispatch_lookup):
-    #   0x02910cb0 (t30_ui_draw, 23.8 KiB; opt-in ui_trace falls back to main_p6),
-    #   0x020410c0 (t56_wave_w, 1.8 KiB; gate_sound_atten opt-in OFF by default),
-    #   0x02ab7c50 (loader.c -> hle_game_02ab7c60 thunk).
-    # NOTE: 0x02a23130, 0x029b6b90, 0x011af3a0, 0x02988e90 are active dispatch_lookup() pass-through
-    # wrappers and MUST stay in hot_0 so their wrapped original bodies keep full -O2 turbo codegen!
-    0x02910cb0, 0x020410c0, 0x02ab7c50,
-    # Wave W.8.2 (W2): 4 new pure-replacement main HLEs (0 dispatch_lookup wrappers)
-    0x029c3740, 0x02b44b00, 0x02669af0, 0x02c4de10,
-}
+_RE_CONST_MEM_LOAD = re.compile(
+    r'\b(?:H?(?:LD|ST)(?:8|16|32|64)\s*\(\s*(?:\(uint32_t\)\s*)?(0x[0-9a-fA-F]+)u?l*\s*[,)]'
+    r'|g_ld64_r\s*\([^,]+,\s*\d+\s*,\s*(0x[0-9a-fA-F]+)u?l*\s*\)'
+    r'|(?:turbo_v_ld_m|hot_v_ld|v_ld)\s*\([^)]*,\s*(0x[0-9a-fA-F]+)u?l*\s*\))'
+)
 
-# Rescued 3D hotspots, top callees of #4 f_311eda0, & un-HLE'd tiny hot leaves:
-# Always injected into main's hot_0 (never cold acnh_main_*.rpl) and pinned to non-compact t0/t1 (never t2_cold!).
-RESCUED_HOT_T0_T1_ADDRS = {
-    # Demoted 3D hotspots (>100 insns) (0x02b52790 is now Tier-7 HLE)
-    0x02adc4e0,
-    # Top callees of #4 f_311eda0
-    0x02f86e40, 0x01a1e8c0, 0x028fb0e0, 0x028d0810, 0x02fb7d70, 0x02fb7de0,
-    # Un-HLE'd tiny hot leaves (inlined or direct-called inside hot_0!)
-    0x0102cfd0, 0x02990780, 0x02ad53c0, 0x01568070, 0x01568360,
-    # Wave 10 Track 5: Rescued from hot_0_t2_cold / hot_0_t2 (Wave 9b 3D Island cpuprof hotspots + callees)
-    0x02977f20,  # #1 self hotspot (6.47% avg / 12.9% f=3420, 260 insns -> t0 -O2)
-    0x019f11a0, 0x019f0730,  # 5.13% incl chain -> t0 -O2 (0x019f0c80 is Tier-6 HLE)
-    0x011578a0,  # direct callee of #3 self 0x0118b5e0 (2.5% self) -> t0 -O2
-    0x02a3bbb0,  # callee of 0x02f5fe70 -> t0 -O2
-    0x01174070, 0x01174680, 0x01174c90, 0x011752c0,  # 4 callees of 0x01173690 -> t0 -O2
-    0x02977810, 0x029792d0, 0x01545de0,  # hot_0_t2 -> t0 -O2
-    # Wave 10 Track 5: Promoted from acnh_main_*.rpl (eliminates cross-RPL rt_call + compact -Os)
-    # 0x02f5fe70 & 0x01173690 are Tier-6 HLEs; keep their cold callees promoted to t0 -O2
-    0x030853a0, 0x0311cc80, 0x03082980, 0x030844a0, 0x02b2c160, 0x02f833f0,
-    0x0118ba40, 0x011749c0, 0x01175600, 0x01176200, 0x01176680, 0x01174fd0,
-    0x01186ba0, 0x011758e0, 0x011743b0, 0x01175d70, 0x0152bc00,
-    0x02b91690,  # main_p7 2.07% wk (60 insns -> t0 -O2) + 13 tiny callees -> t0 -O2 / tiny-leaf inlined
-    0x02b91780, 0x02b92a20, 0x02b92aa0, 0x02b92ab0, 0x02b92ad0, 0x02b92b40,
-    0x02b92b90, 0x02b92ea0, 0x02b92eb0, 0x02b92f20, 0x02b92f90, 0x02b92fb0, 0x02b92fd0,
-    0x0295a910,  # main_p6 1.37% pc (180 insns -> t0 -O2)
-    0x03201100,  # f=3240 5.8% wk (16 insns -> t0 -O2)
-    0x01729200,  # f=3240 3.4% wk (280 insns -> t0 -O2) + 8 callees -> t0 -O2
-    0x0172a4c0, 0x0172a6f0, 0x0172a930, 0x0172ab70,
-    0x0172ada0, 0x0172af20, 0x0172b0a0, 0x0172b220,
-    # Wave 11 Track 5 (3D Island Pure & Dialogue f=2820..3840): hot_0_t1 / hot_0_t2 -> t0 -O2 (<=300 insns)
-    0x02908b20,  # #1 3D Island self hotspot (12.0% self / 6.4% wk, 56 insns -> t0 -O2)
-    0x02b59f70, 0x0290ad70, 0x02b59150, 0x02d94a80, 0x02904810,  # 25-29% incl font/UI chain -> t0 -O2
-    0x015395f0, 0x0295d330, 0x01172b00, 0x02669a90, 0x02669bd0,  # t2 -> t0 -O2 (0x015685d0 is Tier-7 HLE)
-    0x031ff9f0, 0x02f06900, 0x01028960,  # t1/t2 island hotspots -> t0 -O2
-    # Wave 11 Track 5 (3D Island Pure & Dialogue): rescued from hot_0_t2_cold & main_p0..8 (+ small callees)
-    0x02aafea0, 0x0149d6e0, 0x02b11fc0, 0x02a08370, 0x02a08cb0,  # t2_cold -> t0/t1 turbo (0x01493dc0 is Tier-7 HLE)
-    0x0166c710, 0x01028a40, 0x02c71110,  # t2_cold callees of 0x01539a10 (5.0% wk) / 0x01028960 / 39% incl
-    0x020422e0, 0x020702f0, 0x02042060,  # main_p4 2.7% isl wk + callees
-    0x02909250, 0x029037b0, 0x029048e0,  # main_p6 font/UI chain (1.9% / 1.0% self) + tiny callee
-    0x02dcb3d0, 0x02dcb290,  # main_p7 font/UI chain (13.2% incl) + callee
-    0x020bbf50, 0x029cca60, 0x028d7a50, 0x028cd8f0,  # main_p4/p6 island hotspots (0x020bf820 is Tier-7 HLE)
-    0x02f57270, 0x01163250, 0x01172740, 0x0101adc0, 0x0101a480,
-    0x01f2c350, 0x01f41b60, 0x01f41b20, 0x01f41bc0, 0x01f31a90,
-    0x02a52d40, 0x029d9270, 0x029d8140, 0x029d8180,
-    0x02653ec0, 0x026566e0, 0x02656700, 0x026566b0, 0x026475e0, 0x0264ec50,
-    0x02ab8460, 0x01566770,  # 0x017610f0 & 0x02af9640 are Tier-7 HLEs
-    0x01777af0, 0x01794b70, 0x02b14730, 0x02a14b70, 0x02a154a0,
-    0x01044d00, 0x01044c70, 0x029ab390, 0x01162dc0, 0x01c8e460, 0x02a09530,
-    0x015b98b0, 0x010372b0, 0x01050d90, 0x01f2d1b0, 0x0295bf10, 0x0172c120,
-    0x028d34a0, 0x028d3860,
-    # Wave 11 Track 5 (Boot / Scene #1 & Scene #2 / Title-Load f=10..2760): worker & main hotspots (+ small callees)
-    0x0297f1c0,  # #1 boot worker hotspot (45.2% boot wk / 47.5% S2 / 9.7% isl, hot_0_t2 -> t0 -O2)
-    0x029c7430, 0x02989650, 0x029c3f90, 0x029c7110,  # 17.5% boot / 21.6% S2 wk + callees
-    0x01f297f0, 0x01f29600, 0x01f52a70, 0x01f52ac0, 0x01f52af0, 0x01f52b20, 0x01f21230, 0x01f20bd0,  # 17.5%/19.1% wk
-    0x015305b0,  # 13.2% boot wk
-    0x02a09740, 0x029d1e10, 0x029a7620, 0x029d5320, 0x02a096c0,  # 25.0% boot / 20.7% S2 self + callees
-    0x029d0810, 0x029d1360, 0x0297f320, 0x029cc640, 0x029d9cc0,  # 18.2% boot / 26.7% S2 self + callees
-    0x029cca10, 0x029cc9c0, 0x029b6e40, 0x029b6b90,
-    0x029cae80, 0x029c8860, 0x029c8870,
-    0x02977960, 0x029cddb0, 0x02b4e9a0, 0x02b4d610,
-    0x02a28bd0, 0x02a29350, 0x029ca150, 0x02a28730,
-    0x01abff90, 0x01ac0c30, 0x01abfe10,  # 41.1% S2 wk + callees
-    0x01ab4a80, 0x01a1e280, 0x01ab0c30, 0x01a1e920, 0x01a9c3a0, 0x01ab0f50,  # 7.5-13% S2 wk + callees
-    0x031ff260, 0x032012f0, 0x03200fb0, 0x031ff0e0, 0x03200b70,
-    0x01748120, 0x01763780, 0x02adedf0, 0x02aded70,
-    0x01169660, 0x010c6930, 0x010c69e0,  # 12.1% boot wk + callees
-    0x01f5b790, 0x01f7c980, 0x01f971d0, 0x01f74b10, 0x01f591a0,
-    0x01160940, 0x01168140, 0x01156260,
-    0x01568900, 0x0152b710, 0x01568420, 0x015684b0, 0x01568540,
-    0x01568ee0, 0x01469640, 0x0156b560, 0x01545d50, 0x0152b780,
-    0x020bf960, 0x020bbfa0, 0x020bf7b0, 0x020bc040,
-    0x02968b80, 0x029cc200, 0x029cbcc0, 0x029d4d90, 0x029b8e90,
-    0x029c7700, 0x028efe90, 0x02b520d0, 0x0178df30, 0x02984310,
-    0x0165c510, 0x01fc8f70, 0x01bb52a0, 0x02543470, 0x029a3da0,
-    0x029a4300, 0x029a4ab0, 0x029db560, 0x029baa20, 0x029cdfa0,
-    0x02b297e0, 0x01038980, 0x02c98cb0, 0x02da6600, 0x02da66e0,
-    0x02155470, 0x02155650, 0x02ac3c40, 0x029a28e0, 0x029c3570,
-    0x01178050, 0x01178690, 0x01178cd0, 0x01179310, 0x01179950, 0x01179f90, 0x0117abf0,  # t2_cold -> t1 turbo
-    # Small hot_0_t1 / hot_0_t2 boot/S2 hotspots -> t0 -O2 (near-zero .text delta)
-    0x02978330, 0x029d9eb0, 0x0175fe40, 0x0297a1d0, 0x029d9dc0, 0x029cc190,
-    0x029ce950, 0x029ca700, 0x029a6c70, 0x029dab90, 0x02a2b190, 0x02a29b80,
-    0x02a2b0c0, 0x02988060, 0x029801a0, 0x029cc130, 0x01ee9640, 0x0297cb30,
-    0x029d7880, 0x02a250d0, 0x029a60e0, 0x029a9880, 0x029a35d0, 0x029c3350,
-    0x029ca890, 0x02967c60, 0x029a2950, 0x029c9ad0, 0x01a13970, 0x02a29d10,
-    0x02b44a80, 0x029c3a00,
-    # Wave 18 COLD Hotspot Promotions (Workers + Main -> t0/t1 -O2 turbo)
-    0x01049bc0, 0x026ed8d0, 0x02bd5320, 0x0265c4b0, 0x02b91620,
-    0x028f5c30, 0x01c8e620, 0x02a6b420, 0x01718f90, 0x017193f0,
-    0x025c1690, 0x025c0330, 0x01793c10, 0x026598a0, 0x029052c0,
-    0x0101eac0, 0x02957250, 0x0152f2d0, 0x01684030,
-    # Wave 19 B4: 11 -Os hot_0_t2 hotspots -> t0/t1 -O2 turbo
-    0x029a3970, 0x02dd43b0, 0x01044e20, 0x02adba50, 0x02c75760,
-    0x014db9d0, 0x01748f20, 0x02adcbf0, 0x029cb730, 0x01bc82d0, 0x016189e0,
-    # Wave 19 B4: 22 COLD main_p* hotspots (Core 1 + Workers, excluding HLE'd 0x029598d0) -> t0/t1 -O2 turbo
-    0x02d97520, 0x02ae7b10, 0x02957cd0, 0x020d3610, 0x02ad7820, 0x0292e900,
-    0x0301aeb0, 0x028e20d0, 0x028db9a0, 0x01c64a00, 0x0103c410, 0x02f5fa00,
-    0x01721da0, 0x02af2670, 0x02c3f600, 0x02ae3080, 0x02abf9b0, 0x017158d0,
-    0x01660e60,
-    0x02b81ac0, 0x02b87b60, 0x02b89090,
-    # Wave 20 COLD/t2 Hotspot Promotions (eui/ui2d, Havok/Phive, SoundUpdate/aal, Other -> t0/t1 -O2 turbo)
-    0x0292bf40, 0x02da6970, 0x02da5170, 0x02cf1600, 0x02da6b50, 0x0292a8e0, 0x0292b950, 0x02916e60, 0x0294a180,
-    0x02f5ec70, 0x02f5edb0, 0x02f5f360, 0x02f5f500, 0x02f518b0, 0x02f614b0,
-    0x02057a00, 0x02048170, 0x02049e90, 0x026812e0, 0x02680090, 0x02c4f800, 0x02b92a20, 0x02b92eb0, 0x02b9efe0,
-    0x029028d0, 0x02902e20, 0x017cf3f0, 0x015425f0,
-    # Wave 21 Small/Medium COLD Layer3D & Calc Hotspot Promotions -> hot_0 t0/t1 -O2 turbo
-    0x02a2f460,  # Layer3D LightPre (340 insns)
-    0x02ab0340,  # Layer3D SSAO (360 insns)
-    0x02a87140,  # Layer3D PlanarRefl (496 insns)
-    0x02962bf0,  # Calc hotspot (272 insns)
-    0x02965b80,  # Calc hotspot (60 insns)
-    0x0149d960,  # Calc hotspot (264 insns)
-    0x0101c360,  # Calc hotspot (16 insns)
-    # Wave C: Promote hot COLD main_p6 eui callees (0x02904430/44b0) & main_p4 P1 actor (0x02001490/27b0/01fff500)
-    0x02904430, 0x029044b0,
-    0x02001490, 0x020027b0, 0x01fff500,
-    # Wave C+: Eliminate all 73 cold main_p6/p7 direct-call bypasses of t30_ui_draw HLEs + promote eui job runner + top 6 cold P1 hotspots
-    0x029360b0, 0x029369e0, 0x0293c540, 0x0293c550, 0x0294bae0, 0x02a286d0, 0x02c805d0, 0x02da5680,
-    0x02da7390,
-    0x015fcab0, 0x0207f8b0, 0x01895560, 0x011a5770, 0x0105afa0, 0x0113a660,
-    # Wave C+2: Shadow live cold bypass callers + top remaining COLD Island callees -> hot_0 -O2 turbo
-    0x0110a460, 0x01117740, 0x0111e480, 0x010b2ad0, 0x02ad7f90, 0x02f5c450, 0x02916c60, 0x02916c70, 0x02916cc0,
-    0x01110af0, 0x0207fec0, 0x0290cc50, 0x0292d490, 0x0292de40, 0x0292e010, 0x0292e090,
-    0x0293b610, 0x0292f810, 0x0292f6a0, 0x02662620, 0x017d1580, 0x017d1030, 0x017d8e10,
-    0x02f29d90, 0x02f29c70, 0x01117470, 0x011116f0, 0x01603600, 0x015fccf0, 0x015fcbc0,
-    0x02080080, 0x01e6f860, 0x0203ca40, 0x01e8b200, 0x01db2b40, 0x01db3210, 0x01db35d0,
-    0x01db37b0, 0x02aa44d0, 0x014931f0, 0x01493070, 0x014933e0, 0x01e8b500, 0x01b12d20, 0x01ca3460,
-    # Wave E/F2: Promote hot cold main_p6/p7 UI/font/eui callees + 0x029167d0 -> hot_0 -O2 turbo
-    0x028fa270, 0x0292d380, 0x0292d0f0, 0x02b61fe0, 0x02da50f0, 0x02da51f0, 0x02cb0900,
-    0x02930350, 0x0292ed20, 0x02b58000, 0x02909490, 0x02909d70, 0x02909e00, 0x0293be60,
-    0x0293c1e0, 0x0290b7b0, 0x029167d0,
-    # Wave F: Shadow compact cold main_p* callers of Wave F HLEs (nn::gfx::DrawIndexed, LayoutEx::draw, TextWriter, NPC/Human P2/P3)
-    0x028ed0f0, 0x028f17e0, 0x02909580, 0x02916840, 0x029326b0, 0x02932c90, 0x029340a0,
-    0x02944260, 0x02944420, 0x029480b0, 0x02948280, 0x02948450, 0x02b6c250, 0x02cf63b0,
-    0x010595a0, 0x0107e970, 0x01197b40, 0x018c9430,
-    0x017c7ca0, 0x017c7d40, 0x017c9340, 0x017c9560, 0x017d0440, 0x017d0b00, 0x017d1d10,
-    0x017d4970, 0x017d6cd0, 0x017d80f0, 0x017db7c0, 0x017db8b0, 0x017f1c90, 0x01805360,
-    0x01805860,
-    # Wave G: Shadow compact cold main_p* callers of Wave G HLEs (EUI, XLink, SpringBone, FtrActor)
-    0x015f0300, 0x015f4cb0, 0x0264f530, 0x0264f570, 0x0264f790, 0x0264fa80, 0x026500b0,
-    0x0267d570, 0x02902610, 0x02b64b30, 0x02b64b90, 0x02b64e00, 0x02b64e60, 0x02cd53a0,
-    0x02cd5620, 0x02f01210, 0x02f4f6d0, 0x02f574b0,
-    # Wave W.8.2: 7 measured [cpuprof] COLD_MAIN hot functions rescued into hot_0 (-O2 turbo)
-    0x02f41ca0, 0x028d1530, 0x02a22cc0, 0x021a9880, 0x02b00510, 0x01650970, 0x0254c160,
-}
 
-# Large non-Core-1 / 1x-per-frame cold hotspots compiled at -O2 turbo inside their native main_p* RPL (0 Core 1 hot_0 L2 cost!)
-COLD_O2_PROMOTE = {
-    # Wave 21 Giant COLD Layer3D & Physics/Cloth Hotspots (>800L -> native main_p*_t0 -O2 turbo!)
-    0x02a8f6e0,  # Layer3D Bloom/SSS/ColorReduce (1,596 insns)
-    0x02aab370,  # Layer3D Shadow Prepass (860 insns)
-    0x02f25930,  # Havok/Physics (816 insns)
-    0x02f61700,  # Phive Cloth mesh/skinning (1,616 insns, skipped by W20 Eng 6)
-    # Wave 24 Giant Island COLD Hotspots (>800L -> native main_p*_t0 -O2 turbo, 0 hot_0 L2 bloat!)
-    0x017c2d00,  # Island COLD hotspot (900 insns)
-    0x017c83d0,  # Island COLD hotspot (968 insns)
-    0x0115bbf0,  # Island COLD hotspot (1,148 insns)
-    0x01c58c10,  # Island COLD hotspot (1,420 insns)
-    0x017c6ab0,  # Island COLD hotspot (1,148 insns)
-    0x01dbb050,  # Phase-1 top-16 callee / W24 HLE fallback (972 insns)
-    # Wave W.8.2: Giant measured COLD_MAIN hotspot (3,028 insns, 0.32% self -> native main_p*_t0 -O2 turbo, 0 hot_0 cost!)
-    0x01e9b560,
-    # Wave W.9: 6 verified high-impact COLD_MAIN hotspots -> native main_p*_t0 -O2 turbo (0 hot_0 L2 cost!)
-    0x0290fda0,  # main_p6: nn::ui2d Mailbox/UI layout builder (7.6% of all worker samples)
-    0x0290feb0,  # main_p6: nn::ui2d Mailbox/UI layout builder (2.0% of all worker samples)
-    0x01e9a400,  # main_p3: serial Player per-frame sibling of 0x01e9b560 (952 insns, 0 BL/BLR, 0 FP)
-    0x01e1df30,  # main_p3: #1 Player serial incl=0.95% (860 insns, 0 FP)
-    0x01202490,  # main_p0: serial amc hotspot (1,080 insns, 0 FP)
-    0x02aa7a30,  # main_p7: called by t9.c:601 (520 ARM64 insns / 1,271 lifted lines)
-}
+def _assert_no_low_const_loads(fn_va, lines):
+    """MEM-A2 invariant: fail build if any lifted constant-address load/store targets VA < GUEST_LO."""
+    if GUEST_LO_VA <= 0:
+        return
+    for ln in lines:
+        for m in _RE_CONST_MEM_LOAD.finditer(ln):
+            hx_s = m.group(1) or m.group(2) or m.group(3)
+            addr = int(hx_s, 16)
+            if addr < GUEST_LO_VA:
+                raise RuntimeError(
+                    f'MEM-A2 violation: lifted constant memory access at 0x{addr:08x} < GUEST_LO '
+                    f'(0x{GUEST_LO_VA:08x}) in {fname(fn_va)}: {ln.strip()}'
+                )
 
-NO_DIRECT_CALL = {
-    # acnh_perf_hooks.c CPU pass-gating & throttling wrapper overrides (must stay emitted in RPLs!)
-    0x02aa1200, 0x02b205a0, 0x0311ed90, 0x0311eda0, 0x02c70310,
-    # Wave 10 Track 2: WorldAoMap::setCenter & WorldAoMap::drawImpl lockstep CPU gate (stay emitted!)
-    0x017a0d00, 0x0179fb50,
-    # loader.c main overrides
-    0x01002510, 0x01009540, 0x0100bf50, 0x01046b40, 0x01047660, 0x01049570, 0x01058f00,
-    0x011af3a0, 0x01304f80, 0x01411a20, 0x01465450, 0x0151cc30, 0x0156d640, 0x02669960,
-    0x02967710, 0x02967940, 0x02983e00, 0x02983e10, 0x02984220, 0x02984310, 0x02984520,
-    0x029847e0, 0x02985370, 0x02986fb0, 0x0298a750, 0x02998110, 0x02998600, 0x0299b890,
-    0x029a25a0, 0x029a25b0, 0x029a25c0, 0x029a2aa0, 0x029a8a10, 0x029b6b90, 0x029bb570,
-    0x029c2d50, 0x029c3d10, 0x029d7540, 0x029d81c0, 0x029daa30, 0x02a08280, 0x02a087e0,
-    0x02a6dbc0, 0x02b23d80, 0x02b29570, 0x031ead60, 0x031ead70, 0x031ed6d0, 0x031f03a0,
-    # loader.c / dispatch.c sdk overrides
-    0x05000d00, 0x05001220, 0x050012f0, 0x05001630, 0x05001700, 0x05003400,
-    0x05003410, 0x05003460, 0x05003470, 0x0500d810, 0x0500d990, 0x0500dd10,
-    0x05048460, 0x050485c0, 0x050cc4c0, 0x050cc510, 0x050cc5a0, 0x050cca20,
-    0x050ccaa0, 0x050cd3f0, 0x050cd5f0, 0x050cd610, 0x050ced60, 0x050cef00,
-    0x050cef10, 0x050cef20, 0x050d4780, 0x050d58c0, 0x050d5980, 0x050d59b0,
-    0x05350c10, 0x0535cec0, 0x054c5f30, 0x054c5fe8, 0x054c6068,
-    # fontll_hle.c sdk overrides (20 fns) + Wave 11 main nn::font overrides (8 fns, stay emitted for cold fallback!)
-    0x052fc070, 0x052fc0c0, 0x052fc190, 0x052fc1c0, 0x052fc1d0, 0x052fc1e0,
-    0x052fc1f0, 0x052fc200, 0x052fc240, 0x052fc400, 0x052fc450, 0x052fc650,
-    0x052fc730, 0x052fc7f0, 0x052fc8e0, 0x052fc9b0, 0x052fca60, 0x052fcab0,
-    0x052fcad0, 0x052fcb00,
-    0x029037b0, 0x02904810, 0x029048e0, 0x02904d00, 0x029084f0, 0x02908b20,
-    0x02908c00, 0x02909250,
-    # Wave 11 Track 4 retail-adaptive heap wrapper overrides (stay emitted!)
-    0x0109ad60, 0x02a2a130,
-    # Wave 11 Track 2 nn_os_hot_hle.c sdk overrides (49 fns; 0x050ca860 stays emitted for TimedWaitLightEventImpl)
-    0x050ca4f0, 0x050ca500, 0x050ca650, 0x050ca680, 0x050ca690, 0x050ca800,
-    0x050ca850, 0x050ca860,
-    0x050d52c0, 0x050d52d0, 0x050d52e0,
-    0x050c9e90, 0x050cef50, 0x050c9ea0, 0x050cef60, 0x050c9eb0, 0x050cef70,
-    0x050cb7e0, 0x050cf1a0, 0x050cb8a0, 0x050cf1b0, 0x050cbaa0, 0x050cf1d0,
-    0x050cbb60, 0x050cf1e0, 0x050cbd60, 0x050cf200, 0x050cbe10, 0x050cf210,
-    0x050cc000, 0x050cf230, 0x050cc070, 0x050cf240,
-    0x050ca200, 0x050cf0e0, 0x050ca2b0, 0x050cf0f0, 0x050ca2e0, 0x050cf0b0,
-    0x050ca360, 0x050cf0d0,
-    0x050cf370, 0x050cf380, 0x050cd2f0, 0x050d5a40, 0x050cca00, 0x050cca60,
-    # Missing hle_override() wrappers & hooks (must never be bypassed by intra-RPL direct calls; stay emitted!)
-    0x02a08370, 0x02a23130, 0x029076f0, 0x02908200, 0x02aee9e0, 0x02b23970,
-    0x013f4cd0, 0x014616d0, 0x014661e0, 0x01c24c10, 0x0265ff60,
-    0x0311d710,  # Havok Cloth instance loop
-    0x02b520d0,  # VFX hotspot
-    # Live ACNH_CPUPROF Tier-8 HLE candidates (stay emitted as turbo in hot_0; never direct-call bypassed!)
-    0x0172c120, 0x028d9d00, 0x028dfc50, 0x010d3d80, 0x0295a910, 0x0294ef60,
-    0x02f57270, 0x02f57750, 0x01172b00, 0x01172740, 0x02ad9910, 0x01204b70,
-    0x0176c7a0, 0x0290afe0, 0x01768dc0,
-    # Wave 14 T8 missed (2) — stay emitted as turbo in hot_0!
-    0x0295bf10, 0x0295d330,
-    # Wave 15 Sync HLE (4) — stay emitted as turbo in hot_0!
-    0x029a27d0, 0x029a27e0, 0x029a2900, 0x029a2950,
-    # Wave 15 Tier-9A (12; 0x01da4020 is cleanly inlined via cold_bypass u8_lt8 across all 3,711 call sites!)
-    0x02b54cb0, 0x02aa8250, 0x0178e580, 0x029a6f70, 0x029a6c70, 0x0179d920,
-    0x01163250, 0x01ef8150, 0x03201100, 0x01539a10, 0x01619570,
-    # Wave 15 Tier-9B (8) — stay emitted as turbo in hot_0!
-    0x01028cb0, 0x01032970, 0x029b6550, 0x029b7460, 0x0297a220, 0x0297a1d0,
-    0x02a26100, 0x02f06900,
-    # Wave 15 Perf-Hooks Phase 2 (9; 0x01204b70 already listed above; fixed 0x02aa1450 typo -> 0x02aa1380!) — stay emitted!
-    0x02aa1380, 0x0174d230, 0x01777d40, 0x0159bc70, 0x0159bd70, 0x015b98b0,
-    0x015ba4c0, 0x01715bf0,
-    # Wave 15 bonus Sync HLEs (4) — stay emitted as turbo in hot_0!
-    0x029a2810, 0x029a2820, 0x029a28e0, 0x029a29a0,
-    # Wave 16 Worker Monsters A & B (6; 0x01539a10 & 0x01619570 already listed above) — stay emitted as turbo in hot_0!
-    0x015395f0, 0x01539320, 0x01a13eb0, 0x01530690,
-    # Wave 16 Tier-11 HLEs (10; 0x029daa30 already listed above) — stay emitted as turbo in hot_0!
-    0x029a5230, 0x02ad76c0, 0x029a7800, 0x028d92f0, 0x014de3a0,
-    0x019f0730, 0x019f2ad0, 0x031ff0e0, 0x0152fef0,
-    # Wave 16 Perf-Hooks (5; 0x02aa1380 listed above) — stay emitted as turbo in hot_0!
-    0x01619560, 0x0166b970, 0x01573380, 0x0109be90,
-    # Wave 17 Perf-Hooks (3; 0x01777d40 already listed above) — stay emitted as turbo in hot_0!
-    0x01044e20, 0x017371c0, 0x020410c0,
-    # Wave 17 Model/Anim HLEs (8; 0x0294fa50 & 0x02ad78f0 already in GAME_HOT_HLE_ADDRS) — stay emitted!
-    0x02b31460, 0x02b30310, 0x02b30720, 0x02b30b60, 0x02b30fc0, 0x02ab7f90, 0x0294fb80,
-    # Wave 17 NVN Bridge HLEs (6) — stay emitted as turbo in hot_0!
-    0x029d03f0, 0x029d9dc0, 0x029ca700, 0x0166d670, 0x01661000, 0x029a6380,
-    # Wave 17 Sys/UI/Worker/Leaf HLEs (16; 0x010d3d80 already listed, 0x020bf820 in GAME_HOT_HLE_ADDRS) — stay emitted!
-    0x02da7150, 0x029b6e40, 0x029b6c90, 0x01049f90, 0x01af3440, 0x01b1c560,
-    0x02d9f220, 0x01527fe0, 0x031ff260, 0x02a09530, 0x020bf660, 0x010700f0,
-    0x019f11a0, 0x01050910,
-    # Wave 17 SDK HLEs (6: nn::util::SNPrintf / nn::audio::VoiceInfoManager) — defensive sync!
-    0x0504e9a0, 0x0504e8c0, 0x0504ebe0, 0x0504eb70, 0x0514e530, 0x0514e860,
-    # Wave 18 HLEs (16 + 0x01768dc0 wrapper; kept emitted in hot_0, never direct-call bypassed!)
-    0x0290afe0, 0x01049cd0, 0x01af34d0, 0x01037a50, 0x0101e660, 0x02fb7d70,
-    0x02fb7de0, 0x02f56d70, 0x0318a380, 0x030a3dd0, 0x030b2120, 0x01162dc0,
-    0x0176d7e0, 0x02adc4e0, 0x01667700, 0x025c0760, 0x01768dc0,
-    # Wave 19 HLEs (15: Wait/JobPool/FieldCache, eui/ActorMgr, ResDic/vfx/gsys, TextWriter — never direct-call bypassed!)
-    0x031fe930, 0x031ff560, 0x031fedf0, 0x015397c0, 0x01539890, 0x03200b70,
-    0x02da7030, 0x02dd43b0, 0x0104a1d0,
-    0x029598d0, 0x02959cc0, 0x028d7a50, 0x028f5c30, 0x02adba50,
-    0x0290ad70,
-    # Wave 20 HLEs & perf hooks (21; 0x02f61700 skipped by W20 Eng 6 -> promoted via COLD_O2_PROMOTE in W21)
-    0x02055e70, 0x01044d00, 0x02f5fb80,
-    0x02adea80, 0x02adc100, 0x02adc220, 0x02adbfb0,
-    0x0292f060, 0x0292a500, 0x0292a1c0, 0x02929e10, 0x02910cb0, 0x0311cc80,
-    0x02f57ac0, 0x02b87da0, 0x02b91690, 0x02b91780, 0x02b92ad0, 0x02bd5320,
-    0x02da7ac0, 0x02da7390,
-    # Wave 21 HLEs & perf hooks (15: Eng 3 Layer3D perf hooks, Eng 4 t16_cull, Eng 6 t16_misc — never bypassed!)
-    0x02b26ad0, 0x02b26ca0, 0x02b1eb10, 0x02b1eb80,
-    0x010455a0, 0x01045300, 0x02ab8640, 0x017a0f10, 0x01619530, 0x02650550, 0x01050110, 0x01186a30, 0x0102e380,
-    0x02b59f70, 0x01043e50,
-    # Wave 24 HLEs (28: Eng 2/3/4 Havok/Phive/Phase-1 native C HLEs — never direct-call bypassed!)
-    0x03139f40, 0x02f49150, 0x01c8e620, 0x03097330, 0x030c35e0, 0x03126500,
-    0x02f449b0, 0x01069670, 0x01bec1f0, 0x01da93c0, 0x01bf66a0, 0x01599e10,
-    0x01586800, 0x01dbb050, 0x01c64a00,
-    0x011577a0, 0x01157270, 0x017bccf0, 0x029a2a80, 0x029a2a90, 0x01dd28f0,
-    0x01e70ea0, 0x01e6fb50, 0x0152b280, 0x0152b3e0, 0x0101cb70, 0x01bc82d0,
-    0x01da3fc0,
-    # Wave 24 t18_p1 complementary HLEs + 0x02665ea0 (0.9% PC in main_p5)
-    0x0101cbd0, 0x0101c9d0, 0x010582a0, 0x0118b470, 0x01158620, 0x0115e120,
-    0x017bd740, 0x017c1d20, 0x015425f0, 0x02665ea0,
-    # Wave 25 HLEs (t20_cloth2, t21_island, t21_world, t22_render_smp) — never direct-call bypassed!
-    0x02f86e40, 0x03124910, 0x031877e0, 0x02f5fa00, 0x02f61700, 0x02f49e80,
-    0x015652a0, 0x025f6260, 0x014de220, 0x02ad7880, 0x01619280,
-    0x029dab90, 0x0100a730, 0x01001bf0, 0x02155650, 0x01619320, 0x01618720,
-    0x0159a250, 0x017f4180, 0x0103fe00,
-    0x02adedf0, 0x02ae7b10, 0x01c8e460, 0x02adcbf0, 0x02ad7820, 0x02668b60,
-    0x02990780, 0x0298b400, 0x017c24a0, 0x01029ae0, 0x0266a130, 0x02c75760,
-    0x0101c3a0, 0x01793d00,
-    0x02a27fe0, 0x02a282f0, 0x02b4ced0, 0x02b4e9a0, 0x029b6b90,
-    0x029da6e0, 0x02ae3d90, 0x03201820, 0x02f69ee0,
-    # Wave 26 Tier-23 HLEs (45 + 0x02ab7c50 thunk) — NEVER direct-call bypassed inside hot_0!
-    0x02ab7c50,
-    0x02ab78e0, 0x02ab7990, 0x02ab7c60, 0x02aef0e0, 0x02af1670, 0x02af2670,
-    0x02b4e5c0,
-    0x01030fe0, 0x010317f0, 0x01044020, 0x017bde90, 0x017cbe60, 0x018e0fd0,
-    0x01ca4290, 0x01da9420, 0x01e8be40,
-    0x02f25930, 0x02f41180, 0x02f518b0, 0x02f5ec70, 0x02f5edb0, 0x02f5f360,
-    0x02f5f500, 0x02f831a0, 0x03097320,
-    0x011549b0, 0x01158680, 0x01684780, 0x01719a00, 0x01739d70, 0x0173c520,
-    0x0173fae0, 0x0176ad10, 0x01794d70, 0x01794dc0, 0x026475e0, 0x0264ad00,
-    0x0264ec50, 0x0264f4e0, 0x026500d0, 0x02653ec0, 0x02655ce0, 0x026566b0,
-    0x02c57340, 0x02c57390,
-    # Wave 27 Tier-24 (t24_p1_hot) & Tier-25 (t25_phive_grp) HLEs — NEVER direct-call bypassed inside hot_0!
-    0x0115f290, 0x01fe8ab0, 0x0152b260, 0x01c1e2e0, 0x017bdaa0, 0x01c79240,
-    0x01be9480, 0x0101c360, 0x0149a6e0, 0x0148f1a0, 0x011a5770,
-    0x03085a30, 0x02a10870, 0x02f51670, 0x02f59220, 0x02f4a330, 0x02f2f640,
-    0x02f2bb50, 0x02f2f4d0, 0x02f2bb40, 0x02f46fa0, 0x02f57a20, 0x0102e470,
-    0x017d8270,
-    # Wave 27 Full-Audit Gaps: t20_hot (0x02b59150), loader.c main overrides (6; last 4 stay emitted for dispatch_lookup),
-    # and nn_os_hot_hle.c SDK overrides (6)
-    0x02b59150,
-    0x01025220, 0x01025230, 0x010d45c0, 0x02904a70, 0x029678d0, 0x02998820,
-    0x050d4d90, 0x050d0620, 0x050cdcd0, 0x0514e3e0, 0x0514e6e0, 0x0514e7a0,
-    # Wave 27C: t26_island_hot (26 PCs) + t20_cloth2 new (3 PCs) — NEVER direct-call bypassed inside hot_0!
-    0x02c3b850, 0x02c49140, 0x0152c9e0, 0x01660e60, 0x02afa1c0, 0x02b25fb0,
-    0x0101adc0, 0x02c75760, 0x01885950, 0x01895560, 0x01897150, 0x0189b800,
-    0x018a3350, 0x018be3b0, 0x018c5f30, 0x01793d00, 0x0176c880, 0x017c24a0,
-    0x02f94330, 0x01071570, 0x01c8e460, 0x02b001d0, 0x01176b10, 0x02b50b30,
-    0x02abd170, 0x0115eb20,
-    0x030a94a0, 0x03125c50, 0x03126070,
-    # Wave 28 Tier-27: Cold-RPL Monsters & Top Pure Leaves (24 PCs)
-    0x02abd160, 0x02990780, 0x0298b400, 0x029da180,
-    0x01f59280, 0x02c4cda0, 0x0173cbd0, 0x01f2c420,
-    0x0118f700, 0x03084330, 0x030b59a0, 0x030a31b0,
-    0x01794d20, 0x01055e20, 0x011743b0, 0x011758e0,
-    0x01175d70, 0x01176200, 0x01176680, 0x02f5e6d0,
-    0x02b4c7c0, 0x02b4e5b0, 0x0149aab0, 0x02ae7b10,
-    # Wave 28 Eng 3: Atomic FieldUnit bitset HLEs (2 PCs, unlocks Phase-1 Villager Core-2 SMP)
-    0x014ddf40, 0x014de080,
-    # Wave 29 Tier-28: World/Island Hotspots & Scene Orchestrator (12 PCs)
-    0x01fe5dc0, 0x02ae7b00, 0x010317d0, 0x01044c70,
-    0x01f41b80, 0x01047660, 0x0149a930, 0x011889b0,
-    0x01175600, 0x01172c60, 0x01760550, 0x01748120,
-    # Wave 29 Eng 3: P1 017f95b0/014dca10 + grp Camera/Player/HumanBase/Wind/ActorHandle (12 PCs)
-    0x0103fef0, 0x017f95b0, 0x014dca10, 0x01114dd0,
-    0x01114910, 0x01102e50, 0x01116d90, 0x010b2b50,
-    0x017be620, 0x01da96d0, 0x01da9cc0, 0x01da95d0,
-    # Wave 30 Tier-29: gsys::ModelScene::drawView chain + Player action chain + World/Shadow (14 PCs)
-    0x02af14d0, 0x02affd70, 0x02b193c0, 0x02b1d9e0,
-    0x02b1ea30, 0x02b1afb0, 0x02b25fe0, 0x010d6e30,
-    0x01045ad0, 0x01da7ef0, 0x01dabc30, 0x01e13cc0,
-    0x017493b0, 0x02b23f30,
-    # Wave 30 Eng 1: Player P3 (01da9f40/017be9c0/01dbd580/017d25e0/017d2520) + P1 leaves (13 unique PCs; 01045ad0 & 010d6e30 above)
-    0x017cf9a0, 0x017d45f0, 0x017eadf0, 0x01046c90,
-    0x017bee00, 0x017be9c0, 0x01e5a570, 0x01da9f40,
-    0x017d25e0, 0x01dbd580, 0x017d2520, 0x020806d0,
-    0x020785b0,
-    # Stage 1 Tier-0 Audit: missing active hle_override() wrappers (loader.c FldOut pbc / BarsProvider / ares + acnh_ui_trace.inc)
-    0x010c6930, 0x010c69e0, 0x01169660, 0x029116a0,
-    0x02bf9d30, 0x02c84e50, 0x031ea980, 0x031f3cd0,
-    # Wave 2B Tier-30: Baseline Walking + Dialogue UI Draw GAP HLEs (18 PCs)
-    0x02a27e80, 0x01fe5d70, 0x02c805d0, 0x02dd44c0,
-    0x02dd4560, 0x02da4db0, 0x02b58190, 0x0293c550,
-    0x0292d2b0, 0x0290f010, 0x0290f130, 0x029369e0,
-    0x0294bee0, 0x0294baf0, 0x0294bd90, 0x02b57f30,
-    0x0293bc60, 0x0292fb20,
-    # Tier-31: Doubutsugo Audio DSP native -O3 C-HLEs (2 PCs)
-    0x020713c0, 0x0204f540,
-    # Wave C: 68 new 0-ULP HLEs (t30:11, t28:30, t32:8, t23:19) — NEVER direct-call bypassed!
-    0x02a27dd0, 0x02a2b790, 0x02b73f80, 0x02b73ff0, 0x02b78c00,
-    0x02d9f660, 0x02da4cd0, 0x02da6600, 0x02da66e0, 0x02da6790, 0x02dd3b00,
-    0x010b2540, 0x010cf220, 0x0148c520, 0x015652f0, 0x0156feb0,
-    0x017f6710, 0x01851d00, 0x01b12d30, 0x01f1dae0, 0x01f1db10,
-    0x01ff1bf0, 0x021014c0, 0x02665d20, 0x02a2ac80, 0x02a2b0c0,
-    0x02ad0c80, 0x02ad0cd0, 0x02ad0d50, 0x02ad0db0, 0x02ad0e10,
-    0x02ad0e70, 0x02ad0ed0, 0x02aef8a0, 0x02aef8d0, 0x02aef8e0,
-    0x02aef950, 0x02aef960, 0x02aefd90, 0x02af11d0, 0x02af1350,
-    0x010466a0, 0x017d1f10, 0x017d2810, 0x017d2ac0, 0x017d2cf0,
-    0x017d35e0, 0x01da97a0, 0x02ab6ad0,
-    0x02afef70, 0x02aff100, 0x02aff120, 0x02aff240, 0x02aff320,
-    0x02aff540, 0x02aff650, 0x02aff870, 0x02aff9b0, 0x02affa20,
-    0x02affb30, 0x02affbc0, 0x02affcb0, 0x02affd10, 0x02affdd0,
-    0x02affe40, 0x02affec0, 0x02afff80, 0x02afffa0,
-    # Wave C+2: 37 new HLEs (Eng1 shadow release:1, Eng3 t26:7, Eng4 t33:18, Eng4 t30:11)
-    0x02aa0d90,
-    0x01891210, 0x018988d0, 0x018a7d40, 0x018b33c0, 0x018b8600, 0x018c0410, 0x018c3200,
-    0x0104b9d0, 0x01759810, 0x015fcab0, 0x015fcae0, 0x01653e60, 0x017f1220, 0x017f91c0,
-    0x017d4130, 0x017d57f0, 0x017d14f0, 0x017d04a0, 0x0207f8b0, 0x0207ea20, 0x0207f900,
-    0x017d3f60, 0x01047080, 0x02662e60, 0x01110dd0,
-    0x0292f4c0, 0x0293b810, 0x0290b720, 0x0290b690,
-    0x02da6870, 0x02da6970, 0x02da6a10, 0x02da6b50, 0x02da7430, 0x02da7440, 0x02da75a0,
-    # Wave E: 45 new HLEs (Eng3 t28:11 + t32:14; Eng4 t30:20; 0x014616d0 & 0x0101c3a0 already present)
-    0x011570e0, 0x011978b0, 0x0163e9a0, 0x016415f0, 0x01ca3460, 0x01e66950,
-    0x01e66b40, 0x01e66b60, 0x01e8b500, 0x01fe8230, 0x01fed850,
-    0x0101c640, 0x0101d3d0, 0x0101d4f0, 0x01046e10, 0x010470a0, 0x01155b90,
-    0x017bc0b0, 0x017bfcd0, 0x017caf10, 0x017cc070, 0x017e5770, 0x017e58c0,
-    0x017e5910, 0x01dd5bf0,
-    0x029a3520, 0x029a35d0, 0x02da5680, 0x02da5780, 0x02cf1740,
-    0x0291c2e0, 0x0291c360, 0x0291b2b0, 0x02930240, 0x0293b610,
-    0x029028d0, 0x02902b10, 0x02902c90, 0x02902e20, 0x029030b0,
-    0x02903340, 0x02936b20, 0x0292b810, 0x0292cd70, 0x0292d010,
-    # Wave F: 266 new HLEs (Eng1 t34:11, Eng2 cloth/phive:16, Eng3 t35:86, Eng4 t36:94, Eng5 t30:36 + t28:23)
-    0x0101ace0, 0x0101ae40, 0x0101aec0, 0x0101c780, 0x0101ce00, 0x01029090, 0x01040f00, 0x01044be0,
-    0x01046dc0, 0x01046f20, 0x01047040, 0x01047060, 0x01048580, 0x0104ac30, 0x010716b0, 0x0107d2a0,
-    0x0107ebb0, 0x0107ed60, 0x01112840, 0x01115ab0, 0x011573e0, 0x011981a0, 0x011a9970, 0x01201170,
-    0x01462f80, 0x01463130, 0x01463450, 0x01463740, 0x014638a0, 0x014931f0, 0x014933e0, 0x014be250,
-    0x0152aad0, 0x01565530, 0x0156b470, 0x01598cb0, 0x015abc60, 0x015fce60, 0x015fcf10, 0x0160b100,
-    0x0164ea20, 0x017599f0, 0x017c05d0, 0x017c95d0, 0x017cc9e0, 0x017cf3f0, 0x017d1030, 0x017d3620,
-    0x017d36d0, 0x017d4000, 0x017d42a0, 0x017d7200, 0x017d8e10, 0x017e30f0, 0x017efd40, 0x018047d0,
-    0x018051e0, 0x018055b0, 0x01805630, 0x01805fc0, 0x01806040, 0x018d9070, 0x018db900, 0x018dba80,
-    0x01a9c290, 0x01a9dba0, 0x01a9e240, 0x01a9e2b0, 0x01a9e320, 0x01a9f140, 0x01aae7f0, 0x01bec4b0,
-    0x01bec630, 0x01c5f350, 0x01c65080, 0x01c8ccd0, 0x01c8e1a0, 0x01ca3760, 0x01ca3820, 0x01d18dd0,
-    0x01d1fcf0, 0x01d29710, 0x01da4210, 0x01da7b20, 0x01dacd40, 0x01dc63c0, 0x01dc63d0, 0x01e66710,
-    0x01e6f860, 0x01e6fbf0, 0x01e8b600, 0x01e8bcb0, 0x01f58d00, 0x02001360, 0x020017d0, 0x02145260,
-    0x02308160, 0x026629f0, 0x0266ed00, 0x028fa270, 0x028fa490, 0x028faff0, 0x028fb070, 0x029096c0,
-    0x02909e90, 0x0290a7d0, 0x0290b7b0, 0x0290c0f0, 0x02910ad0, 0x02916eb0, 0x02916ec0, 0x029235f0,
-    0x029288f0, 0x0292ca00, 0x0292d0f0, 0x02930350, 0x02930430, 0x02935620, 0x02935c10, 0x02935d90,
-    0x0294b020, 0x0294b310, 0x0294b6e0, 0x0294ba20, 0x02955540, 0x02955670, 0x0295fb70, 0x02977c50,
-    0x02977d00, 0x02977e30, 0x02978330, 0x02979420, 0x0297cc70, 0x029c3350, 0x029c33f0, 0x02a250d0,
-    0x02a27d40, 0x02a28650, 0x02a286d0, 0x02a28730, 0x02a29050, 0x02a29b80, 0x02a29d10, 0x02a2a7f0,
-    0x02a2b710, 0x02a2eda0, 0x02a69780, 0x02a6c9c0, 0x02a6cb50, 0x02a88870, 0x02a8f6c0, 0x02a93a20,
-    0x02aa17a0, 0x02ab6b50, 0x02ab6e20, 0x02ab77a0, 0x02ab84e0, 0x02abca30, 0x02abd760, 0x02abdb20,
-    0x02aca390, 0x02acd1c0, 0x02ad0630, 0x02ad0b70, 0x02aefb70, 0x02aefda0, 0x02af0340, 0x02af05a0,
-    0x02af0ac0, 0x02af1220, 0x02af3540, 0x02afa720, 0x02b09500, 0x02b1ce20, 0x02b1d5f0, 0x02b1e8f0,
-    0x02b20340, 0x02b20fe0, 0x02b21260, 0x02b25110, 0x02b25290, 0x02b255c0, 0x02b25a10, 0x02b2b6f0,
-    0x02b2bd00, 0x02b2c2b0, 0x02b2c630, 0x02b2c9c0, 0x02b2cd70, 0x02b2d160, 0x02b2d5a0, 0x02b2da20,
-    0x02b2deb0, 0x02b2e370, 0x02b2e6f0, 0x02b2ea80, 0x02b2ee00, 0x02b2f190, 0x02b2f5d0, 0x02b2fa50,
-    0x02b2fe90, 0x02b31b90, 0x02b31f90, 0x02b33af0, 0x02b35100, 0x02b35140, 0x02b351c0, 0x02b35ab0,
-    0x02b35ac0, 0x02b3c7b0, 0x02b3f3d0, 0x02b48ea0, 0x02b4f1a0, 0x02b58000, 0x02b61fe0, 0x02b62820,
-    0x02b69d50, 0x02b6b600, 0x02b8f130, 0x02c6fea0, 0x02c703a0, 0x02c703b0, 0x02c703c0, 0x02c703d0,
-    0x02c703e0, 0x02c703f0, 0x02c98df0, 0x02c99170, 0x02cb0850, 0x02cf1590, 0x02cf1600, 0x02cf1860,
-    0x02da50f0, 0x02da5170, 0x02da51f0, 0x02f00280, 0x02f29820, 0x02f29b60, 0x02f29c70, 0x02f29d90,
-    0x02f29fb0, 0x02f48500, 0x02f485d0, 0x02f485e0, 0x02f48880, 0x02f49c30, 0x02f4e4f0, 0x02f55e20,
-    0x02f55f40, 0x02f588e0, 0x02f58c60, 0x02f614b0, 0x02f69bf0, 0x0305cf70, 0x0305d5e0, 0x03098c50,
-    0x03098ce0, 0x03099110, 0x03099510, 0x03099940, 0x030a2d30, 0x030a3da0, 0x030b20f0, 0x030c37a0,
-    0x0311f850, 0x0318a350,
-    # Wave G: 202 new HLEs (Eng1 t34:31, Eng3 EUI:31, Eng4 t37 XLink:47, Eng5 t38 Phive/AS:48, Eng6 t39 Field/JQ:50; minus pre-existing)
-    0x010192e0, 0x0101c510, 0x0101c520, 0x010262b0, 0x0102e370, 0x0103eb60, 0x0106bc10, 0x0106e160,
-    0x010827a0, 0x01088870, 0x0108b6e0, 0x010c2a10, 0x011587d0, 0x0115cf80, 0x0115e200, 0x0115eb10,
-    0x011752c0, 0x011771f0, 0x01177e50, 0x01186a40, 0x01186a50, 0x01186b00, 0x01186c30, 0x01186c40,
-    0x01186c50, 0x01186d10, 0x0118ba40, 0x01197130, 0x01493070, 0x014937b0, 0x0149f6e0, 0x014bd270,
-    0x014db950, 0x014db9d0, 0x0152e910, 0x0152e960, 0x01585630, 0x01585800, 0x01585970, 0x015866e0,
-    0x01586bd0, 0x01587610, 0x01587980, 0x015e4130, 0x015e4b80, 0x015e6020, 0x015e6ec0, 0x015ed170,
-    0x01747fc0, 0x017c83d0, 0x017cfc10, 0x017d5830, 0x017d5970, 0x017d59b0, 0x017d59f0, 0x017d6d40,
-    0x017d6eb0, 0x017e2ab0, 0x01885a70, 0x01892410, 0x01899e70, 0x018b12a0, 0x018ba980, 0x01b12d20,
-    0x01b26270, 0x01c87710, 0x01c8a750, 0x01c8a760, 0x01c8a880, 0x01c8b1f0, 0x01c8cd10, 0x01c8d770,
-    0x01c8e3b0, 0x01dad780, 0x01dbab20, 0x01e2ce20, 0x025ccdb0, 0x025cd370, 0x0264a440, 0x0264ac00,
-    0x0264d810, 0x0264d8e0, 0x0264d8f0, 0x0264d900, 0x0264ec90, 0x0264f350, 0x02653e80, 0x02655410,
-    0x02655a90, 0x02655c00, 0x02656700, 0x02656710, 0x02656d80, 0x02656de0, 0x0265ea90, 0x02660ff0,
-    0x02661520, 0x02661530, 0x02663570, 0x02664e40, 0x02664f90, 0x02668d20, 0x02668ee0, 0x02669020,
-    0x02669200, 0x02669240, 0x026692a0, 0x026693b0, 0x0267d630, 0x0267d840, 0x0267db60, 0x0267f2b0,
-    0x0267f340, 0x0267f3f0, 0x02680a90, 0x02902330, 0x029023e0, 0x02911eb0, 0x029165e0, 0x029165f0,
-    0x0292acb0, 0x0292bf40, 0x0292c060, 0x0292c210, 0x0292c3c0, 0x0292df90, 0x0292e210, 0x02935010,
-    0x0293d030, 0x0293d070, 0x0293e610, 0x0293e7a0, 0x029a30d0, 0x029aa0e0, 0x029c3a70, 0x029c4910,
-    0x029cdee0, 0x029d9eb0, 0x02ab4980, 0x02ab81e0, 0x02ae39e0, 0x02af13a0, 0x02af1420, 0x02af2190,
-    0x02af2bb0, 0x02b34f80, 0x02b581b0, 0x02b58da0, 0x02b5d440, 0x02b62880, 0x02c575b0, 0x02c57610,
-    0x02c58630, 0x02c586e0, 0x02c58790, 0x02c58910, 0x02cb0660, 0x02cb0710, 0x02cd51a0, 0x02cd51e0,
-    0x02cd5680, 0x02da4000, 0x02da5620, 0x02da5710, 0x02da6c70, 0x02f06750, 0x02f068d0, 0x02f24270,
-    0x02f255c0, 0x02f27c80, 0x02f27d20, 0x02f2ada0, 0x02f44270, 0x02f46bc0, 0x02f46ec0, 0x02f48a10,
-    0x02f48b50, 0x02f48d30, 0x02f48ed0, 0x02f4a1a0, 0x02f4e690, 0x02f4eaa0, 0x02f4f400, 0x02f4f840,
-    0x02f4fa60, 0x02f4fbe0, 0x02f51df0, 0x02f51f80, 0x02f53060, 0x02f533e0, 0x02f537b0, 0x02f539c0,
-    0x02f53bf0, 0x02f565d0, 0x02f56640, 0x02f56a30, 0x02f56fa0, 0x02f58110, 0x02f59530, 0x02f59710,
-    0x02f59d10, 0x02f59d40,
-    # Wave H: 245 new HLEs (Eng1 t34:29, Eng3 EUI:33, Eng4 t40:52, Eng5 t41:39, Eng6 t42:92, Eng7 ConvertToTick SDK:2; minus pre-existing)
-    0x0101aee0, 0x0101c6a0, 0x0102a940, 0x01044c50, 0x01047130, 0x010d1e00, 0x010e4d50, 0x010f69a0,
-    0x01157120, 0x01157260, 0x0115e690, 0x011749c0, 0x01176df0, 0x0118d860, 0x0118d8f0, 0x011f3d40,
-    0x0147c1d0, 0x0149d960, 0x0149fb00, 0x0149fcd0, 0x0149fe30, 0x0149ff60, 0x014a1d90, 0x014a1f70,
-    0x014be1c0, 0x0151e0a0, 0x01529de0, 0x01529e50, 0x01529fc0, 0x0152aac0, 0x0152b340, 0x0152b4c0,
-    0x015300a0, 0x015301d0, 0x01542650, 0x01542660, 0x0154f1b0, 0x0154f1f0, 0x0154f200, 0x0154f280,
-    0x0154f3b0, 0x01550560, 0x015505b0, 0x01565070, 0x015726b0, 0x01586a90, 0x01587120, 0x01587340,
-    0x01587b60, 0x015883f0, 0x01588d40, 0x01588db0, 0x01589920, 0x015e6eb0, 0x01665440, 0x016654f0,
-    0x01667160, 0x0166c2a0, 0x01711980, 0x01723de0, 0x0173bc60, 0x01765eb0, 0x0178dce0, 0x0179fab0,
-    0x017c6a90, 0x017c6ab0, 0x01884e20, 0x01885de0, 0x01893d00, 0x01893f90, 0x0189af60, 0x018b1910,
-    0x018bb130, 0x01a1e8c0, 0x01b25900, 0x01b262a0, 0x01b2c9d0, 0x01bdb290, 0x01c1e2c0, 0x01c2d1e0,
-    0x01c86650, 0x01c87090, 0x01c87ce0, 0x01c87ea0, 0x01c88310, 0x01ca3500, 0x01cb5370, 0x01cc2ae0,
-    0x01d23660, 0x01d26b70, 0x01dd7040, 0x01dd7d50, 0x01dfd2f0, 0x01dfdf20, 0x01e5a550, 0x01e70300,
-    0x01e712f0, 0x01e887f0, 0x01e99b10, 0x01ee9640, 0x02082c90, 0x02082cd0, 0x02089140, 0x0249bd80,
-    0x024c2740, 0x024c28b0, 0x025bda30, 0x0265f8d0, 0x02685ec0, 0x028fa070, 0x0290ac80, 0x0290acd0,
-    0x0290d4d0, 0x02920500, 0x0292a1a0, 0x0292ac90, 0x02930000, 0x02931f70, 0x0294b010, 0x02957cd0,
-    0x0295f8a0, 0x0295fa40, 0x02965b80, 0x029679b0, 0x02967a20, 0x02967c40, 0x02967c60, 0x02967c90,
-    0x029907a0, 0x029a34f0, 0x029a4eb0, 0x029a6d50, 0x029a9e20, 0x029b9890, 0x029ca8a0, 0x029e7ed0,
-    0x029e81c0, 0x029f9720, 0x029f98b0, 0x02a08200, 0x02a09740, 0x02a25050, 0x02a25090, 0x02a26ce0,
-    0x02a27210, 0x02a272f0, 0x02a43d50, 0x02a9c560, 0x02a9c600, 0x02ac1100, 0x02ad0410, 0x02ad9020,
-    0x02adaa40, 0x02aeb550, 0x02af2580, 0x02af9410, 0x02afa4a0, 0x02b00000, 0x02b004d0, 0x02b00500,
-    0x02b08c20, 0x02b08c70, 0x02b18c40, 0x02b18c90, 0x02b190d0, 0x02b191c0, 0x02b191f0, 0x02b19ce0,
-    0x02b1cd80, 0x02b1d4e0, 0x02b1d520, 0x02b1d590, 0x02b1e920, 0x02b1e980, 0x02b1ef60, 0x02b21b10,
-    0x02b21bd0, 0x02b21c40, 0x02b24990, 0x02b447c0, 0x02b47990, 0x02b481f0, 0x02b49c30, 0x02b51fe0,
-    0x02b52450, 0x02b52f80, 0x02b53020, 0x02b56ee0, 0x02b58870, 0x02b5fdf0, 0x02b61410, 0x02b62470,
-    0x02b63320, 0x02b64b30, 0x02b64e00, 0x02b67fd0, 0x02b74000, 0x02b79630, 0x02c40b30, 0x02c5cb60,
-    0x02c5cbc0, 0x02c5cc20, 0x02c5cc80, 0x02c5cce0, 0x02c5cd40, 0x02c5cdb0, 0x02c5ce30, 0x02c5ceb0,
-    0x02c5cf30, 0x02c5cfb0, 0x02c5d030, 0x02c5d090, 0x02c5d0f0, 0x02c6fad0, 0x02c75710, 0x02c75800,
-    0x02c765c0, 0x02c76600, 0x02c76e20, 0x02cac6a0, 0x02cd6480, 0x02da6c80, 0x02dcb290, 0x02dcb3d0,
-    0x02dd44a0, 0x02ef2e40, 0x02efde80, 0x02efe540, 0x02efe6c0, 0x02f067b0, 0x02f23cd0, 0x02f23f80,
-    0x02f24910, 0x02f27850, 0x02f27c00, 0x02f2ac70, 0x02f34220, 0x02f43e20, 0x02f44020, 0x031fe280,
-    0x031fe290, 0x0320e5c0, 0x0320e5e0,
-    0x050cdcf0, 0x050d06b0,
-    # Wave I: 100 new pure-replacement HLEs (Eng1 t31:4, Eng3 t39:1+t40:22, Eng4 t28:1, Eng5 t43:50+t34:22)
-    0x010316f0, 0x01031710, 0x010322f0, 0x01032310, 0x01034ad0, 0x01034f20, 0x0103fa40, 0x0103fcc0,
-    0x0105ce40, 0x01062e50, 0x01150650, 0x0179f720, 0x017d1e60, 0x017d1e80, 0x01a9d000, 0x01a9f670,
-    0x01b8b1a0, 0x01bc5af0, 0x01bc5b00, 0x01bc82f0, 0x01bc85b0, 0x01bc8610, 0x01bc8790, 0x01c1e950,
-    0x01c5f400, 0x01c8ccb0, 0x01cc1b00, 0x01da3fb0, 0x01db6da0, 0x01db8cd0, 0x01dbcd60, 0x01dbcfd0,
-    0x01e664a0, 0x01e665e0, 0x01e66810, 0x01e669b0, 0x01e669c0, 0x01e669e0, 0x01e6f120, 0x01e76cd0,
-    0x01e76d70, 0x01f4a810, 0x01f589b0, 0x01f589e0, 0x02011170, 0x020112d0, 0x02013290, 0x02013410,
-    0x028f0120, 0x028f0430, 0x029cca10, 0x02a24400, 0x02a25480, 0x02a27a90, 0x02a27b50, 0x02a2b8c0,
-    0x02a2ecd0, 0x02a2ed20, 0x02a52940, 0x02a53680, 0x02a62a80, 0x02a69790, 0x02a7cd60, 0x02a7cd90,
-    0x02aaa670, 0x02acd1a0, 0x02acd1b0, 0x02ae0880, 0x02b1e830, 0x02b20570, 0x02f23620, 0x02f236a0,
-    0x02f24480, 0x02f24560, 0x02f246a0, 0x02f25630, 0x02f26620, 0x02f26690, 0x02f2a7e0, 0x02f2b530,
-    0x02f2de00, 0x02f2de30, 0x02f2de90, 0x02f32f50, 0x02f34b80, 0x02f35f90, 0x02f37800, 0x02f37c50,
-    0x02f37ed0, 0x02f38490, 0x02f38730, 0x02f38760, 0x02f38770, 0x02f38780, 0x02f38790, 0x02f38880,
-    0x02f3e380, 0x02f3ecc0, 0x02f40d80, 0x02f40ea0,
-    # Wave J: 88 audited pure-replacement HLEs (Eng1:7, Eng2:3, Eng3:12, Eng4:32, Eng5:34) + 2 wrapper hooks (0x0201d1c0, 0x0201a7f0)
-    0x01043de0, 0x01070170, 0x010aab90, 0x01102450, 0x01134440, 0x0115bbf0, 0x01163370, 0x01174070,
-    0x01174fd0, 0x01178690, 0x01179950, 0x01182290, 0x01198cd0, 0x0152ba70, 0x0152c0e0, 0x01573350,
-    0x01575070, 0x015aa2b0, 0x0161cbf0, 0x0163d140, 0x0163e940, 0x0165d910, 0x01662e90, 0x0173c5c0,
-    0x0179cf30, 0x017c2d00, 0x017cbcc0, 0x017d0b00, 0x017d7330, 0x017f2c00, 0x01880cb0, 0x01a9c3a0,
-    0x01aa9310, 0x01aaf8b0, 0x01af3200, 0x01af8650, 0x01b02870, 0x01b2a650, 0x01b2b400, 0x01b2bd60,
-    0x01b2fa00, 0x01c62cb0, 0x01c647b0, 0x0201a7f0, 0x0201c830, 0x0201d1c0, 0x0201ef00, 0x0201f350,
-    0x0201f4c0, 0x0202f8c0, 0x0202f9a0, 0x026598a0, 0x0265c4b0, 0x02663040, 0x028efe90, 0x0292e900,
-    0x02951f30, 0x0295a070, 0x0295a100, 0x0295cd80, 0x0295d380, 0x0295d3e0, 0x029a3970, 0x029a3da0,
-    0x029a4300, 0x029a4530, 0x029ca240, 0x029ca4a0, 0x029ca9b0, 0x029cb4e0, 0x029cc690, 0x029d10f0,
-    0x029e70d0, 0x02ad1a50, 0x02adcbf0, 0x02ade860, 0x02adf390, 0x02adf3e0, 0x02ae4680, 0x02ae82f0,
-    0x02ae8410, 0x02af9a90, 0x02b09700, 0x02b24a80, 0x02b24c40, 0x02b42080, 0x02b520d0, 0x02bf8880,
-    0x02d5ded0, 0x02f64410,
-    # Wave K: 176 audited 0-ULP pure-replacement HLEs (t45:63, t46:64, t47:50 minus 1 shared/already-excluded)
-    0x0101caa0, 0x01064a20, 0x010b2d70, 0x010b2ed0, 0x010c6870, 0x010c6980, 0x010c7c00, 0x0113c440,
-    0x01174c90, 0x01178050, 0x01178cd0, 0x01179310, 0x0117abf0, 0x01181dd0, 0x01186960, 0x011869e0,
-    0x011875b0, 0x01197f00, 0x01197f10, 0x01197f20, 0x01493960, 0x0149e6a0, 0x014ac500, 0x0152b3a0,
-    0x0152bc00, 0x0152c950, 0x0152c960, 0x0152c970, 0x0152c9b0, 0x01618b30, 0x0161a080, 0x0161a3b0,
-    0x0163d660, 0x01759730, 0x017be3e0, 0x017c0c50, 0x017cfaf0, 0x017d0be0, 0x017d1150, 0x017d1710,
-    0x017f42f0, 0x017f60c0, 0x018857a0, 0x01885b50, 0x01886ec0, 0x01886ee0, 0x0189a7c0, 0x0189aa50,
-    0x0189ac50, 0x018d8c70, 0x01954e00, 0x01954e10, 0x01954e20, 0x01a13760, 0x01a13820, 0x01c62200,
-    0x01c62830, 0x01c634f0, 0x01c63ed0, 0x01da5a90, 0x01da7b10, 0x01da82e0, 0x01daaad0, 0x01daabe0,
-    0x01daadf0, 0x01dab080, 0x01dab4d0, 0x01db2b40, 0x01db3210, 0x01db35d0, 0x01db37b0, 0x01db89c0,
-    0x01dbab30, 0x01dbce10, 0x01dbd0f0, 0x01dc80a0, 0x01e16570, 0x01e1ac10, 0x01e5a560, 0x01e6f350,
-    0x01e70590, 0x01e7a090, 0x01e8b200, 0x01e9b2e0, 0x02154c20, 0x02155470, 0x02665500, 0x0267ead0,
-    0x026801e0, 0x02681430, 0x028fa0e0, 0x028fa2f0, 0x028fa620, 0x028fa680, 0x028fa790, 0x028fb0e0,
-    0x028fee10, 0x028fee70, 0x029021d0, 0x02902200, 0x02909490, 0x02909d70, 0x02909e00, 0x02916e80,
-    0x029236a0, 0x02924130, 0x029242e0, 0x02924da0, 0x0292e990, 0x0292fe30, 0x029306c0, 0x02930710,
-    0x029324a0, 0x029503d0, 0x02953b80, 0x02960600, 0x02963cf0, 0x02965ca0, 0x029904f0, 0x029a60e0,
-    0x029b5df0, 0x029b6290, 0x029b62c0, 0x029b6340, 0x029b6380, 0x029c8860, 0x029c8870, 0x029cae80,
-    0x029cc9c0, 0x029cddb0, 0x029d8af0, 0x029d8ba0, 0x029d8c60, 0x029d92b0, 0x02a09130, 0x02a29a70,
-    0x02ab6310, 0x02ab6da0, 0x02abf9b0, 0x02ac4220, 0x02adcf60, 0x02aeefe0, 0x02af2f70, 0x02b08c60,
-    0x02b0a630, 0x02b52030, 0x02b53b70, 0x02b55a10, 0x02b89090, 0x02b89fe0, 0x02b8c910, 0x02b8f090,
-    0x02b90c00, 0x02b9c7d0, 0x02b9fe30, 0x02ba17b0, 0x02ba1a20, 0x02ba1a70, 0x02ba1af0, 0x02bb0900,
-    0x02bb2040, 0x02c4a900, 0x02c4b3e0, 0x02c56a80, 0x02c9ed60, 0x02cb0900, 0x02d97520, 0x02f2a500,
-    0x02f2a620, 0x02f2a780, 0x02f2a850, 0x02f2a8a0, 0x02f353d0, 0x02f3d0c0, 0x02f520d0, 0x031ed6c0,
-    # Wave L: 66 new audited 0-ULP pure-replacement HLEs (Eng3:8, Eng4:26, Eng5 t48:18, Eng6 t49:14; 0x029d7540 & 0x02f5ec70 already in NO_DIRECT_CALL)
-    0x01046e30, 0x010881e0, 0x010b2730, 0x011343d0, 0x01155b60, 0x011578a0, 0x01157ab0, 0x01174680,
-    0x01176fd0, 0x01177410, 0x01177630, 0x01177850, 0x01177a50, 0x01177c50, 0x01187240, 0x0149e8b0,
-    0x0149ed60, 0x0149ef40, 0x0149f040, 0x014d9d60, 0x014d9e20, 0x015683a0, 0x016636f0, 0x0166c710,
-    0x01794f70, 0x017bcec0, 0x017bf0e0, 0x017c0fe0, 0x017c5740, 0x017f1570, 0x017f64a0, 0x017f80c0,
-    0x01880740, 0x01b27880, 0x01be97b0, 0x01c655c0, 0x01ca4370, 0x01dc0800, 0x01e167e0, 0x01fef6b0,
-    0x02650090, 0x026623f0, 0x02662d70, 0x02665e50, 0x02665e60, 0x02665e80, 0x026681b0, 0x029b8e90,
-    0x029baa20, 0x029cb730, 0x029cc2d0, 0x029fa3d0, 0x02a08b00, 0x02a28bd0, 0x02a2cf90, 0x02a697f0,
-    0x02a6a8a0, 0x02ac3670, 0x02adcdf0, 0x02addf10, 0x02ae76c0, 0x02afa160, 0x02b673a0, 0x02c3eaf0,
-    0x02c40cb0, 0x02f29940,
-    # Wave M: 61 main + 2 sdk (0x0504da90/0x0504dae0) new audited 0-ULP HLEs
-    0x01059400, 0x0109beb0, 0x010b6270, 0x01110320, 0x01115f30, 0x0115cde0, 0x011714b0, 0x01179f90,
-    0x0117a5c0, 0x01180d20, 0x01197d10, 0x011b2680, 0x014939e0, 0x014944a0, 0x014a8880, 0x014a9470,
-    0x01528e60, 0x0152c330, 0x01545c00, 0x01545de0, 0x0154cbb0, 0x01568130, 0x0156bf80, 0x0171e180,
-    0x01794e00, 0x01795300, 0x017d9720, 0x017d9790, 0x018d9080, 0x01953bc0, 0x01953bd0, 0x01953ec0,
-    0x01a0eb70, 0x01a14d00, 0x01b2b070, 0x01dacb10, 0x01e1a4d0, 0x01e2c510, 0x01e9ec80, 0x01e9eff0,
-    0x01ea7780, 0x01f58f20, 0x025b7680, 0x02669bd0, 0x0266a130, 0x0292a8e0, 0x02950c30, 0x02953910,
-    0x02962bf0, 0x02977960, 0x02a6b420, 0x02ab6b80, 0x02adf330, 0x02ae3bf0, 0x02b08d40, 0x02b265b0,
-    0x02c43970, 0x02c55260, 0x02c77e60, 0x02c86440, 0x02c94820, 0x0504da90, 0x0504dae0,
-    # Wave N: 25 new audited 0-ULP pure-replacement main HLEs (t28:7, t21:1, t11:1, t42:7, t51:9)
-    0x01096ba0, 0x01096da0, 0x010b5f40, 0x010b6250, 0x0118b4f0, 0x01af2fc0, 0x01af2fd0, 0x01af30f0,
-    0x01b27900, 0x01b2b2c0, 0x01b2c3e0, 0x01d18ec0, 0x01e7a130, 0x01ffbc90, 0x02977f20, 0x02a26070,
-    0x02a28a80, 0x02a28b60, 0x02a28b70, 0x02c4b070, 0x02c4f800, 0x02c55fb0, 0x02c56fd0, 0x02c77740,
-    0x02c940b0,
-    # Wave O: 25 new audited 0-ULP pure-replacement main HLEs (t51:20, t40 VFX:5)
-    0x01096700, 0x017129d0, 0x01793c10, 0x025c5580, 0x025ca690, 0x025cb3e0, 0x025e77c0, 0x0265b0e0,
-    0x0265dd50, 0x02661d10, 0x02662620, 0x02662800, 0x028d34a0, 0x028d3860, 0x028d75e0, 0x028db9a0,
-    0x028dfc50, 0x02957250, 0x02ab4570, 0x02f20c80, 0x02f20da0, 0x02f27e80, 0x02f28e80, 0x02f28f70,
-    0x02f296c0,
-    # Wave Q3 Eng F (t52_wave_q): 7 new audited 0-ULP main HLEs (0x0159bd70 already in NO_DIRECT_CALL)
-    0x01f2c350, 0x02664520, 0x0299aa10, 0x029c33b0, 0x029edd40, 0x02ad7750, 0x02c45c40,
-    # Wave Q4 Eng 6 (t53_wave_q4): 21 new audited 0-ULP main HLEs
-    0x01096680, 0x010967e0, 0x0119bdf0, 0x01494960, 0x014aa070, 0x0159a700, 0x018108d0, 0x0201de90,
-    0x024b84f0, 0x024b8540, 0x02913c20, 0x02914980, 0x02977840, 0x029c36d0, 0x02ab4090, 0x02ad8280,
-    0x02ade3e0, 0x02b26150, 0x02c42f20, 0x02dd3e70, 0x02f20c50,
-    # Wave Q5 Eng 6 (t53_wave_q4): 12 new audited 0-ULP main HLEs (0x017371c0 already in NO_DIRECT_CALL)
-    0x01057590, 0x010d9cc0, 0x0160dad0, 0x01884fb0, 0x018d9090, 0x01c90350, 0x01c90360,
-    0x02935020, 0x029eb740, 0x029eeaf0, 0x02ae75c0, 0x02c78c20,
-    # Wave Q8 (Eng4 t34:15, Eng5 t12_sys:3+t23_p1:7, Eng6 t51:3+t52:2+t53:7, Eng7 t20:1+t23_world:3+t28:2 = 43 new 0-ULP main HLEs)
-    0x0101ccd0, 0x0103fb30, 0x010b5f20, 0x010c7870, 0x010d1f20, 0x01116740, 0x011220c0, 0x011b0270,
-    0x011b0f80, 0x011b2fc0, 0x011b32c0, 0x01494760, 0x014947c0, 0x01494d70, 0x014a2740, 0x014ac510,
-    0x014bd110, 0x014be700, 0x014c0b70, 0x014c0ba0, 0x014d8b80, 0x014d8bd0, 0x014d9d40, 0x014da640,
-    0x01684030, 0x0171d000, 0x0177ac10, 0x017f2f00, 0x01876e70, 0x01e254a0, 0x01e25980, 0x01e25d00,
-    0x01e6f3f0, 0x01e70e10, 0x01e869d0, 0x01fefcb0, 0x021a7f80, 0x02667390, 0x0293d5e0, 0x02aa11d0,
-    0x02ab8440, 0x02c45d70, 0x02c460a0,
-    # Wave Q9 (Eng6 t51: 3 new 0-ULP main HLEs: SoundMgr::preCalc, ScreenBase::calcSelf, SceneMgr::calc)
-    0x02055e60, 0x02154530, 0x02c951a0,
-    # Wave Q10 (Eng4 t51: UIModelSlotMgr::calcAll & UIModelSlot::calc)
-    0x0257e030, 0x02593240,
-    # Wave Q11 (Eng5 t54_wave_q11: 8 new 0-ULP hot leaf main HLEs)
-    0x01040900, 0x011fd800, 0x01660e80, 0x01f41b20, 0x029a6140, 0x02a2b7d0, 0x02b246f0, 0x02c94520,
-    # Wave Q13 (Eng5 t55_wave_q13: 34 new 0-ULP main HLEs; 0x0174d230 & 0x01768dc0 already in NO_DIRECT_CALL)
-    0x01096e40, 0x01096e70, 0x010cb940, 0x0173b8b0, 0x0173b8c0, 0x01748f20, 0x01756540, 0x01791080,
-    0x017a1f40, 0x01ed7a90, 0x02056e00, 0x02129b20, 0x026511f0, 0x0265dd10, 0x0266eb30, 0x0266ebc0,
-    0x0266eca0, 0x026c87f0, 0x026d7cc0, 0x0297cb30, 0x0297ce80, 0x02c5ea90, 0x02c68990, 0x02c6ae80,
-    0x02d98200, 0x02da4790, 0x02da4960, 0x02da4a20, 0x02da4b20, 0x02da4c20, 0x02da5580, 0x02da55a0,
-    0x02da55c0, 0x02ef0990,
-    # Wave Q15 (Eng4 t55_wave_q13: 4 new 0-ULP hot lifted main HLEs)
-    0x014a28f0, 0x024a09f0, 0x029d1110, 0x02b451d0,
-    # Wave Q17 (Eng3 t12_sys atomic 0x020d3610 + Eng4 t55_wave_q13 Winter SnowBall/SnowCrystal/FgActor + t35 CameraP2: 31 PCs)
-    0x0101c7c0, 0x0101c8a0, 0x01029ac0, 0x01116550, 0x01197d40, 0x01197f70, 0x0148f700, 0x01492bc0,
-    0x01886d40, 0x018a49c0, 0x018bd6f0, 0x018bdd80, 0x018be3c0, 0x018be3d0, 0x018d92a0, 0x019efd50,
-    0x019f1a20, 0x019f3fd0, 0x019f4060, 0x019f40d0, 0x019f4230, 0x019f4240, 0x01d66580, 0x01d66de0,
-    0x01d67220, 0x01d67fe0, 0x01e71010, 0x01e77570, 0x01e788b0, 0x020d3610, 0x02eff3d0,
-    # Wave R0/R3 (Eng1 loader.c ExpHeap/findContainHeap 5 PCs + Eng8 t55_wave_q13 Group 8 15 PCs)
-    0x01034150, 0x010342a0, 0x01154ec0, 0x01155ab0, 0x01155b20, 0x017faa60, 0x017faaa0, 0x017fab60,
-    0x017fab70, 0x017fab80, 0x017fabb0, 0x017faf80, 0x017faf90, 0x01d68590, 0x01d685a0, 0x02983d80,
-    0x02983dc0, 0x02984570, 0x02985720, 0x02988e90,
-    # Wave R4 Fix Eng D (loader.c ares CS-leak & busy-evict guards: clearUnused, tryEvictUnused, tryUnlinkFromMgr)
-    0x031ead90, 0x031eb230, 0x031fc9e0,
-    # Wave W Eng W8 (t56_wave_w: 13 new 0-ULP main HLEs; 0x020410c0 already in NO_DIRECT_CALL)
-    0x01718f90, 0x01c20df0, 0x01805be0, 0x028d3ad0, 0x028d3cd0, 0x028f0a60,
-    0x029a73d0, 0x029d0770, 0x02ad8350, 0x02c3d310, 0x02c4edc0, 0x02f5fc50,
-    # Wave W.1 Eng W1.5 (t56_wave_w: 6 new 0-ULP cDeparture/FieldUnitModelMgr HLEs)
-    0x0147b2d0, 0x014dc950, 0x01667850, 0x0166a190, 0x0166d220, 0x0166d490,
-    # Wave W.3 Eng W3.6 (t56_wave_w: nn::vfx::System::EntryResource — Mnp_* mode792==2 -> CPU sim)
-    0x028ef280,
-    # Wave W.4 Eng W4.10 (t57_wave_w4: 18 new 0-ULP main HLEs — Skeleton/Cloth/Shadow/Audio/Water/SnowBall/WK)
-    0x0102e570, 0x01049bc0, 0x01165030, 0x0118ef20, 0x01719620, 0x01d6cdf0,
-    0x01d6dd70, 0x020422e0, 0x02669a90, 0x028d1440, 0x02956970, 0x02960960,
-    0x029c7700, 0x02a3aea0, 0x02aa2630, 0x02aa32e0, 0x02aa7160, 0x02f63040,
-    # Wave W.6 (Worker 3 t12_nvn: 0x029d4d90, Worker 4 t49: 0x02a2ce50, Worker 6 t57: 0x0297f1c0; 0x02aa1380 already above!)
-    0x029d4d90, 0x02a2ce50, 0x0297f1c0,
-    # Wave W7F-4 (loader.c sead::StandardAllocatorHeap::tryCreate wrapper; sole caller main_p1 -> main_p6, stays emitted!)
-    0x02983340,
-    # Wave W.8.2 (W2): 4 new pure-replacement main HLEs (agl checkDerivedRuntimeTypeInfo, gsys::Profiler::end, BcsvLock::getOrAllocThreadSlot, xlink2 leaf)
-    0x029c3740, 0x02b44b00, 0x02669af0, 0x02c4de10,
-} | GAME_HOT_HLE_ADDRS
 
-# Direct PLT bypass tables for hot functions (100% errno/getreent-free in acnh_hot_0.rpl!)
+def _parse_va_set(vals):
+    out = set()
+    for v in vals or ():
+        out.add(int(v, 0) if isinstance(v, str) else int(v))
+    return out
+
+
+def load_profile(profile_path):
+    """Load optional per-game VA profile JSON into module-level tables (defaults are ALL empty)."""
+    global HOOKS, GAME_HOT_HLE_ADDRS, EXCLUDE_FROM_HOT_EMIT, RESCUED_HOT_T0_T1_ADDRS
+    global COLD_O2_PROMOTE, NO_DIRECT_CALL, INLINE_BYPASS_VAS, NO_INLINE_LD64_VAS
+    global NO_RTCACHE_VAS, SDK_FONTLL_RANGE
+    if not profile_path:
+        return
+    data = json.loads(Path(profile_path).read_text(encoding='utf-8'))
+    HOOKS = _parse_va_set(data.get('hooks'))
+    GAME_HOT_HLE_ADDRS = _parse_va_set(data.get('game_hot_hle_addrs'))
+    EXCLUDE_FROM_HOT_EMIT = GAME_HOT_HLE_ADDRS | _parse_va_set(data.get('exclude_from_hot_emit'))
+    RESCUED_HOT_T0_T1_ADDRS = _parse_va_set(data.get('rescued_hot_t0_t1_addrs'))
+    COLD_O2_PROMOTE = _parse_va_set(data.get('cold_o2_promote'))
+    NO_DIRECT_CALL = GAME_HOT_HLE_ADDRS | _parse_va_set(data.get('no_direct_call'))
+    NO_INLINE_LD64_VAS = _parse_va_set(data.get('no_inline_ld64_vas'))
+    NO_RTCACHE_VAS = _parse_va_set(data.get('no_rtcache_vas'))
+    fr = data.get('sdk_fontll_range')
+    if fr and len(fr) == 2:
+        SDK_FONTLL_RANGE = (int(fr[0], 0) if isinstance(fr[0], str) else int(fr[0]),
+                            int(fr[1], 0) if isinstance(fr[1], str) else int(fr[1]))
+    else:
+        SDK_FONTLL_RANGE = None
+    ib = {}
+    for mod_name, entries_map in (data.get('inline_bypass_vas') or {}).items():
+        mod_out = {}
+        for k, v in entries_map.items():
+            va = int(k, 0) if isinstance(k, str) else int(k)
+            mod_out[va] = (v[0], v[1])
+        ib[mod_name] = mod_out
+    INLINE_BYPASS_VAS = ib
+
+# Direct PLT bypass tables for hot functions (100% errno/getreent-free in hot_0.rpl!)
 DIRECT_LIBC_HLE = {
     'memcpy', 'memmove', 'memset', 'memcmp', 'bcmp', 'strlen', 'strcmp', 'strncmp', 'memchr',
 }
@@ -1053,7 +122,7 @@ DIRECT_MATH_F1 = {
     'acosf': 'hot0_fast_acosf', 'expf': 'turbo_expf',
     'sqrtf': 'turbo_sqrtf', 'floorf': 'floorf', 'ceilf': 'ceilf',
 }
-DIRECT_MATH_F2 = {'atan2f': 'atan2f'}
+DIRECT_MATH_F2 = {'atan2f': 'atan2f', 'powf': 'powf'}
 DIRECT_MATH_D1 = {
     'sin': 'sin', 'cos': 'cos', 'tan': 'tan', 'atan': 'atan',
     'floor': 'floor', 'ceil': 'ceil',
@@ -1065,6 +134,38 @@ CORE_NUM_SYMS = {
     'nnosGetCurrentCoreNumber',
     '_ZNK2nn2os6detail26ThreadManagerImplByHorizon20GetCurrentCoreNumberEv',
 }
+NN_OS_ARG0_SYMS = frozenset({
+    '_ZN2nn2os9LockMutexEPNS0_9MutexTypeE',
+    '_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE',
+    '_ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE',
+    '_ZN2nn2os13FinalizeMutexEPNS0_9MutexTypeE',
+    '_ZN2nn2os28IsMutexLockedByCurrentThreadEPKNS0_9MutexTypeE',
+    '_ZN2nn2os15AcquireReadLockEPNS0_20ReaderWriterLockTypeE',
+    '_ZN2nn2os15ReleaseReadLockEPNS0_20ReaderWriterLockTypeE',
+    '_ZN2nn2os18TryAcquireReadLockEPNS0_20ReaderWriterLockTypeE',
+    '_ZN2nn2os16AcquireWriteLockEPNS0_20ReaderWriterLockTypeE',
+    '_ZN2nn2os16ReleaseWriteLockEPNS0_20ReaderWriterLockTypeE',
+    '_ZN2nn2os19TryAcquireWriteLockEPNS0_20ReaderWriterLockTypeE',
+    '_ZN2nn2os30IsWriteLockHeldByCurrentThreadEPKNS0_20ReaderWriterLockTypeE',
+    '_ZN2nn2os16SignalLightEventEPNS0_14LightEventTypeE',
+    '_ZN2nn2os14WaitLightEventEPNS0_14LightEventTypeE',
+    '_ZN2nn2os15ClearLightEventEPNS0_14LightEventTypeE',
+    '_ZN2nn2os18FinalizeLightEventEPNS0_14LightEventTypeE',
+    '_ZN2nn2os17ConvertToTimeSpanENS0_4TickE',
+    '_ZN2nn2os11SleepThreadENS_8TimeSpanE',
+    '__cxa_guard_release',
+    'nnosLockMutex', 'nnosUnlockMutex', 'nnosTryLockMutex',
+    'nnosAcquireReadLock', 'nnosReleaseReadLock', 'nnosTryAcquireReadLock',
+    'nnosAcquireWriteLock', 'nnosReleaseWriteLock', 'nnosTryAcquireWriteLock',
+    'nnosSignalLightEvent', 'nnosWaitLightEvent', 'nnosClearLightEvent',
+    'nnosSleepThread',
+})
+NN_OS_NOARG_SYMS = frozenset({
+    '_ZN2nn2os16GetCurrentThreadEv',
+    '_ZN2nn2os11YieldThreadEv',
+    'nnosGetCurrentThread',
+    'nnosYieldThread',
+})
 COLD_BYPASS_HDR = (
     'void hle_memcpy(Cpu *c);\n'
     'void hle_memmove(Cpu *c);\n'
@@ -1090,18 +191,43 @@ COLD_BYPASS_HDR = (
     '}\n'
 )
 HOT_STEP_HDR = (
-    '#undef HLD64\n'
-    '#undef HST64\n'
-    '#define HLD64(a)    le_ld64_off(mem, (uint32_t)(a))\n'
-    '#define HST64(a, v) le_st64_off(mem, (uint32_t)(a), (uint64_t)(v))\n'
+    'extern void rt_bc_vm_exec(Cpu *c, uint64_t pc);\n'
+    '#if defined(__WIIU__) && defined(ACNH_HOT0_LOCAL_HELPERS)\n'
+    'void hot0_v_fsqrt_s(Cpu *c, int Q, int d, int n);\n'
+    '#define hot_v_fsqrt_s(c, Q, d, n) hot0_v_fsqrt_s((c), (Q), (d), (n))\n'
+    '#else\n'
+    'static inline void hot_v_fsqrt_s(Cpu *c, int Q, int d, int n) {\n'
+    '    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {\n'
+    '        float r0 = turbo_sqrtf(v_getf32(&c->v[n], 0));\n'
+    '        float r1 = turbo_sqrtf(v_getf32(&c->v[n], 1));\n'
+    '        if (Q) {\n'
+    '            float r2 = turbo_sqrtf(v_getf32(&c->v[n], 2));\n'
+    '            float r3 = turbo_sqrtf(v_getf32(&c->v[n], 3));\n'
+    '            if (__builtin_expect(r0 == r0 && r1 == r1 && r2 == r2 && r3 == r3, 1)) {\n'
+    '                v_putf32(&c->v[d], 0, r0); v_putf32(&c->v[d], 1, r1);\n'
+    '                v_putf32(&c->v[d], 2, r2); v_putf32(&c->v[d], 3, r3);\n'
+    '                return;\n'
+    '            }\n'
+    '        } else {\n'
+    '            if (__builtin_expect(r0 == r0 && r1 == r1, 1)) {\n'
+    '                v_putf32(&c->v[d], 0, r0); v_putf32(&c->v[d], 1, r1);\n'
+    '                ((acnh_u32u *)c->v[d].b)[2] = 0u; ((acnh_u32u *)c->v[d].b)[3] = 0u;\n'
+    '                return;\n'
+    '            }\n'
+    '        }\n'
+    '    }\n'
+    '    v_fop_s(c, FOP_SQRT, Q, d, n, n);\n'
+    '}\n'
+    '#endif\n'
+    'typedef uint64_t __attribute__((aligned(1), may_alias)) _recomp_hot_u64u;\n'
     'static inline __attribute__((always_inline)) uint8_t *hot_st64_step(uint8_t *p, uint64_t v) {\n'
-    '#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE\n'
+    '#if defined(__PPC__) && !defined(__PPC64__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)\n'
     '    uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32), off4 = 4u;\n'
     '    __asm__ (\n'
     '        "stwbrx %2, 0, %0\\n\\t"\n'
     '        "stwbrx %3, %0, %4\\n\\t"\n'
     '        "addi   %0, %0, 8"\n'
-    '        : "+b"(p), "=m"(*(acnh_u64u *)p)\n'
+    '        : "+b"(p), "=m"(*(_recomp_hot_u64u *)p)\n'
     '        : "r"(lo), "r"(hi), "r"(off4)\n'
     '    );\n'
     '    return p;\n'
@@ -1111,14 +237,14 @@ HOT_STEP_HDR = (
     '#endif\n'
     '}\n'
     'static inline __attribute__((always_inline)) const uint8_t *hot_ld64_step(const uint8_t *p, uint64_t *out) {\n'
-    '#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE\n'
+    '#if defined(__PPC__) && !defined(__PPC64__) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)\n'
     '    uint32_t lo, hi, off4 = 4u;\n'
     '    __asm__ (\n'
     '        "lwbrx  %1, 0, %0\\n\\t"\n'
     '        "lwbrx  %2, %0, %3\\n\\t"\n'
     '        "addi   %0, %0, 8"\n'
     '        : "+b"(p), "=&r"(lo), "=r"(hi)\n'
-    '        : "r"(off4), "m"(*(const acnh_u64u *)p)\n'
+    '        : "r"(off4), "m"(*(const _recomp_hot_u64u *)p)\n'
     '    );\n'
     '    *out = ((uint64_t)hi << 32) | (uint64_t)lo;\n'
     '    return p;\n'
@@ -1184,11 +310,24 @@ _RE_SP_ADD_SELF = re.compile(r'^c->sp = \(uint64_t\)\(c->sp ([+-]) 0x([0-9a-f]+)
 _RE_SP_ADD_EXPR = re.compile(r'\(uint64_t\)\(c->sp ([+-]) 0x([0-9a-f]+)ull\)')
 _RE_LD64_SIMPLE = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(HLD64\((.+)\)\);$')
 _RE_ADD64_IMM = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\((c->x\[(\d+)\]|c->sp) \+ 0x([0-9a-f]+)ull\);$')
+_RE_SUB64_IMM = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\((c->x\[(\d+)\]|c->sp) - 0x([0-9a-f]+)ull\);$')
 _RE_ADD64_REG = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(c->x\[(\d+)\] \+ c->x\[(\d+)\]\);$')
 _RE_MOV64_REG = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(c->x\[(\d+)\]\);$')
 _RE_LIT64_ASG = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(0x([0-9a-f]+)ull\);$')
 _RE_TURBO_LDA = re.compile(r'^c->x\[(\d+)\] = \(uint64_t\)\(turbo_lda(8|32)_m\(mem, (c->x\[(\d+)\]|c->sp)\)\);$')
 _RE_CBZ64 = re.compile(r'^c->x\[(\d+)\]\s*(==|!=)\s*0$')
+_RE_GPR_PAIR_WB = re.compile(
+    r'uint64_t b_ = (c->x\[(\d+)\]|c->sp); uint64_t nb_ = b_ \+ 0x([0-9a-f]+)ull; uint32_t ea_ = \(uint32_t\)\((b_|nb_)\);'
+)
+_RE_GPR_SINGLE_PRE = re.compile(
+    r'uint64_t b_ = (c->x\[(\d+)\]|c->sp); uint64_t ea_ = b_ \+ 0x([0-9a-f]+)ull;'
+)
+_RE_GPR_SINGLE_POST = re.compile(
+    r'uint64_t b_ = (c->x\[(\d+)\]|c->sp); uint64_t ea_ = b_;'
+)
+_RE_GPR_POST_WB = re.compile(r'(c->x\[(\d+)\]|c->sp) = b_ \+ 0x([0-9a-f]+)ull;')
+_RE_CAST32_X = re.compile(r'\(uint32_t\)c->x\[(\d+)\]')
+_RE_CAST32_SP = re.compile(r'\(uint32_t\)c->sp\b')
 
 
 def sext26(w):
@@ -1210,9 +349,21 @@ def sanitize(sym):
     return 'hle_' + re.sub(r'[^A-Za-z0-9_]', '_', sym)
 
 
-def rt_const(name):
-    rt_h = Path(__file__).resolve().parent.parent.parent / 'runtime/include/rt.h'
-    m = re.search(rf'^#define\s+{name}\s+(0x[0-9a-fA-F]+)', rt_h.read_text(), re.M)
+def rt_const(name, rt_h_path=None):
+    if rt_h_path:
+        rt_h = Path(rt_h_path)
+    elif os.environ.get('RECOMP_RT_H'):
+        rt_h = Path(os.environ['RECOMP_RT_H'])
+    elif os.environ.get('TOTK_RT_H'):
+        rt_h = Path(os.environ['TOTK_RT_H'])
+    elif os.environ.get('ACNH_RT_H'):
+        rt_h = Path(os.environ['ACNH_RT_H'])
+    else:
+        here = Path(__file__).resolve().parent
+        cand1 = here.parent / 'runtime/include/rt.h'
+        cand2 = here.parent.parent / 'runtime/include/rt.h'
+        rt_h = cand1 if cand1.is_file() else cand2
+    m = re.search(rf'^#define\s+{name}\s+(0x[0-9a-fA-F]+)', rt_h.read_text(encoding='utf-8'), re.M)
     if not m:
         raise RuntimeError(f'{rt_h}: missing {name}')
     return int(m[1], 16)
@@ -1226,13 +377,24 @@ class Module:
         n = self.nso
         self.lo = base + n.text[0]
         self.hi = base + n.text[0] + n.text[1]
-        self.words = struct.unpack(f'<{n.text[1] // 4}I', bytes(n.image[n.text[0]:n.text[0] + n.text[1]]))
-        self.lifter = Lifter(base, simd='c', inline_mode=False)
-        self.inline_lifter = Lifter(base, simd='c', inline_mode=True)
-        self.turbo_lifter = Lifter(base, simd='c', inline_mode=True, turbo_mem=True)
+        t0, t1 = n.text[0], (n.text[1] // 4) * 4
+        words = array.array('I')
+        with memoryview(n.image) as mv:
+            words.frombytes(mv[t0:t0 + t1])
+        if sys.byteorder == 'big':
+            words.byteswap()
+        self.words = words
+        text_mv = memoryview(n.image)[t0:t0 + t1]
+        self.lifter = Lifter(base, simd='c', inline_mode=False,
+                             text_bytes=text_mv, text_lo=self.lo, text_hi=self.lo + t1)
+        self.inline_lifter = Lifter(base, simd='c', inline_mode=True,
+                                    text_bytes=text_mv, text_lo=self.lo, text_hi=self.lo + t1)
+        self.turbo_lifter = Lifter(base, simd='c', inline_mode=True, turbo_mem=True,
+                                   text_bytes=text_mv, text_lo=self.lo, text_hi=self.lo + t1)
         self.cache = {}
         self.inline_cache = {}
         self.turbo_cache = {}
+        self._unsupported_pcs = set()
         self.stats = Counter()
         self.mu = None
         self.plt_info = self.plt_stubs()
@@ -1295,63 +457,20 @@ class Module:
                 out[addr] = ('core_num', name)
             elif name in DIRECT_LIBC_HLE:
                 out[addr] = ('libc', name)
-        if self.name == 'sdk':
-            out.setdefault(0x050cd5f0, ('tls_get', '_ZN2nn2os11GetTlsValueENS0_7TlsSlotE'))
-            out.setdefault(0x050cd610, ('tls_set', '_ZN2nn2os11SetTlsValueENS0_7TlsSlotEm'))
-            out.setdefault(0x054c5f30, ('cxa_guard_acquire', '__cxa_guard_acquire'))
-            out.setdefault(0x050cdcb0, ('sys_tick', '_ZN2nn2os13GetSystemTickEv'))
-            out.setdefault(0x050cf3a0, ('sys_tick', 'nnosGetSystemTick'))
-            out.setdefault(0x050cd3f0, ('core_num', '_ZN2nn2os20GetCurrentCoreNumberEv'))
-            out.setdefault(0x050ced60, ('core_num', 'nnosGetCurrentCoreNumber'))
-            out.setdefault(0x050d4780, ('core_num', '_ZNK2nn2os6detail26ThreadManagerImplByHorizon20GetCurrentCoreNumberEv'))
-        elif self.name == 'main':
-            # Proven pure tiny leaves & retail no-ops (0 NZCV/x30/x8..x18 post-BL readers)
-            out.setdefault(0x010019c0, ('noop_ret', 'main_010019c0'))
-            out.setdefault(0x02fb7d70, ('noop_ret', 'main_02fb7d70'))
-            out.setdefault(0x02fb7de0, ('noop_ret', 'main_02fb7de0'))
-            out.setdefault(0x02fb7f00, ('noop_ret', 'main_02fb7f00'))
-            out.setdefault(0x02fb7f90, ('noop_ret', 'main_02fb7f90'))
-            out.setdefault(0x02fb8010, ('noop_ret', 'main_02fb8010'))
-            out.setdefault(0x02fb8090, ('noop_ret', 'main_02fb8090'))
-            # Wave 21 verified pure no-op leaves & u32_eq5 (0 NZCV/x30/x8..x18 post-BL readers)
-            out.setdefault(0x01619530, ('noop_ret', 'main_01619530'))
-            out.setdefault(0x02650550, ('noop_ret', 'main_02650550'))
-            out.setdefault(0x01040040, ('noop_ret', 'main_01040040'))
-            out.setdefault(0x028fa090, ('noop_ret', 'main_028fa090'))  # nn::gfx::detail::BufferImpl<Nvn>::Unmap (pure ret)
-            # Wave Q5 verified 1-insn pure no-op leaves (0x02c78c20=ret; 0x018d9090=b 0x01198290 -> ret)
-            out.setdefault(0x02c78c20, ('noop_ret', 'main_02c78c20'))
-            out.setdefault(0x018d9090, ('noop_ret', 'main_018d9090'))
-            out.setdefault(0x0102cfd0, ('add_x0_24', 'main_0102cfd0'))
-            out.setdefault(0x01037a50, ('add_x0_24', 'main_01037a50'))
-            out.setdefault(0x01050110, ('add_x0_24', 'main_01050110'))
-            out.setdefault(0x01050d90, ('add_x0_24', 'main_01050d90'))
-            out.setdefault(0x01da4020, ('u8_lt8', 'main_01da4020'))
-            out.setdefault(0x010b6270, ('u16_ne_glob_42d2598', 'main_010b6270'))
-            out.setdefault(0x01186a30, ('u32_eq5', 'main_01186a30'))
-            out.setdefault(0x02990780, ('safe_str_term', 'main_02990780'))
-            # Wave 24 verified Havok TLS lookup (1,066 BL sites, 0 post-BL readers of x1..x18/x30/NZCV)
-            out.setdefault(0x02f86e40, ('hk_tls_get', 'main_02f86e40'))
-            # Direct acnh_rt.rpl leaf math exports (cold main_p0..8 only; hot_0 uses DIRECT_MATH_F1!)
-            out.setdefault(0x0320e570, ('fast_math', 'sqrtf'))
-            out.setdefault(0x0320e580, ('fast_math', 'sinf'))
-            out.setdefault(0x0320e590, ('fast_math', 'cosf'))
-            out.setdefault(0x0320e8a0, ('fast_math', 'acosf'))
-            # Direct acnh_rt.rpl sead::CriticalSection lock/unlock exports (4,025+ cold sites!)
-            out.setdefault(0x029a25a0, ('sead_cs', 'lock'))
-            out.setdefault(0x029a25c0, ('sead_cs', 'unlock'))
+        for va, spec in INLINE_BYPASS_VAS.get(self.name, {}).items():
+            out.setdefault(va, spec)
         return out
 
     def _build_sdk_fontll_plt_direct(self):
-        """Resolve SDK-internal Monotype nn::fontll PLT stubs directly to their SDK definitions.
-        None of 0x052f9000..0x05340000 are intercepted by runtime HLE, so bypassing .plt eliminates
-        thousands of rt_br -> rt_dispatch hops per dialogue frame."""
-        if self.name != 'sdk':
+        """Optionally resolve SDK-internal PLT stubs in SDK_FONTLL_RANGE (disabled unless set via --profile)."""
+        if self.name != 'sdk' or not SDK_FONTLL_RANGE:
             return {}
+        lo_r, hi_r = SDK_FONTLL_RANGE
         sym_def = {}
         for name, _info, shndx, value, _size in self.nso.syms:
             if shndx and name:
                 addr = self.base + value
-                if 0x052f9000 <= addr < 0x05340000 and addr not in NO_DIRECT_CALL:
+                if lo_r <= addr < hi_r and addr not in NO_DIRECT_CALL:
                     sym_def[name] = addr
         out = {}
         for pc, (sym, _got) in self.plt_info.items():
@@ -1397,6 +516,11 @@ class Module:
     def word(self, a):
         return self.words[(a - self.lo) // 4]
 
+    def clear_caches(self):
+        self.cache.clear()
+        self.inline_cache.clear()
+        self.turbo_cache.clear()
+
     def lift(self, a, inline_mode=False, turbo_mem=False):
         if turbo_mem:
             cache = self.turbo_cache
@@ -1412,9 +536,12 @@ class Module:
             try:
                 ins = lifter.lift(self.word(a), a)
             except Unsupported as e:
-                if not inline_mode and not turbo_mem:
+                if not inline_mode and not turbo_mem and a not in self._unsupported_pcs:
+                    self._unsupported_pcs.add(a)
                     self.stats['unsupported'] += 1
                 ins = Insn('trap', f'rt_udf(c, {hx(a)}); /* {e} */')
+            if len(cache) >= 50_000:
+                cache.clear()
             cache[a] = ins
         return ins
 
@@ -1445,10 +572,309 @@ class Module:
         return self.mu
 
     def jump_table(self, br_pc, entry, end):
-        r = self._jump_table_fallthrough(br_pc, entry, end)
+        r = self._jump_table_static(br_pc, entry, end)
+        if r is None:
+            r = self._jump_table_fallthrough(br_pc, entry, end)
         if r is None:
             r = self._jump_table_taken(br_pc, entry, end)
         return r
+
+    def _jump_table_static(self, br_pc, entry, end):
+        """Pure static Clang AArch64 jump-table resolver (ADR + LDRB/H/W/SB/SH/SW + ADD LSL/ext + BR).
+        Rescues jump tables where unrelated MADD/LDR between CMP and BR crash Unicorn emulation."""
+        rn = bits(self.word(br_pc), 5, 5)
+        if rn == 31:
+            return None
+
+        # Step 1: Scan backward <= 16 insns from br_pc for ADD Xrn, Xbase, Xoff/Woff, LSL/ext #add_sh
+        add_pc = None
+        add_sh = 0
+        r_a = r_b = None
+        ext_signed = None
+        ext_bits = None
+        a = br_pc - 4
+        while a >= entry and br_pc - a <= 16 * 4:
+            w = self.word(a)
+            ins = self.lift(a)
+            if ins.kind != 'op':
+                return None
+            if (w & 0xFF200000) == 0x8B000000 and bits(w, 22, 2) == 0 and (w & 31) == rn:
+                add_pc = a
+                add_sh = bits(w, 10, 6)
+                r_a, r_b = bits(w, 5, 5), bits(w, 16, 5)
+                break
+            if (w & 0xFFE00000) == 0x8B200000 and (w & 31) == rn:
+                opt = bits(w, 13, 3)
+                add_pc = a
+                add_sh = bits(w, 10, 3)
+                r_a, r_b = bits(w, 5, 5), bits(w, 16, 5)
+                ext_signed = opt in (4, 5, 6, 7)
+                ext_bits = {0: 8, 1: 16, 2: 32, 3: 64, 4: 8, 5: 16, 6: 32, 7: 64}[opt]
+                break
+            # Stop if something else writes rn
+            _, w_tmp = self._gpr_rw_from_code(ins.code)
+            if rn in w_tmp:
+                return None
+            a -= 4
+        if add_pc is None or r_a == 31 or r_b == 31:
+            return None
+
+        # Step 2: Scan backward <= 24 insns from add_pc for ADR Xbase and reg-offset LDR Woff, [Xtbl, Xidx]
+        # When add_sh > 0 or ext_signed is not None, r_b MUST be Xoff and r_a MUST be Xbase; else either order.
+        base_cands = {r_a} if (add_sh > 0 or ext_signed is not None) else {r_a, r_b}
+        off_cands = {r_b} if (add_sh > 0 or ext_signed is not None) else {r_a, r_b}
+        adr_val = None
+        xbase = None
+        ldr_pc = None
+        xtbl = xidx = elem_sz = None
+        ldr_signed = False
+        a = add_pc - 4
+        while a >= entry and add_pc - a <= 24 * 4:
+            w = self.word(a)
+            ins = self.lift(a)
+            if ins.kind != 'op':
+                break
+            # ADR Xd, imm
+            if adr_val is None and (w & 0x9F000000) == 0x10000000 and (w & 31) in base_cands:
+                d_adr = w & 31
+                imm = sext((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
+                adr_val = (a + imm) & 0xFFFFFFFFFFFFFFFF
+                xbase = d_adr
+                off_cands = {r_b if d_adr == r_a else r_a}
+            # Register-offset LDR{B|H|W|SB|SH|SW} Wt, [Xn, Xm/Wm, ...]
+            elif ldr_pc is None and (w & 0x3B200C00) == 0x38200800 and (w & 31) in off_cands:
+                size = bits(w, 30, 2)
+                opc = bits(w, 22, 2)
+                if opc in (1, 2, 3) and size < 3 and not (size == 2 and opc == 3):
+                    d_ldr = w & 31
+                    ldr_pc = a
+                    elem_sz = 1 << size
+                    ldr_signed = opc in (2, 3)
+                    xtbl = bits(w, 5, 5)
+                    xidx = bits(w, 16, 5)
+                    base_cands = {r_a if d_ldr == r_b else r_b}
+            else:
+                _, w_tmp = self._gpr_rw_from_code(ins.code)
+                if adr_val is None:
+                    base_cands -= w_tmp
+                if ldr_pc is None:
+                    off_cands -= w_tmp
+            if adr_val is not None and ldr_pc is not None:
+                break
+            a -= 4
+        if adr_val is None or ldr_pc is None or xtbl == 31 or xidx == 31:
+            return None
+
+        # Step 3: Resolve candidate tbl_va addresses for Xtbl
+        tbl_cands = []
+        # 3a. Backward linear scan from ldr_pc - 4 to entry
+        cur_reg = xtbl
+        acc_off = 0
+        a = ldr_pc - 4
+        while a >= entry:
+            w = self.word(a)
+            ins = self.lift(a)
+            if ins.kind == 'op':
+                if (w & 0x9F000000) == 0x10000000 and (w & 31) == cur_reg:  # ADR
+                    imm = sext((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
+                    tbl_cands.append((a + imm + acc_off) & 0xFFFFFFFFFFFFFFFF)
+                    break
+                if (w & 0x9F000000) == 0x90000000 and (w & 31) == cur_reg:  # ADRP
+                    imm = sext((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
+                    page = ((a & ~0xFFF) + (imm << 12)) & 0xFFFFFFFFFFFFFFFF
+                    tbl_cands.append((page + acc_off) & 0xFFFFFFFFFFFFFFFF)
+                    break
+                if (w & 0xFF800000) == 0x91000000 and (w & 31) == cur_reg:  # ADD Xd, Xn, #imm12
+                    rn_add = bits(w, 5, 5)
+                    if rn_add == 31:
+                        break
+                    off = bits(w, 10, 12) << (12 if bits(w, 22, 1) else 0)
+                    acc_off += off
+                    cur_reg = rn_add
+                    a -= 4
+                    continue
+                if (w & 0xFFE0FFE0) == 0xAA0003E0 and (w & 31) == cur_reg and bits(w, 16, 5) < 31:  # MOV
+                    cur_reg = bits(w, 16, 5)
+                    a -= 4
+                    continue
+                _, w_tmp = self._gpr_rw_from_code(ins.code)
+                if cur_reg in w_tmp:
+                    break
+            elif ins.kind in ('bl', 'blr') and cur_reg < 19:
+                break
+            a -= 4
+
+        # 3b. Fallback: scan [entry, ldr_pc) for ADRP+ADD into xtbl landing inside .rodata
+        ro_lo = self.base + self.nso.rodata[0]
+        ro_hi = ro_lo + self.nso.rodata[1]
+        if not tbl_cands or not (ro_lo <= tbl_cands[0] < ro_hi):
+            adrp_map = {}
+            ro_hits = []
+            for a2 in range(entry, ldr_pc, 4):
+                w2 = self.word(a2)
+                if (w2 & 0x9F000000) == 0x90000000:
+                    d2 = w2 & 31
+                    imm = sext((bits(w2, 5, 19) << 2) | bits(w2, 29, 2), 21)
+                    page = ((a2 & ~0xFFF) + (imm << 12)) & 0xFFFFFFFFFFFFFFFF
+                    adrp_map[d2] = page
+                    if d2 == xtbl and ro_lo <= page < ro_hi:
+                        ro_hits.append(page)
+                elif (w2 & 0xFF800000) == 0x91000000:
+                    d2, s2 = w2 & 31, bits(w2, 5, 5)
+                    if s2 in adrp_map:
+                        off = bits(w2, 10, 12) << (12 if bits(w2, 22, 1) else 0)
+                        va = (adrp_map[s2] + off) & 0xFFFFFFFFFFFFFFFF
+                        if d2 == xtbl and ro_lo <= va < ro_hi:
+                            ro_hits.append(va)
+                    adrp_map.pop(d2, None)
+                elif (w2 & 0x9F000000) == 0x10000000 and (w2 & 31) == xtbl:
+                    imm = sext((bits(w2, 5, 19) << 2) | bits(w2, 29, 2), 21)
+                    va = (a2 + imm) & 0xFFFFFFFFFFFFFFFF
+                    if ro_lo <= va < ro_hi:
+                        ro_hits.append(va)
+                else:
+                    ins2 = self.lift(a2)
+                    if ins2.kind in ('bl', 'blr'):
+                        for rr in list(adrp_map):
+                            if rr < 19:
+                                adrp_map.pop(rr, None)
+                    elif ins2.kind == 'op':
+                        _, w_tmp = self._gpr_rw_from_code(ins2.code)
+                        for rr in w_tmp:
+                            adrp_map.pop(rr, None)
+            for va in reversed(ro_hits):
+                if va not in tbl_cands:
+                    tbl_cands.append(va)
+        if not tbl_cands:
+            return None
+
+        # Step 4: Resolve entry count scanning backward <= 48 insns from ldr_pc
+        count_cands = []
+        idx_al = {xidx}
+        a = ldr_pc - 4
+        while a >= entry and ldr_pc - a <= 48 * 4:
+            w = self.word(a)
+            ins = self.lift(a)
+            if ins.kind == 'op':
+                rd_a = w & 31
+                if rd_a in idx_al:
+                    # AND Wd/Xd, Wn, #imm (bitmask-bounded index, e.g. f_1704d7c!)
+                    if (w & 0x7F800000) == 0x12000000:
+                        sf_m, N_m = bits(w, 31, 1), bits(w, 22, 1)
+                        if sf_m or not N_m:
+                            try:
+                                mask, _ = decode_bit_masks(N_m, bits(w, 10, 6), bits(w, 16, 6), 64 if sf_m else 32, True)
+                                if 0 < mask < 256 and ((mask + 1) & mask) == 0:
+                                    count_cands.append(mask + 1)
+                            except Unsupported:
+                                pass
+                        src_m = bits(w, 5, 5)
+                        if src_m < 31:
+                            idx_al.add(src_m)
+                    # UBFM (UBFX #lsb, #width)
+                    elif (w & 0x7F800000) == 0x53000000:
+                        immr_u, imms_u = bits(w, 16, 6), bits(w, 10, 6)
+                        if imms_u >= immr_u:
+                            width = imms_u - immr_u + 1
+                            if 1 <= width <= 8:
+                                count_cands.append(1 << width)
+                        src_m = bits(w, 5, 5)
+                        if src_m < 31:
+                            idx_al.add(src_m)
+                    # SBFM (SXTW/etc.)
+                    elif (w & 0x7F800000) == 0x13000000:
+                        src_m = bits(w, 5, 5)
+                        if src_m < 31:
+                            idx_al.add(src_m)
+                    # MOV Wd/Xd, Wm/Xm
+                    elif (w & 0x7FE0FFE0) == 0x2A0003E0:
+                        src_m = bits(w, 16, 5)
+                        if src_m < 31:
+                            idx_al.add(src_m)
+                    # ADD/SUB Wd/Xd, Wn, #imm (keep tracking alias if overwritten? no, stop on unrelated write)
+                    else:
+                        idx_al.discard(rd_a)
+            elif (w & 0xFF000010) == 0x54000000 and bits(w, 0, 4) in (8, 2):  # B.HI / B.CS guard
+                g_cond = bits(w, 0, 4)
+                c_pc = a - 4
+                while c_pc >= entry and a - c_pc <= 12 * 4:
+                    cw = self.word(c_pc)
+                    if (cw & 0x7F80001F) == 0x7100001F and bits(cw, 22, 1) == 0:
+                        cmp_r = bits(cw, 5, 5)
+                        lim = bits(cw, 10, 12)
+                        cnt = lim + 1 if g_cond == 8 else lim
+                        if 0 < cnt <= 4096 and (
+                            cmp_r in idx_al
+                            or cmp_r in self._index_regs(c_pc, ldr_pc, xidx)
+                            or (ldr_pc - a <= 6 * 4 and a - c_pc <= 4 * 4)
+                        ):
+                            count_cands.append(cnt)
+                        break
+                    if self.lift(c_pc).kind != 'op':
+                        break
+                    c_pc -= 4
+                if count_cands:
+                    break
+            elif ins.kind in ('b', 'bl', 'blr', 'br', 'ret', 'trap'):
+                break
+            a -= 4
+
+        # 4b. Check taken B.LS / B.CC guard targeting start of this jump-table block
+        if not count_cands:
+            blk_s = ldr_pc
+            while blk_s - 4 >= entry and ldr_pc - (blk_s - 4) <= 12 * 4 and self.lift(blk_s - 4).kind == 'op':
+                blk_s -= 4
+            for g in range(entry, end, 4):
+                gw = self.word(g)
+                if (gw & 0xFF000010) != 0x54000000 or bits(gw, 0, 4) not in (9, 3):
+                    continue
+                gt = g + sext(bits(gw, 5, 19), 19) * 4
+                if not (blk_s <= gt <= ldr_pc):
+                    continue
+                c_pc = g - 4
+                while c_pc >= entry and g - c_pc <= 8 * 4:
+                    cw = self.word(c_pc)
+                    if (cw & 0x7F80001F) == 0x7100001F and bits(cw, 22, 1) == 0:
+                        lim = bits(cw, 10, 12)
+                        cnt = lim + 1 if bits(gw, 0, 4) == 9 else lim
+                        if 0 < cnt <= 4096:
+                            count_cands.append(cnt)
+                        break
+                    if self.lift(c_pc).kind != 'op':
+                        break
+                    c_pc -= 4
+
+        if not count_cands:
+            return None
+
+        # Step 5: Read & validate every jump-table entry from self.nso.image
+        img = self.nso.image
+        img_len = len(img)
+        use_signed = ext_signed if ext_signed is not None else ldr_signed
+        fmt = {
+            (1, False): '<B', (1, True): '<b',
+            (2, False): '<H', (2, True): '<h',
+            (4, False): '<I', (4, True): '<i',
+        }[(elem_sz, use_signed)]
+        for tbl_va in tbl_cands:
+            for cnt in count_cands:
+                off0 = tbl_va - self.base
+                if off0 < 0 or off0 + cnt * elem_sz > img_len:
+                    continue
+                targets = []
+                valid = True
+                for i in range(cnt):
+                    val = struct.unpack_from(fmt, img, off0 + i * elem_sz)[0]
+                    if ext_bits is not None and ext_bits < elem_sz * 8:
+                        val = sext(val & ((1 << ext_bits) - 1), ext_bits) if use_signed else (val & ((1 << ext_bits) - 1))
+                    t = (adr_val + (val << add_sh)) & 0xFFFFFFFFFFFFFFFF
+                    if not (entry <= t < end) or (t & 3) != 0:
+                        valid = False
+                        break
+                    targets.append(t)
+                if valid and targets:
+                    return sorted(set(targets))
+        return None
 
     def _index_regs(self, start, at, idx):
         def copy_src(w):
@@ -1659,7 +1085,8 @@ class Module:
         return labels, ext, tables
 
     def emit_function(self, entry, end, labels, tables, hle, part_funcs=None, inline_mode=False,
-                      allow_f32_fast=True, rtcache_targets=None, hot0_blr_mode=None):
+                      allow_f32_fast=True, rtcache_targets=None, hot0_blr_mode=None,
+                      rtcache_got_targets=None):
         """Emit C source for one function. If part_funcs is set, targets outside part_funcs use rt_dispatch."""
         if entry in hle:
             self._refs = set()
@@ -1669,7 +1096,7 @@ class Module:
                 '}',
             ]
         # Wave H Eng 7: Emit direct 3-load inline body for hot PLT stubs (e.g. f_320e5c0 GetTlsValue)
-        # so runtime callers via t*_call(c, 0x0320e5c0, ...) bypass GOT + rt_br + 2nd dispatch hop!
+        # so runtime callers via t*_call(c, 0x<plt_stub>, ...) bypass GOT + rt_br + 2nd dispatch hop!
         cb_ent = self.cold_bypass.get(entry) if entry in self.plt_info else None
         if cb_ent is not None:
             ck_e, _ = cb_ent
@@ -1750,7 +1177,7 @@ class Module:
                     return '{ c->x[0] = (uint64_t)(LD8((uint32_t)c->x[0]) < 8u); return; }'
                 if ck == 'u16_ne_glob_42d2598':
                     self.stats['cold_u16_ne_glob_42d2598'] += 1
-                    return '{ c->x[0] = (uint64_t)(LD16((uint32_t)c->x[0]) != LD16((uint32_t)LD64(0x42d2598u))); return; }'
+                    return '{ c->x[0] = (uint64_t)(LD16((uint32_t)c->x[0]) != LD16(LD32(0x42d2598u))); return; }'
                 if ck == 'u32_eq5':
                     self.stats['cold_u32_eq5'] += 1
                     return '{ c->x[0] = (uint64_t)(LD32((uint32_t)c->x[0]) == 5u); return; }'
@@ -1792,7 +1219,7 @@ class Module:
         if not has_setjmp and (len(labels) > 280 or nins > split_lim):
             out = self._emit_split_function(entry, end, labels, tables, all_labels, direct_ok, ext_jump, refs,
                                             inline_mode=inline_mode, rtcache_targets=rtcache_targets,
-                                            hot0_blr_mode=hot0_blr_mode)
+                                            hot0_blr_mode=hot0_blr_mode, rtcache_got_targets=rtcache_got_targets)
             self._refs = refs
             return out
 
@@ -1804,7 +1231,8 @@ class Module:
         if inline_mode:
             out = self._emit_hot_turbo_function(entry, end, labels, tables, all_labels, direct_ok,
                                                 jump, ext_jump, refs, allow_f32_fast=allow_f32_fast,
-                                                rtcache_targets=rtcache_targets, hot0_blr_mode=hot0_blr_mode)
+                                                rtcache_targets=rtcache_targets, hot0_blr_mode=hot0_blr_mode,
+                                                rtcache_got_targets=rtcache_got_targets)
             self._refs = refs
             return out
 
@@ -1920,6 +1348,15 @@ class Module:
                 check_reads(sub)
 
     @staticmethod
+    def _rewrite_unpromoted_lo32(code):
+        """Replace `(uint32_t)c->x[r]` -> `c->x32[r].lo` and `(uint32_t)c->sp` -> `c->sp32.lo`."""
+        if '(uint32_t)c->x[' in code:
+            code = _RE_CAST32_X.sub(r'c->x32[\1].lo', code)
+        if '(uint32_t)c->sp' in code:
+            code = _RE_CAST32_SP.sub('c->sp32.lo', code)
+        return code
+
+    @staticmethod
     def _rewrite_gprs(code, promoted, narrow_u32=(), sp_narrow=False):
         """Replace c->x[r] -> _w{r}/_x{r} and c->sp -> _sp32/_sp for all promoted GPRs."""
         if not promoted:
@@ -1946,33 +1383,84 @@ class Module:
                                 if rn in narrow_u32:
                                     code = f'_w{rd} = _w{rn} + 0x{imm_v:x}u;' if imm_v else f'_w{rd} = _w{rn};'
                 else:
-                    m_mov = _RE_MOV64_REG.match(s_strip)
-                    if m_mov:
-                        rd, rn = int(m_mov.group(1)), int(m_mov.group(2))
+                    m_sub = _RE_SUB64_IMM.match(s_strip)
+                    if m_sub:
+                        rd = int(m_sub.group(1))
                         if rd in narrow_u32:
-                            if rn in narrow_u32:
-                                code = f'_w{rd} = _w{rn};'
-                            else:
-                                code = f'_w{rd} = (uint32_t)c->x[{rn}];'
+                            imm_v = int(m_sub.group(4), 16)
+                            if imm_v < 0x100000000:
+                                if m_sub.group(2) == 'c->sp':
+                                    if sp_narrow:
+                                        code = f'_w{rd} = _sp32 - 0x{imm_v:x}u;' if imm_v else f'_w{rd} = _sp32;'
+                                else:
+                                    rn = int(m_sub.group(3))
+                                    if rn in narrow_u32:
+                                        code = f'_w{rd} = _w{rn} - 0x{imm_v:x}u;' if imm_v else f'_w{rd} = _w{rn};'
                     else:
-                        m_addr = _RE_ADD64_REG.match(s_strip)
-                        if m_addr:
-                            rd, rn, rm = int(m_addr.group(1)), int(m_addr.group(2)), int(m_addr.group(3))
-                            if rd in narrow_u32 and rn in narrow_u32 and rm in narrow_u32:
-                                code = f'_w{rd} = _w{rn} + _w{rm};'
+                        m_mov = _RE_MOV64_REG.match(s_strip)
+                        if m_mov:
+                            rd, rn = int(m_mov.group(1)), int(m_mov.group(2))
+                            if rd in narrow_u32:
+                                if rn in narrow_u32:
+                                    code = f'_w{rd} = _w{rn};'
+                                else:
+                                    code = f'_w{rd} = (uint32_t)c->x[{rn}];'
                         else:
-                            m_lit = _RE_LIT64_ASG.match(s_strip)
-                            if m_lit:
-                                rd = int(m_lit.group(1))
-                                val = int(m_lit.group(2), 16)
-                                if rd in narrow_u32 and val < 0x100000000:
-                                    code = f'_w{rd} = 0x{val:x}u;'
+                            m_addr = _RE_ADD64_REG.match(s_strip)
+                            if m_addr:
+                                rd, rn, rm = int(m_addr.group(1)), int(m_addr.group(2)), int(m_addr.group(3))
+                                if rd in narrow_u32 and rn in narrow_u32 and rm in narrow_u32:
+                                    code = f'_w{rd} = _w{rn} + _w{rm};'
                             else:
-                                m_lda = _RE_TURBO_LDA.match(s_strip)
-                                if m_lda:
-                                    rd = int(m_lda.group(1))
-                                    if rd in narrow_u32:
-                                        code = f'_w{rd} = (uint32_t)turbo_lda{m_lda.group(2)}_m(mem, {m_lda.group(3)});'
+                                m_lit = _RE_LIT64_ASG.match(s_strip)
+                                if m_lit:
+                                    rd = int(m_lit.group(1))
+                                    val = int(m_lit.group(2), 16)
+                                    if rd in narrow_u32 and val < 0x100000000:
+                                        code = f'_w{rd} = 0x{val:x}u;'
+                                else:
+                                    m_lda = _RE_TURBO_LDA.match(s_strip)
+                                    if m_lda:
+                                        rd = int(m_lda.group(1))
+                                        if rd in narrow_u32:
+                                            code = f'_w{rd} = (uint32_t)turbo_lda{m_lda.group(2)}_m(mem, {m_lda.group(3)});'
+        # Generalized 32-bit WB load/store base narrowing for ANY narrowed GPR or sp_narrow
+        if 'uint64_t b_ = ' in code:
+            def _is_nb(tok, r_grp):
+                if tok == 'c->sp':
+                    return sp_narrow
+                return int(r_grp) in narrow_u32
+            def _nb_var(tok, r_grp):
+                return '_sp32' if tok == 'c->sp' else f'_w{r_grp}'
+            m_pw = _RE_GPR_PAIR_WB.search(code)
+            if m_pw and _is_nb(m_pw.group(1), m_pw.group(2)):
+                bv = _nb_var(m_pw.group(1), m_pw.group(2))
+                off32 = int(m_pw.group(3), 16) & 0xFFFFFFFF
+                code = _RE_GPR_PAIR_WB.sub(
+                    f'uint32_t b_ = {bv}; uint32_t nb_ = b_ + 0x{off32:x}u; uint32_t ea_ = {m_pw.group(4)};',
+                    code, count=1,
+                )
+                code = code.replace(f'{m_pw.group(1)} = nb_;', f'{bv} = nb_;')
+            else:
+                m_sp = _RE_GPR_SINGLE_PRE.search(code)
+                if m_sp and _is_nb(m_sp.group(1), m_sp.group(2)):
+                    bv = _nb_var(m_sp.group(1), m_sp.group(2))
+                    off32 = int(m_sp.group(3), 16) & 0xFFFFFFFF
+                    code = _RE_GPR_SINGLE_PRE.sub(
+                        f'uint32_t b_ = {bv}; uint32_t ea_ = b_ + 0x{off32:x}u;',
+                        code, count=1,
+                    )
+                    code = code.replace(f'{m_sp.group(1)} = ea_;', f'{bv} = ea_;')
+                else:
+                    m_spo = _RE_GPR_SINGLE_POST.search(code)
+                    if m_spo and _is_nb(m_spo.group(1), m_spo.group(2)):
+                        bv = _nb_var(m_spo.group(1), m_spo.group(2))
+                        code = _RE_GPR_SINGLE_POST.sub(f'uint32_t b_ = {bv}; uint32_t ea_ = b_;', code, count=1)
+                        code = _RE_GPR_POST_WB.sub(
+                            lambda m: f'{bv} = b_ + 0x{int(m.group(3), 16) & 0xFFFFFFFF:x}u;'
+                                      if m.group(1) == m_spo.group(1) else m.group(0),
+                            code, count=1,
+                        )
         if 'sp' in promoted and 'c->sp' in code:
             if sp_narrow:
                 m_self = _RE_SP_ADD_SELF.match(code.strip())
@@ -1980,24 +1468,6 @@ class Module:
                     imm32 = int(m_self.group(2), 16) & 0xFFFFFFFF
                     code = f'_sp32 = _sp32 {m_self.group(1)} 0x{imm32:x}u;'
                 else:
-                    if 'uint64_t b_ = c->sp; uint64_t nb_' in code:
-                        code = _RE_SP_PAIR_WB.sub(
-                            lambda m: f'uint32_t b_ = _sp32; uint32_t nb_ = b_ + 0x{int(m.group(1), 16) & 0xFFFFFFFF:x}u; uint32_t ea_ = {m.group(2)};',
-                            code,
-                        )
-                        code = code.replace('c->sp = nb_;', '_sp32 = nb_;')
-                    elif 'uint64_t b_ = c->sp; uint64_t ea_ = b_ + 0x' in code:
-                        code = _RE_SP_SINGLE_PRE.sub(
-                            lambda m: f'uint32_t b_ = _sp32; uint32_t ea_ = b_ + 0x{int(m.group(1), 16) & 0xFFFFFFFF:x}u;',
-                            code,
-                        )
-                        code = code.replace('c->sp = ea_;', '_sp32 = ea_;')
-                    elif 'uint64_t b_ = c->sp; uint64_t ea_ = b_;' in code:
-                        code = _RE_SP_SINGLE_POST.sub('uint32_t b_ = _sp32; uint32_t ea_ = b_;', code)
-                        code = _RE_SP_POST_WB.sub(
-                            lambda m: f'_sp32 = b_ + 0x{int(m.group(1), 16) & 0xFFFFFFFF:x}u;',
-                            code,
-                        )
                     if '(uint64_t)(c->sp ' in code:
                         code = _RE_SP_ADD_EXPR.sub(
                             lambda m: f'(uint64_t)(uint32_t)(_sp32 {m.group(1)} 0x{int(m.group(2), 16) & 0xFFFFFFFF:x}u)',
@@ -2257,6 +1727,47 @@ class Module:
                 }
         return None
 
+    @staticmethod
+    def _decode_ccmp(w):
+        """Decode CCMP/CCMN (register or immediate) for CMP + CCMP + consumer chain fusion."""
+        if (w & 0x3FE00410) != 0x3A400000:
+            return None
+        cond = bits(w, 12, 4)
+        if cond >= 14:
+            return None
+        sf, op, is_imm = bits(w, 31, 1), bits(w, 30, 1), bits(w, 11, 1)
+        rn, nzcv = bits(w, 5, 5), bits(w, 0, 4)
+        a = ('0ull' if rn == 31 else f'c->x[{rn}]') if sf else ('0u' if rn == 31 else f'(uint32_t)c->x[{rn}]')
+        if is_imm:
+            imm5 = bits(w, 16, 5)
+            b = hx(imm5) if sf else f'0x{imm5:x}u'
+        else:
+            rm = bits(w, 16, 5)
+            b = ('0ull' if rm == 31 else f'c->x[{rm}]') if sf else ('0u' if rm == 31 else f'(uint32_t)c->x[{rm}]')
+        return {
+            'kind': 'subs' if op else 'adds',
+            'sf': sf, 'rd': 31, 'a': a, 'b': b,
+            'cond': cond, 'nzcv': nzcv,
+        }
+
+    @staticmethod
+    def _eval_nzcv_cond(cond, nzcv4):
+        """Evaluate AArch64 condition `cond` (0..13) on a 4-bit immediate NZCV (bit3=N,2=Z,1=C,0=V)."""
+        N = (nzcv4 >> 3) & 1
+        Z = (nzcv4 >> 2) & 1
+        C = (nzcv4 >> 1) & 1
+        V = nzcv4 & 1
+        base = {
+            0: Z == 1,
+            2: C == 1,
+            4: N == 1,
+            6: V == 1,
+            8: C == 1 and Z == 0,
+            10: N == V,
+            12: Z == 0 and N == V,
+        }[cond & 14]
+        return (not base) if (cond & 1) else base
+
     def _nzcv_rw(self, w, kind, target=None):
         """Return (reads_nzcv, writes_nzcv) for exact backward NZCV liveness."""
         if kind == 'ret':
@@ -2448,11 +1959,22 @@ class Module:
             d, n = bits(w, 0, 5), bits(w, 5, 5)
             return {'op': 'v_mov128', 'd': d, 'n': n}
 
-        # 2b. AdvSIMD scalar indexed FP (FMUL/FMLA/FMLS Sd, Sn, Vm.S[idx], u==0), DUP Sd, Vn.S[idx], & scalar SCVTF/UCVTF Sd, Sn
+        # 2a. MOVI Dd/Vd, #0 (128-bit zeroing — hot_v_setf32(c, d, 0.0f) zeroes all 128 bits!)
+        if (w & 0xFFFFFFE0) in (0x2F00E400, 0x0F000400, 0x4F000400, 0x6F00E400,
+                                0x0F00E400, 0x4F00E400, 0x0F008400, 0x4F008400):
+            d = bits(w, 0, 5)
+            return {'op': 'f32_imm', 'd': d, 'val': 0, 's_read': (), 's_write': (d,)}
+
+        # 2b. AdvSIMD scalar indexed FP (FMUL/FMLA/FMLS Sd, Sn, Vm.S[idx], u==0), DUP Sd, Vn.S[idx],
+        #     scalar SCVTF/UCVTF Sd, Sn, & scalar FCVTZS/FCVTZU Sd, Sn (rm==3)
         if (w & 0xDFFFFC00) == 0x5E21D800:
             d, n = bits(w, 0, 5), bits(w, 5, 5)
             return {'op': 'f32_scalar_fromint', 'uns': bits(w, 29, 1), 'd': d, 'n': n,
                     's_read': (), 's_write': (d,), 'v_read': (n,)}
+        if (w & 0xDFFFFC00) == 0x5EA1B800:
+            d, n = bits(w, 0, 5), bits(w, 5, 5)
+            return {'op': 'f32_scalar_toint', 'uns': bits(w, 29, 1), 'd': d, 'n': n,
+                    's_read': (n,), 's_write': (), 'v_write': (d,)}
         if (op0 & 0b0111) == 0b0111:
             op0_hi, op1, op2, op3 = bits(w, 28, 4), bits(w, 23, 2), bits(w, 19, 4), bits(w, 10, 9)
             if (op0_hi & 0b1101) == 0b0101:  # AdvSIMD scalar
@@ -2473,19 +1995,45 @@ class Module:
                         sr = (n,) if opc == 9 else (d, n)
                         return {'op': 'f32_scalar_idx', 'opc': opc, 'd': d, 'n': n, 'm': m, 'idx': idx,
                                 's_read': sr, 's_write': (d,), 'v_read': (m,)}
+            elif (op0_hi & 0b1011) == 0 and not (op1 & 2) and not (op2 & 4) and (op3 & 0b000100011) == 0:  # TBL / TBX
+                d, n, m, ln, op_t = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5), bits(w, 13, 2), bits(w, 12, 1)
+                vr = tuple(((n + k) & 31) for k in range(ln + 1)) + (m,) + ((d,) if op_t else ())
+                return {'op': 'canon_v_rw', 'v_read': vr, 'v_write': (d,)}
+            elif (op0_hi & 0b1011) == 0 and not (op1 & 2) and not (op2 & 4) and (op3 & 0b000100011) == 2:  # PERMUTE
+                d, n, m = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5)
+                return {'op': 'canon_v_rw', 'v_read': (n, m), 'v_write': (d,)}
+            elif (op0_hi & 0b1011) == 0b0010 and not (op1 & 2) and not (op2 & 4) and (op3 & 0b000100001) == 0:  # EXT
+                d, n, m = bits(w, 0, 5), bits(w, 5, 5), bits(w, 16, 5)
+                return {'op': 'canon_v_rw', 'v_read': (n, m), 'v_write': (d,)}
             elif (op0_hi & 0b1001) == 0:  # AdvSIMD vector (exact v_read/v_write so unrelated _s regs aren't flushed!)
                 d, n = bits(w, 0, 5), bits(w, 5, 5)
-                if op1 == 0 and not (op2 & 0b1100) and (op3 & 0b000100001) == 1:  # copy (INS/DUP elem)
+                if op1 == 0 and not (op2 & 0b1100) and (op3 & 0b000100001) == 1:  # copy (INS/DUP/UMOV/SMOV)
                     op_b, imm4 = bits(w, 29, 1), bits(w, 11, 4)
                     if op_b:
                         return {'op': 'canon_v_rw', 'v_read': (d, n), 'v_write': (d,)}
-                    if imm4 == 0:
+                    if imm4 == 0:  # DUP elem
                         return {'op': 'canon_v_rw', 'v_read': (n,), 'v_write': (d,)}
+                    if imm4 == 1:  # DUP gen
+                        return {'op': 'canon_v_w', 'v_read': (), 'v_write': (d,)}
+                    if imm4 == 3:  # INS gen
+                        return {'op': 'canon_v_rw', 'v_read': (d,), 'v_write': (d,)}
+                    if imm4 in (5, 7):  # SMOV / UMOV
+                        return {'op': 'canon_v_r', 'v_read': (n,), 'v_write': ()}
                 if op1 == 2 and op2 == 0 and (op3 & 1):  # modimm (MOVI/MVNI/ORRI/BICI)
                     c4 = bits(w, 12, 4)
                     if c4 < 12 and (c4 & 1):
                         return {'op': 'canon_v_rw', 'v_read': (d,), 'v_write': (d,)}
                     return {'op': 'canon_v_w', 'v_write': (d,), 'v_read': ()}
+                if not (op1 & 2) and (op2 & 7) == 4 and (op3 & 0b110000011) == 0b10:  # misc2 (FABS/FNEG/FSQRT/NOT/REV64/...)
+                    opc_m = bits(w, 12, 5)
+                    reads_d = (opc_m == 6) or (opc_m in (0b10010, 0b10100, 0b10110) and bits(w, 30, 1))
+                    return {'op': 'canon_v_rw', 'v_read': (d, n) if reads_d else (n,), 'v_write': (d,)}
+                if not (op1 & 2) and (op2 & 7) == 6 and (op3 & 0b110000011) == 0b10:  # across
+                    return {'op': 'canon_v_rw', 'v_read': (n,), 'v_write': (d,)}
+                if op1 == 2 and op2 and (op3 & 1):  # shift_imm
+                    opc_s = bits(w, 11, 5)
+                    reads_d = opc_s in (2, 6, 8, 10) or (0b10000 <= opc_s <= 0b10011 and bits(w, 30, 1))
+                    return {'op': 'canon_v_rw', 'v_read': (d, n) if reads_d else (n,), 'v_write': (d,)}
                 if not (op1 & 2) and (op2 & 4) and (op3 & 1):  # three_same
                     m = bits(w, 16, 5)
                     U, opc = bits(w, 29, 1), bits(w, 11, 5)
@@ -2574,10 +2122,1013 @@ class Module:
             return True
         return 'c->v[' in ins_code
 
+    # ------------------------------------------------------------ A5 Paired-Singles Superblock Lowering
+
+    def _extract_rodata_tbl_swizzles(self, bb_pcs, adrp_fused):
+        """Per-BB .rodata 16-byte TBL mask tracker -> folds 32-bit lane permutes to exact lane tuples.
+        Returns (rodata_tbl_swizzle, rodata_mask_ld_pcs) where:
+          rodata_tbl_swizzle[pc] = (d, n, ln, m, mask_pc, lanes_4)
+          rodata_mask_ld_pcs     = {ld_pc: rt} for .rodata LDR Qt loads used as TBL masks
+        """
+        ro_lo = self.base + self.nso.rodata[0]
+        ro_hi = ro_lo + self.nso.rodata[1]
+        img = self.nso.image
+        rodata_tbl = {}
+        mask_lds = {}
+        for pcs in bb_pcs:
+            gpr_c = {}    # r -> exact 64-bit guest VA
+            v_mask = {}   # vt -> (ld_pc, 16-byte bytes)
+            for pc in pcs:
+                if pc in adrp_fused:
+                    fk, rd_a, val_a = adrp_fused[pc]
+                    if fk == 'add':
+                        gpr_c[rd_a] = val_a
+                    else:
+                        gpr_c.pop(rd_a, None)
+                    continue
+                w = self.word(pc)
+                op0 = bits(w, 25, 4)
+                # Track ADRP / ADR / ADD Xd, Xn, #imm12
+                if (w & 0x9F000000) == 0x90000000:  # ADRP
+                    rd_a = w & 31
+                    if rd_a < 31:
+                        imm_a = sext((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
+                        gpr_c[rd_a] = ((pc & ~0xFFF) + (imm_a << 12)) & 0xFFFFFFFFFFFFFFFF
+                    continue
+                if (w & 0x9F000000) == 0x10000000:  # ADR
+                    rd_a = w & 31
+                    if rd_a < 31:
+                        imm_a = sext((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
+                        gpr_c[rd_a] = (pc + imm_a) & 0xFFFFFFFFFFFFFFFF
+                    continue
+                if (w & 0xFF800000) == 0x91000000:  # ADD Xd, Xn/SP, #imm12
+                    rd_a, rn_a = w & 31, bits(w, 5, 5)
+                    if rd_a < 31:
+                        if rn_a in gpr_c:
+                            off = bits(w, 10, 12) << (12 if bits(w, 22, 1) else 0)
+                            gpr_c[rd_a] = (gpr_c[rn_a] + off) & 0xFFFFFFFFFFFFFFFF
+                        else:
+                            gpr_c.pop(rd_a, None)
+                    continue
+                # LDR Qt from .rodata (uimm, simm9, or literal)
+                ea_q = None
+                rt_q = None
+                if (w & 0xFFC00000) == 0x3DC00000:  # LDR Qt, [Xn, #uimm]
+                    rn_q, rt_q = bits(w, 5, 5), w & 31
+                    if rn_q in gpr_c:
+                        ea_q = gpr_c[rn_q] + (bits(w, 10, 12) << 4)
+                elif (w & 0xFFE00C00) == 0x3C400000:  # LDUR Qt, [Xn, #simm9]
+                    rn_q, rt_q = bits(w, 5, 5), w & 31
+                    if rn_q in gpr_c:
+                        ea_q = gpr_c[rn_q] + sext(bits(w, 12, 9), 9)
+                elif (w & 0xFF000000) == 0x9C000000:  # LDR Qt, literal
+                    rt_q = w & 31
+                    ea_q = (pc + sext(bits(w, 5, 19), 19) * 4) & 0xFFFFFFFFFFFFFFFF
+                if rt_q is not None:
+                    if ea_q is not None and ro_lo <= ea_q and ea_q + 16 <= ro_hi:
+                        off_ro = ea_q - self.base
+                        v_mask[rt_q] = (pc, bytes(img[off_ro:off_ro + 16]))
+                    else:
+                        v_mask.pop(rt_q, None)
+                    continue
+                # MOV Vd.16B, Vn.16B propagates known mask
+                if (w & 0xFFE0FC00) == 0x4EA01C00 and bits(w, 5, 5) == bits(w, 16, 5):
+                    d_m, n_m = w & 31, bits(w, 5, 5)
+                    if n_m in v_mask:
+                        v_mask[d_m] = v_mask[n_m]
+                    else:
+                        v_mask.pop(d_m, None)
+                    continue
+                # TBL Vd.16B, {Vn.16B[, Vn+1.16B]}, Vm.16B (Q==1, op==0, ln in (0, 1))
+                if (op0 & 0b0111) == 0b0111:
+                    op0_hi, op1, op2, op3 = bits(w, 28, 4), bits(w, 23, 2), bits(w, 19, 4), bits(w, 10, 9)
+                    if (op0_hi & 0b1011) == 0 and not (op1 & 2) and not (op2 & 4) and (op3 & 0b000100011) == 0:
+                        Q, m_r, ln, op_t, n_r, d_r = (bits(w, 30, 1), bits(w, 16, 5), bits(w, 13, 2),
+                                                      bits(w, 12, 1), bits(w, 5, 5), bits(w, 0, 5))
+                        if Q == 1 and op_t == 0 and ln in (0, 1) and bits(w, 22, 2) == 0 and m_r in v_mask:
+                            mask_pc, mb = v_mask[m_r]
+                            max_b = 16 * (ln + 1)
+                            lanes_4 = []
+                            ok = True
+                            for j in range(4):
+                                b0, b1, b2, b3 = mb[4 * j], mb[4 * j + 1], mb[4 * j + 2], mb[4 * j + 3]
+                                if b0 >= max_b and b1 >= max_b and b2 >= max_b and b3 >= max_b:
+                                    lanes_4.append(('zero', 0))
+                                elif (b0 & 3) == 0 and b0 < max_b and b1 == b0 + 1 and b2 == b0 + 2 and b3 == b0 + 3:
+                                    lanes_4.append(('lane', (n_r + (b0 >> 4)) & 31, (b0 >> 2) & 3))
+                                else:
+                                    ok = False
+                                    break
+                            if ok:
+                                rodata_tbl[pc] = (d_r, n_r, ln, m_r, mask_pc, tuple(lanes_4))
+                                mask_lds[mask_pc] = m_r
+                        v_mask.pop(d_r, None)
+                        continue
+                # Invalidate written GPRs / V-regs conservatively
+                ins_t = self.lift(pc, turbo_mem=True)
+                if ins_t.kind in ('bl', 'blr') or (ins_t.kind == 'op' and 'rt_svc(' in ins_t.code):
+                    gpr_c.clear()
+                    v_mask.clear()
+                else:
+                    if ins_t.kind == 'op':
+                        _, w_g = self._gpr_rw_from_code(ins_t.code)
+                        for rg in w_g:
+                            gpr_c.pop(rg, None)
+                    df_t = self._decode_scalar_f32(w, pc)
+                    if df_t is not None:
+                        for rv in df_t.get('s_write', ()) + df_t.get('v_write', ()):
+                            v_mask.pop(rv, None)
+                    elif self._touches_v_regs(w, ins_t.code):
+                        v_mask.clear()
+        return rodata_tbl, mask_lds
+
+    @staticmethod
+    def _emit_folded_tbl_c(info):
+        """Emit fast zero-swap 4-word integer swizzle for a .rodata-folded TBL (host & outside PS superblocks)."""
+        d, _n, _ln, _m, _mpc, lanes_4 = info
+        stmts = []
+        for j, sp in enumerate(lanes_4):
+            if sp[0] == 'zero':
+                stmts.append(f'uint32_t _t{j} = 0u;')
+            else:
+                stmts.append(f'uint32_t _t{j} = *(const acnh_u32u *)(c->v[{sp[1]}].b + {sp[2] * 4}u);')
+        for j in range(4):
+            stmts.append(f'*(acnh_u32u *)(c->v[{d}].b + {j * 4}u) = _t{j};')
+        return '{ ' + ' '.join(stmts) + ' }'
+
+    @staticmethod
+    def _decode_ps_vec_op(w, pc, rodata_tbl_swizzle=None):
+        """Decode a single-precision vector op eligible for PPC750CL Paired-Singles superblock lowering.
+        Returns a descriptor dict or None. `core=True` counts toward >=2 core vector FP ops threshold.
+        """
+        op0 = bits(w, 25, 4)
+        if (op0 & 0b0111) != 0b0111:
+            return None
+        # Folded .rodata TBL (Q==1)
+        if rodata_tbl_swizzle is not None and pc in rodata_tbl_swizzle:
+            d, _n, _ln, _m, _mpc, lanes_4 = rodata_tbl_swizzle[pc]
+            reads = tuple(sorted({sp[1] for sp in lanes_4 if sp[0] == 'lane'}))
+            return {'op': 'swizzle', 'core': False, 'q': 1, 'd': d, 'reads': reads, 'lanes': lanes_4}
+        # MOVI Vd/Dd, #0
+        if (w & 0xFFFFFFE0) in (0x2F00E400, 0x0F000400, 0x4F000400, 0x6F00E400,
+                                0x0F00E400, 0x4F00E400, 0x0F008400, 0x4F008400):
+            d = bits(w, 0, 5)
+            return {'op': 'zero', 'core': False, 'q': 1, 'd': d, 'reads': ()}
+        op0_hi, op1, op2, op3 = bits(w, 28, 4), bits(w, 23, 2), bits(w, 19, 4), bits(w, 10, 9)
+        # PERMUTE: ZIP1/2, UZP1/2, TRN1/2 .2S/.4S (sz==2)
+        if (op0_hi & 0b1011) == 0 and not (op1 & 2) and not (op2 & 4) and (op3 & 0b000100011) == 2:
+            Q, sz, m, opc, n, d = (bits(w, 30, 1), bits(w, 22, 2), bits(w, 16, 5),
+                                   bits(w, 12, 3), bits(w, 5, 5), bits(w, 0, 5))
+            if sz == 2 and opc in (1, 2, 3, 5, 6, 7):
+                part, kind = opc >> 2, opc & 3
+                if Q:
+                    lmap = {
+                        (1, 0): (('lane', n, 0), ('lane', n, 2), ('lane', m, 0), ('lane', m, 2)),
+                        (1, 1): (('lane', n, 1), ('lane', n, 3), ('lane', m, 1), ('lane', m, 3)),
+                        (2, 0): (('lane', n, 0), ('lane', m, 0), ('lane', n, 2), ('lane', m, 2)),
+                        (2, 1): (('lane', n, 1), ('lane', m, 1), ('lane', n, 3), ('lane', m, 3)),
+                        (3, 0): (('lane', n, 0), ('lane', m, 0), ('lane', n, 1), ('lane', m, 1)),
+                        (3, 1): (('lane', n, 2), ('lane', m, 2), ('lane', n, 3), ('lane', m, 3)),
+                    }[(kind, part)]
+                else:
+                    lmap = {
+                        (1, 0): (('lane', n, 0), ('lane', m, 0)),
+                        (1, 1): (('lane', n, 1), ('lane', m, 1)),
+                        (2, 0): (('lane', n, 0), ('lane', m, 0)),
+                        (2, 1): (('lane', n, 1), ('lane', m, 1)),
+                        (3, 0): (('lane', n, 0), ('lane', m, 0)),
+                        (3, 1): (('lane', n, 1), ('lane', m, 1)),
+                    }[(kind, part)]
+                return {'op': 'swizzle', 'core': False, 'q': Q, 'd': d, 'reads': tuple(sorted({n, m})), 'lanes': lmap}
+            return None
+        # EXT .8B/.16B with 4-byte aligned imm4
+        if (op0_hi & 0b1011) == 0b0010 and not (op1 & 2) and not (op2 & 4) and (op3 & 0b000100001) == 0:
+            Q, m, imm4, n, d = bits(w, 30, 1), bits(w, 16, 5), bits(w, 11, 4), bits(w, 5, 5), bits(w, 0, 5)
+            if bits(w, 22, 2) == 0 and (imm4 & 3) == 0 and (Q or imm4 < 8):
+                nl = 4 if Q else 2
+                sh = imm4 >> 2
+                src_seq = [('lane', n, i) for i in range(nl)] + [('lane', m, i) for i in range(nl)]
+                lmap = tuple(src_seq[sh:sh + nl])
+                reads = tuple(sorted({sp[1] for sp in lmap}))
+                return {'op': 'swizzle', 'core': False, 'q': Q, 'd': d, 'reads': reads, 'lanes': lmap}
+            return None
+        if (op0_hi & 0b1001) != 0:
+            return None
+        # AdvSIMD vector: copy (DUP elem .S, INS elem .S/.D)
+        if op1 == 0 and not (op2 & 0b1100) and (op3 & 0b000100001) == 1:
+            Q, op_b, imm5, imm4, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 16, 5),
+                                         bits(w, 11, 4), bits(w, 5, 5), bits(w, 0, 5))
+            if not (imm5 & 15):
+                return None
+            sz = (imm5 & -imm5).bit_length() - 1
+            idx = imm5 >> (sz + 1)
+            if op_b and Q and sz == 2:  # INS Vd.S[idx], Vn.S[idx2]
+                idx2 = imm4 >> 2
+                lmap = tuple(('lane', n, idx2) if j == idx else ('lane', d, j) for j in range(4))
+                return {'op': 'swizzle', 'core': False, 'q': 1, 'd': d, 'reads': tuple(sorted({d, n})), 'lanes': lmap}
+            if op_b and Q and sz == 3:  # INS Vd.D[idx], Vn.D[idx2]
+                idx2 = imm4 >> 3
+                lmap = tuple(('lane', n, idx2 * 2 + (j & 1)) if (j >> 1) == idx else ('lane', d, j) for j in range(4))
+                return {'op': 'swizzle', 'core': False, 'q': 1, 'd': d, 'reads': tuple(sorted({d, n})), 'lanes': lmap}
+            if not op_b and imm4 == 0 and sz == 2:  # DUP Vd.{2S,4S}, Vn.S[idx]
+                nl = 4 if Q else 2
+                lmap = tuple(('lane', n, idx) for _ in range(nl))
+                return {'op': 'swizzle', 'core': False, 'q': Q, 'd': d, 'reads': (n,), 'lanes': lmap}
+            return None
+        # AdvSIMD vector: misc2_fp (FABS/FNEG, FRECPE/FRSQRTE .2S/.4S)
+        if not (op1 & 2) and (op2 & 7) == 4 and (op3 & 0b110000011) == 0b10:
+            Q, U, a_, sz, opc, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 23, 1), bits(w, 22, 1),
+                                       bits(w, 12, 5), bits(w, 5, 5), bits(w, 0, 5))
+            if not sz and a_:
+                if opc == 0b01111:
+                    return {'op': 'fneg' if U else 'fabs', 'core': False, 'q': Q, 'd': d, 'n': n, 'reads': (n,)}
+                if opc == 0b11101:
+                    return {'op': 'rsqrte' if U else 'recpe', 'core': True, 'q': Q, 'd': d, 'n': n, 'reads': (n,)}
+            return None
+        # AdvSIMD vector: three_same (MOV, FADD, FSUB, FMUL, FMLA, FMLS, FADDP, FRSQRTS, FRECPS)
+        if not (op1 & 2) and (op2 & 4) and (op3 & 1):
+            Q, U, a_, sz, m, opc, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 23, 1), bits(w, 22, 1),
+                                          bits(w, 16, 5), bits(w, 11, 5), bits(w, 5, 5), bits(w, 0, 5))
+            if opc == 3 and U == 0 and bits(w, 22, 2) == 2 and n == m:  # MOV Vd.{8B,16B}, Vn.{8B,16B}
+                nl = 4 if Q else 2
+                lmap = tuple(('lane', n, j) for j in range(nl))
+                return {'op': 'swizzle', 'core': False, 'q': Q, 'd': d, 'reads': (n,), 'lanes': lmap}
+            if opc >= 0b11000 and not sz:
+                if U == 0 and opc == 0b11001:  # FMLA / FMLS
+                    return {'op': 'fmls' if a_ else 'fmla', 'core': True, 'q': Q, 'd': d, 'n': n, 'm': m,
+                            'reads': tuple(sorted({d, n, m}))}
+                k_fp = (U, a_, opc)
+                m_fp = {
+                    (0, 0, 0b11010): 'fadd',
+                    (0, 1, 0b11010): 'fsub',
+                    (1, 0, 0b11011): 'fmul',
+                    (1, 0, 0b11010): 'faddp',
+                    (0, 1, 0b11111): 'rsqrts',
+                    (0, 0, 0b11111): 'recps',
+                }.get(k_fp)
+                if m_fp is not None:
+                    return {'op': m_fp, 'core': True, 'q': Q, 'd': d, 'n': n, 'm': m,
+                            'reads': tuple(sorted({n, m}))}
+            return None
+        # AdvSIMD vector: indexed FP (FMUL/FMLA/FMLS by element .2S/.4S, sz==2, U==0)
+        if (op1 & 2) and not (op3 & 1):
+            Q, U, sz, L, M, rm, opc, H, n, d = (bits(w, 30, 1), bits(w, 29, 1), bits(w, 22, 2),
+                                                bits(w, 21, 1), bits(w, 20, 1), bits(w, 16, 4),
+                                                bits(w, 12, 4), bits(w, 11, 1), bits(w, 5, 5), bits(w, 0, 5))
+            if sz == 2 and U == 0 and opc in (1, 5, 9):
+                m = (M << 4) | rm
+                idx = (H << 1) | L
+                op_name = {9: 'fmul_idx', 1: 'fmla_idx', 5: 'fmls_idx'}[opc]
+                reads = tuple(sorted({n, m})) if opc == 9 else tuple(sorted({d, n, m}))
+                return {'op': op_name, 'core': True, 'q': Q, 'd': d, 'n': n, 'm': m, 'idx': idx, 'reads': reads}
+        return None
+
+    def _plan_ps_superblocks(self, nbb, bb_pcs, adrp_fused, rodata_tbl_swizzle, rodata_mask_lds):
+        """Plan contiguous per-BB Paired-Singles superblocks (each with >=2 core vector FP ops, <=12 V-regs).
+        Returns (ps_sb_by_start, ps_sb_all_pcs) where:
+          ps_sb_by_start[start_pc] = superblock descriptor dict
+          ps_sb_all_pcs            = set of all PCs absorbed into any PS superblock
+        """
+        MAX_PS_VREGS = 12
+        ps_sb_by_start = {}
+        ps_sb_all_pcs = set()
+        for bi in range(nbb):
+            pcs = bb_pcs[bi]
+            n = len(pcs)
+            if n < 2:
+                continue
+            i = 0
+            while i < n:
+                # Try building a maximal candidate window starting at i
+                # Allow deferring non-conflicting ADRP / adrp_fused('add') / .rodata TBL mask LDR Qt inside the window
+                ops = []          # list of (pc, pop_dict)
+                deferred = []     # list of (pc, kind, reg_written, reg_read_or_None)
+                all_window = []   # list of (pc, is_ps, payload)
+                ps_vregs = set()
+                def_vregs = set()
+                def_gprs = set()
+                j = i
+                while j < n:
+                    pc_j = pcs[j]
+                    if pc_j in adrp_fused:
+                        fk, rd_a, _ = adrp_fused[pc_j]
+                        if ops and fk == 'add' and rd_a not in def_gprs:
+                            deferred.append((pc_j, 'adrp_fused', rd_a, None))
+                            def_gprs.add(rd_a)
+                            all_window.append((pc_j, False, None))
+                            j += 1
+                            continue
+                        break
+                    w_j = self.word(pc_j)
+                    pop = self._decode_ps_vec_op(w_j, pc_j, rodata_tbl_swizzle)
+                    if pop is not None:
+                        v_touched = set(pop['reads']) | {pop['d']}
+                        # Cannot use a deferred .rodata mask V-reg as PS data
+                        if v_touched & def_vregs:
+                            break
+                        if len(ps_vregs | v_touched) > MAX_PS_VREGS:
+                            break
+                        ps_vregs |= v_touched
+                        ops.append((pc_j, pop))
+                        all_window.append((pc_j, True, pop))
+                        j += 1
+                        continue
+                    # Defer non-conflicting ADRP or .rodata TBL mask LDR Qt only if we already started a chain
+                    if ops:
+                        if (w_j & 0x9F000000) == 0x90000000:  # ADRP
+                            rd_a = w_j & 31
+                            if rd_a < 31 and rd_a not in def_gprs:
+                                deferred.append((pc_j, 'adrp', rd_a, None))
+                                def_gprs.add(rd_a)
+                                all_window.append((pc_j, False, None))
+                                j += 1
+                                continue
+                        if pc_j in rodata_mask_lds:
+                            rt_m = rodata_mask_lds[pc_j]
+                            rn_m = bits(w_j, 5, 5) if (w_j & 0xFF000000) != 0x9C000000 else 31
+                            if rt_m not in ps_vregs and rt_m not in def_vregs and rn_m not in def_gprs:
+                                deferred.append((pc_j, 'mask_ld', rt_m, rn_m))
+                                def_vregs.add(rt_m)
+                                all_window.append((pc_j, False, None))
+                                j += 1
+                                continue
+                    break
+
+                # Trim trailing deferred ops (no reason to absorb them past the last PS op)
+                while all_window and not all_window[-1][1]:
+                    all_window.pop()
+                # Also trim trailing/leading pure non-FP ops NOT connected to core FP (FTZ safety!)
+                # Forward pass: mark which V-regs hold proven FP values produced by a core FP op
+                # Backward pass: mark which V-regs are consumed by a core FP op
+                ps_ops_only = [(idx_w, pc_w, pop_w) for idx_w, (pc_w, is_ps, pop_w) in enumerate(all_window) if is_ps]
+                core_count = sum(1 for _, _, p in ps_ops_only if p['core'])
+                if core_count < 2:
+                    i = max(i + 1, j if not ops else i + 1)
+                    continue
+
+                # Trim leading non-core ops whose output is NOT read by any later op before overwrite
+                # and trailing non-core ops whose input was NOT produced by an earlier core FP op in this window
+                # First compute core-produced V-regs forward
+                fp_produced = set()
+                op_is_fp_out = []
+                for _, _, p in ps_ops_only:
+                    if p['core'] or p['op'] == 'zero':
+                        fp_produced.add(p['d'])
+                        op_is_fp_out.append(True)
+                    elif all(r in fp_produced for r in p['reads']) and p['reads']:
+                        fp_produced.add(p['d'])
+                        op_is_fp_out.append(True)
+                    else:
+                        fp_produced.discard(p['d'])
+                        op_is_fp_out.append(False)
+                # Trim trailing non-core ops whose output wasn't FP-produced (protects raw integer copy!)
+                while ps_ops_only and not ps_ops_only[-1][2]['core'] and not op_is_fp_out[-1]:
+                    last_idx = ps_ops_only[-1][0]
+                    all_window = all_window[:last_idx]
+                    ps_ops_only.pop()
+                    op_is_fp_out.pop()
+                while all_window and not all_window[-1][1]:
+                    all_window.pop()
+                # Trim leading non-core ops that are completely dead / unused by the first core FP op
+                first_core = next((k for k, (_, _, p) in enumerate(ps_ops_only) if p['core']), None)
+                if first_core is None:
+                    i += 1
+                    continue
+                if first_core > 0:
+                    # Keep leading non-core ops ONLY if their dst is read by a later op in the window
+                    # (and doesn't escape as an untyped raw copy)
+                    needed_after = set()
+                    for k in range(len(ps_ops_only) - 1, first_core - 1, -1):
+                        p = ps_ops_only[k][2]
+                        needed_after.discard(p['d'])
+                        needed_after.update(p['reads'])
+                    trim_start = first_core
+                    for k in range(first_core - 1, -1, -1):
+                        p = ps_ops_only[k][2]
+                        if p['d'] in needed_after:
+                            needed_after.discard(p['d'])
+                            needed_after.update(p['reads'])
+                            trim_start = k
+                        else:
+                            break
+                    if trim_start > 0:
+                        start_w_idx = ps_ops_only[trim_start][0]
+                        all_window = all_window[start_w_idx:]
+                        ps_ops_only = [(idx_w - start_w_idx, pc_w, pop_w) for idx_w, pc_w, pop_w in ps_ops_only[trim_start:]]
+                        i = pcs.index(all_window[0][0])
+
+                # Re-verify core count >= 2
+                core_count = sum(1 for _, _, p in ps_ops_only if p['core'])
+                if core_count < 2 or not all_window:
+                    i += 1
+                    continue
+
+                # Determine stage-in V-regs, live-out V-regs, widths (2 vs 4), and deferred PCs
+                sb_ops = [(pc_w, pop_w) for pc_w, is_ps, pop_w in all_window if is_ps]
+                sb_deferred = [pc_w for pc_w, is_ps, _ in all_window if not is_ps]
+                sb_all_pcs = [pc_w for pc_w, _, _ in all_window]
+
+                # Width of each V-reg in this superblock: 4 if ANY op reads lane >= 2 or writes Q==1, else 2
+                v_width = {}
+                def _bump_w(v, w_need):
+                    if w_need > v_width.get(v, 0):
+                        v_width[v] = w_need
+                written_so_far = set()
+                stage_in = set()
+                for _, p in sb_ops:
+                    op = p['op']
+                    q = p['q']
+                    for r in p['reads']:
+                        if r not in written_so_far:
+                            stage_in.add(r)
+                    if op == 'swizzle':
+                        for sp in p['lanes']:
+                            if sp[0] == 'lane':
+                                _bump_w(sp[1], 4 if sp[2] >= 2 else 2)
+                        _bump_w(p['d'], 4 if q else 2)
+                    elif op in ('fmul_idx', 'fmla_idx', 'fmls_idx'):
+                        _bump_w(p['n'], 4 if q else 2)
+                        _bump_w(p['m'], 4 if p['idx'] >= 2 else 2)
+                        _bump_w(p['d'], 4 if q else 2)
+                    elif op == 'faddp':
+                        _bump_w(p['n'], 4 if q else 2)
+                        _bump_w(p['m'], 4 if q else 2)
+                        _bump_w(p['d'], 4 if q else 2)
+                    elif op == 'zero':
+                        _bump_w(p['d'], 4)
+                    else:
+                        w_op = 4 if q else 2
+                        for r in p['reads']:
+                            _bump_w(r, w_op)
+                        _bump_w(p['d'], w_op)
+                    written_so_far.add(p['d'])
+
+                # Live-out V-regs: any V-reg written in sb_ops that is NOT dead before end of BB
+                # (conservative intra-BB liveness: assume all V-regs live at BB end, kill if overwritten before read)
+                live_after_sb = set(range(32))
+                end_idx_bb = pcs.index(sb_all_pcs[-1])
+                for k_post in range(n - 1, end_idx_bb, -1):
+                    pc_post = pcs[k_post]
+                    if pc_post in adrp_fused:
+                        continue
+                    w_post = self.word(pc_post)
+                    ins_post = self.lift(pc_post, turbo_mem=True)
+                    if ins_post.kind in ('bl', 'blr', 'trap') or (ins_post.kind == 'op' and 'rt_svc(' in ins_post.code):
+                        live_after_sb = set(range(32))
+                        continue
+                    df_post = self._decode_scalar_f32(w_post, pc_post)
+                    if df_post is not None:
+                        if df_post['op'] == 'v_mov128':
+                            live_after_sb.discard(df_post['d'])
+                            live_after_sb.add(df_post['n'])
+                        else:
+                            for rv in df_post.get('s_write', ()) + df_post.get('v_write', ()):
+                                live_after_sb.discard(rv)
+                            for rv in df_post.get('s_read', ()) + df_post.get('v_read', ()):
+                                live_after_sb.add(rv)
+                    elif self._touches_v_regs(w_post, ins_post.code):
+                        live_after_sb = set(range(32))
+
+                live_out = sorted(written_so_far & live_after_sb)
+                # FTZ safety check: ensure every live-out was actually produced by a core FP op (or zero/FP-derived).
+                # If any live-out is a pure non-FP copy of a stage-in, shrink window right before that op instead of dropping!
+                fp_prod_final = set()
+                bad_nonfp_widx = None
+                for w_i, (pc_w, is_ps_w, p) in enumerate(all_window):
+                    if not is_ps_w:
+                        continue
+                    if p['core'] or p['op'] == 'zero':
+                        fp_prod_final.add(p['d'])
+                    elif p['reads'] and all(r in fp_prod_final for r in p['reads']):
+                        fp_prod_final.add(p['d'])
+                    else:
+                        fp_prod_final.discard(p['d'])
+                        if p['d'] in live_out and bad_nonfp_widx is None:
+                            bad_nonfp_widx = w_i
+                if not live_out or any(v not in fp_prod_final for v in live_out):
+                    if bad_nonfp_widx is not None and bad_nonfp_widx > 0:
+                        # Retry prefix before the offending non-FP op if it has >=2 core FP ops
+                        pref = [it for it in all_window[:bad_nonfp_widx]]
+                        while pref and not pref[-1][1]:
+                            pref.pop()
+                        if sum(1 for _, is_p, pw in pref if is_p and pw['core']) >= 2:
+                            all_window = pref
+                            sb_ops = [(pc_w, pop_w) for pc_w, is_ps, pop_w in all_window if is_ps]
+                            sb_deferred = [pc_w for pc_w, is_ps, _ in all_window if not is_ps]
+                            sb_all_pcs = [pc_w for pc_w, _, _ in all_window]
+                            v_width = {}
+                            written_so_far = set()
+                            stage_in = set()
+                            for _, p in sb_ops:
+                                op, q = p['op'], p['q']
+                                for r in p['reads']:
+                                    if r not in written_so_far:
+                                        stage_in.add(r)
+                                if op == 'swizzle':
+                                    for sp in p['lanes']:
+                                        if sp[0] == 'lane':
+                                            _bump_w(sp[1], 4 if sp[2] >= 2 else 2)
+                                    _bump_w(p['d'], 4 if q else 2)
+                                elif op in ('fmul_idx', 'fmla_idx', 'fmls_idx'):
+                                    _bump_w(p['n'], 4 if q else 2)
+                                    _bump_w(p['m'], 4 if p['idx'] >= 2 else 2)
+                                    _bump_w(p['d'], 4 if q else 2)
+                                elif op == 'faddp':
+                                    _bump_w(p['n'], 4 if q else 2); _bump_w(p['m'], 4 if q else 2); _bump_w(p['d'], 4 if q else 2)
+                                elif op == 'zero':
+                                    _bump_w(p['d'], 4)
+                                else:
+                                    w_op = 4 if q else 2
+                                    for r in p['reads']:
+                                        _bump_w(r, w_op)
+                                    _bump_w(p['d'], w_op)
+                                written_so_far.add(p['d'])
+                            end_idx_bb = pcs.index(sb_all_pcs[-1])
+                            live_after_sb = set(range(32))
+                            for k_post in range(n - 1, end_idx_bb, -1):
+                                pc_post = pcs[k_post]
+                                if pc_post in adrp_fused:
+                                    continue
+                                w_post = self.word(pc_post)
+                                ins_post = self.lift(pc_post, turbo_mem=True)
+                                if ins_post.kind in ('bl', 'blr', 'trap') or (ins_post.kind == 'op' and 'rt_svc(' in ins_post.code):
+                                    live_after_sb = set(range(32))
+                                    continue
+                                df_post = self._decode_scalar_f32(w_post, pc_post)
+                                if df_post is not None:
+                                    if df_post['op'] == 'v_mov128':
+                                        live_after_sb.discard(df_post['d']); live_after_sb.add(df_post['n'])
+                                    else:
+                                        for rv in df_post.get('s_write', ()) + df_post.get('v_write', ()):
+                                            live_after_sb.discard(rv)
+                                        for rv in df_post.get('s_read', ()) + df_post.get('v_read', ()):
+                                            live_after_sb.add(rv)
+                                elif self._touches_v_regs(w_post, ins_post.code):
+                                    live_after_sb = set(range(32))
+                            live_out = sorted(written_so_far & live_after_sb)
+                            fp_prod2 = set()
+                            for _, p in sb_ops:
+                                if p['core'] or p['op'] == 'zero':
+                                    fp_prod2.add(p['d'])
+                                elif p['reads'] and all(r in fp_prod2 for r in p['reads']):
+                                    fp_prod2.add(p['d'])
+                                else:
+                                    fp_prod2.discard(p['d'])
+                            if not live_out or any(v not in fp_prod2 for v in live_out):
+                                i += 1
+                                continue
+                        else:
+                            i += 1
+                            continue
+                    else:
+                        i += 1
+                        continue
+
+                # Also collect all V-regs read/written by fallback (including TBL mask regs & deferred mask loads)
+                fb_v_reads = set(stage_in)
+                fb_v_writes = set(written_so_far)
+                for pc_w in sb_all_pcs:
+                    if pc_w in rodata_tbl_swizzle:
+                        fb_v_reads.add(rodata_tbl_swizzle[pc_w][3])
+                    if pc_w in rodata_mask_lds:
+                        fb_v_writes.add(rodata_mask_lds[pc_w])
+                # Note: stage_in only needs to be staged if a pair is actually read before write
+                all_ps_v = sorted(v_width.keys())
+                sb_desc = {
+                    'start_pc': sb_all_pcs[0],
+                    'all_pcs': sb_all_pcs,
+                    'ops': sb_ops,
+                    'deferred': sb_deferred,
+                    'vregs': all_ps_v,
+                    'v_width': v_width,
+                    'stage_in': sorted(stage_in),
+                    'live_out': live_out,
+                    'fb_v_reads': fb_v_reads,
+                    'fb_v_writes': fb_v_writes,
+                }
+                ps_sb_by_start[sb_all_pcs[0]] = sb_desc
+                ps_sb_all_pcs.update(sb_all_pcs)
+                i = end_idx_bb + 1
+        return ps_sb_by_start, ps_sb_all_pcs
+
+    def _emit_ps_superblock(self, sb, rw_fn, adrp_fused, rodata_tbl_swizzle):
+        """Emit a single contiguous PPC750CL Paired-Singles __asm__ superblock with Belady FPR allocation,
+        1-branch SWAR NaN/Inf check, and exact original fallback (plus portable #else fallback for host)."""
+        ops = sb['ops']
+        vregs = sb['vregs']
+        v_width = sb['v_width']
+        stage_in = sb['stage_in']
+        live_out = sb['live_out']
+        slot_of = {v: idx for idx, v in enumerate(vregs)}
+        n_v = len(vregs)
+        n_ops = len(ops)
+        INF = 10**9
+
+        def pair_off(v, h):
+            return slot_of[v] * 16 + h * 8
+
+        # Build exact pair reads/writes per op for Belady next-use table
+        op_read_pairs = []
+        op_write_pairs = []
+        for _, p in ops:
+            op, q, d = p['op'], p['q'], p['d']
+            rp = set()
+            wp = set()
+            if op == 'swizzle':
+                for sp in p['lanes']:
+                    if sp[0] == 'lane':
+                        rp.add((sp[1], sp[2] >> 1))
+                wp.add((d, 0))
+                if q or v_width[d] == 4:
+                    wp.add((d, 1))
+            elif op == 'zero':
+                wp.add((d, 0))
+                if v_width[d] == 4:
+                    wp.add((d, 1))
+            elif op in ('fmul_idx', 'fmla_idx', 'fmls_idx'):
+                rp.add((p['n'], 0))
+                if q:
+                    rp.add((p['n'], 1))
+                rp.add((p['m'], p['idx'] >> 1))
+                if op != 'fmul_idx':
+                    rp.add((d, 0))
+                    if q:
+                        rp.add((d, 1))
+                wp.add((d, 0))
+                if q or v_width[d] == 4:
+                    wp.add((d, 1))
+            elif op == 'faddp':
+                rp.add((p['n'], 0))
+                rp.add((p['m'], 0))
+                if q:
+                    rp.add((p['n'], 1))
+                    rp.add((p['m'], 1))
+                wp.add((d, 0))
+                if q or v_width[d] == 4:
+                    wp.add((d, 1))
+            else:
+                for r in p['reads']:
+                    rp.add((r, 0))
+                    if q:
+                        rp.add((r, 1))
+                wp.add((d, 0))
+                if q or v_width[d] == 4:
+                    wp.add((d, 1))
+            op_read_pairs.append(rp)
+            op_write_pairs.append(wp)
+
+        live_out_pairs = set()
+        for v in live_out:
+            live_out_pairs.add((v, 0))
+            if v_width[v] == 4:
+                live_out_pairs.add((v, 1))
+
+        # next_use[k][pair] = earliest instruction index >= k reading pair, or INF-1 if live-out, else INF
+        next_use = [{} for _ in range(n_ops + 1)]
+        cur_nu = {pr: (INF - 1) for pr in live_out_pairs}
+        next_use[n_ops] = dict(cur_nu)
+        for k in range(n_ops - 1, -1, -1):
+            for pr in op_write_pairs[k]:
+                if pr not in op_read_pairs[k]:
+                    cur_nu.pop(pr, None)
+            for pr in op_read_pairs[k]:
+                cur_nu[pr] = k
+            next_use[k] = dict(cur_nu)
+
+        # Belady FPR allocator over volatile fr0..fr11 (SCR0=12, SCR1=13 reserved!)
+        SCR0, SCR1 = 12, 13
+        pair_to_fpr = {}
+        fpr_to_pair = {}
+        dirty_pair = set()
+        touched_fprs = set()
+        asm_lines = []
+        uses_kz = False
+        uses_krsq = False
+        uses_krcp = False
+
+        def emit_a(s):
+            asm_lines.append(s)
+
+        def alloc_fpr(pair, load_if_missing, k_cur, pinned, written_cur=()):
+            if pair in pair_to_fpr:
+                return pair_to_fpr[pair]
+            # Pick free FPR in 0..11
+            chosen = None
+            for f in range(12):
+                if f not in fpr_to_pair and f not in pinned:
+                    chosen = f
+                    break
+            if chosen is None:
+                nu_cur = next_use[k_cur]
+                nu_nxt = next_use[k_cur + 1]
+                best_score = -1
+                for f in range(12):
+                    if f in pinned:
+                        continue
+                    old_p = fpr_to_pair[f]
+                    sc = (nu_nxt if old_p in written_cur else nu_cur).get(old_p, INF)
+                    if sc > best_score:
+                        best_score = sc
+                        chosen = f
+                old_p = fpr_to_pair[chosen]
+                old_nu = (nu_nxt if old_p in written_cur else nu_cur).get(old_p, INF)
+                if old_p in dirty_pair and old_nu < INF:
+                    emit_a(f'psq_st {chosen}, {pair_off(*old_p)}(%[buf]), 0, 0')
+                    dirty_pair.discard(old_p)
+                del pair_to_fpr[old_p]
+                del fpr_to_pair[chosen]
+            pair_to_fpr[pair] = chosen
+            fpr_to_pair[chosen] = pair
+            touched_fprs.add(chosen)
+            if load_if_missing:
+                emit_a(f'psq_l {chosen}, {pair_off(*pair)}(%[buf]), 0, 0')
+            return chosen
+
+        def emit_lane_pair(out_f, sp0, sp1, src_map, tmp_f):
+            nonlocal uses_kz
+            if sp0[0] == 'zero' and sp1[0] == 'zero':
+                uses_kz = True
+                emit_a(f'psq_l {out_f}, 0(%[kz]), 0, 0')
+                return
+            if sp0[0] == 'zero':
+                uses_kz = True
+                z_f = out_f if out_f == tmp_f else tmp_f
+                touched_fprs.add(z_f)
+                emit_a(f'psq_l {z_f}, 0(%[kz]), 0, 0')
+                r1, b1 = src_map[(sp1[1], sp1[2] >> 1)], sp1[2] & 1
+                emit_a(f'ps_merge0{b1} {out_f}, {z_f}, {r1}')
+                return
+            if sp1[0] == 'zero':
+                uses_kz = True
+                z_f = out_f if out_f == tmp_f else tmp_f
+                touched_fprs.add(z_f)
+                emit_a(f'psq_l {z_f}, 0(%[kz]), 0, 0')
+                r0, b0 = src_map[(sp0[1], sp0[2] >> 1)], sp0[2] & 1
+                emit_a(f'ps_merge{b0}0 {out_f}, {r0}, {z_f}')
+                return
+            r0, b0 = src_map[(sp0[1], sp0[2] >> 1)], sp0[2] & 1
+            r1, b1 = src_map[(sp1[1], sp1[2] >> 1)], sp1[2] & 1
+            if r0 == r1 and b0 == 0 and b1 == 1:
+                if out_f != r0:
+                    emit_a(f'ps_mr {out_f}, {r0}')
+            else:
+                emit_a(f'ps_merge{b0}{b1} {out_f}, {r0}, {r1}')
+
+        for k, (_, p) in enumerate(ops):
+            op, q, d = p['op'], p['q'], p['d']
+            pinned = set()
+            if op == 'zero':
+                uses_kz = True
+                d0 = alloc_fpr((d, 0), False, k, pinned)
+                pinned.add(d0)
+                emit_a(f'psq_l {d0}, 0(%[kz]), 0, 0')
+                dirty_pair.add((d, 0))
+                if v_width[d] == 4:
+                    d1 = alloc_fpr((d, 1), False, k, pinned)
+                    emit_a(f'psq_l {d1}, 0(%[kz]), 0, 0')
+                    dirty_pair.add((d, 1))
+                continue
+
+            if op == 'swizzle':
+                src_map = {}
+                for pr in sorted(op_read_pairs[k]):
+                    f_s = alloc_fpr(pr, True, k, pinned)
+                    src_map[pr] = f_s
+                    pinned.add(f_s)
+                lanes_p = p['lanes']
+                aliases = any(pr[0] == d for pr in op_read_pairs[k])
+                if aliases:
+                    touched_fprs.add(SCR0)
+                    emit_lane_pair(SCR0, lanes_p[0], lanes_p[1], src_map, SCR1)
+                    if q:
+                        touched_fprs.add(SCR1)
+                        emit_lane_pair(SCR1, lanes_p[2], lanes_p[3], src_map, SCR1)
+                    d0 = alloc_fpr((d, 0), False, k, pinned)
+                    pinned.add(d0)
+                    emit_a(f'ps_mr {d0}, {SCR0}')
+                    dirty_pair.add((d, 0))
+                    if q:
+                        d1 = alloc_fpr((d, 1), False, k, pinned)
+                        emit_a(f'ps_mr {d1}, {SCR1}')
+                        dirty_pair.add((d, 1))
+                    elif v_width[d] == 4:
+                        uses_kz = True
+                        d1 = alloc_fpr((d, 1), False, k, pinned)
+                        emit_a(f'psq_l {d1}, 0(%[kz]), 0, 0')
+                        dirty_pair.add((d, 1))
+                else:
+                    d0 = alloc_fpr((d, 0), False, k, pinned)
+                    pinned.add(d0)
+                    emit_lane_pair(d0, lanes_p[0], lanes_p[1], src_map, SCR0)
+                    dirty_pair.add((d, 0))
+                    if q:
+                        d1 = alloc_fpr((d, 1), False, k, pinned)
+                        emit_lane_pair(d1, lanes_p[2], lanes_p[3], src_map, SCR0)
+                        dirty_pair.add((d, 1))
+                    elif v_width[d] == 4:
+                        uses_kz = True
+                        d1 = alloc_fpr((d, 1), False, k, pinned)
+                        emit_a(f'psq_l {d1}, 0(%[kz]), 0, 0')
+                        dirty_pair.add((d, 1))
+                continue
+
+            if op == 'faddp':
+                n_r, m_r = p['n'], p['m']
+                n0 = alloc_fpr((n_r, 0), True, k, pinned); pinned.add(n0)
+                m0 = alloc_fpr((m_r, 0), True, k, pinned); pinned.add(m0)
+                if q:
+                    n1 = alloc_fpr((n_r, 1), True, k, pinned); pinned.add(n1)
+                    m1 = alloc_fpr((m_r, 1), True, k, pinned); pinned.add(m1)
+                    d0 = alloc_fpr((d, 0), False, k, pinned); pinned.add(d0)
+                    d1 = alloc_fpr((d, 1), False, k, pinned)
+                    touched_fprs.add(SCR0); touched_fprs.add(SCR1)
+                    emit_a(f'ps_sum0 {SCR0}, {m0}, {m0}, {m0}')
+                    emit_a(f'ps_sum0 {SCR1}, {m1}, {m1}, {m1}')
+                    emit_a(f'ps_merge00 {SCR1}, {SCR0}, {SCR1}')
+                    emit_a(f'ps_sum0 {SCR0}, {n0}, {n0}, {n0}')
+                    emit_a(f'ps_sum0 {d0}, {n1}, {n1}, {n1}')
+                    emit_a(f'ps_merge00 {d0}, {SCR0}, {d0}')
+                    emit_a(f'ps_mr {d1}, {SCR1}')
+                    dirty_pair.add((d, 0)); dirty_pair.add((d, 1))
+                else:
+                    d0 = alloc_fpr((d, 0), False, k, pinned); pinned.add(d0)
+                    touched_fprs.add(SCR0); touched_fprs.add(SCR1)
+                    emit_a(f'ps_sum0 {SCR0}, {n0}, {n0}, {n0}')
+                    emit_a(f'ps_sum0 {SCR1}, {m0}, {m0}, {m0}')
+                    emit_a(f'ps_merge00 {d0}, {SCR0}, {SCR1}')
+                    dirty_pair.add((d, 0))
+                    if v_width[d] == 4:
+                        uses_kz = True
+                        d1 = alloc_fpr((d, 1), False, k, pinned)
+                        emit_a(f'psq_l {d1}, 0(%[kz]), 0, 0')
+                        dirty_pair.add((d, 1))
+                continue
+
+            if op in ('fmul_idx', 'fmla_idx', 'fmls_idx'):
+                n_r, m_r, idx_e = p['n'], p['m'], p['idx']
+                sbit = idx_e & 1
+                m_f = alloc_fpr((m_r, idx_e >> 1), True, k, pinned); pinned.add(m_f)
+                if d == m_r and q:
+                    touched_fprs.add(SCR1)
+                    emit_a(f'ps_mr {SCR1}, {m_f}')
+                    m_use = SCR1
+                else:
+                    m_use = m_f
+                halves = (0, 1) if q else (0,)
+                w_cur = set()
+                for h in halves:
+                    h_pin = set(pinned)
+                    nf = alloc_fpr((n_r, h), True, k, h_pin, w_cur); h_pin.add(nf)
+                    df = alloc_fpr((d, h), op != 'fmul_idx', k, h_pin, w_cur)
+                    if op == 'fmul_idx':
+                        emit_a(f'ps_muls{sbit} {df}, {nf}, {m_use}')
+                    elif op == 'fmla_idx':
+                        emit_a(f'ps_madds{sbit} {df}, {nf}, {m_use}, {df}')
+                    else:  # fmls_idx: ps_neg + ps_madds{0,1} for bit-exact -0.0
+                        touched_fprs.add(SCR0)
+                        emit_a(f'ps_neg {SCR0}, {nf}')
+                        emit_a(f'ps_madds{sbit} {df}, {SCR0}, {m_use}, {df}')
+                    dirty_pair.add((d, h))
+                    w_cur.add((d, h))
+                if not q and v_width[d] == 4:
+                    uses_kz = True
+                    d1 = alloc_fpr((d, 1), False, k, pinned, w_cur)
+                    emit_a(f'psq_l {d1}, 0(%[kz]), 0, 0')
+                    dirty_pair.add((d, 1))
+                continue
+
+            # Lane-wise unary/binary/ternary ops: fadd, fsub, fmul, fmla, fmls, fabs, fneg, rsqrte, recpe, rsqrts, recps
+            halves = (0, 1) if q else (0,)
+            w_cur = set()
+            for h in halves:
+                h_pin = set()
+                if op in ('fabs', 'fneg', 'rsqrte', 'recpe'):
+                    nf = alloc_fpr((p['n'], h), True, k, h_pin, w_cur); h_pin.add(nf)
+                    df = alloc_fpr((d, h), False, k, h_pin, w_cur)
+                    mnem = {'fabs': 'ps_abs', 'fneg': 'ps_neg', 'rsqrte': 'ps_rsqrte', 'recpe': 'ps_res'}[op]
+                    emit_a(f'{mnem} {df}, {nf}')
+                elif op in ('fadd', 'fsub', 'fmul'):
+                    nf = alloc_fpr((p['n'], h), True, k, h_pin, w_cur); h_pin.add(nf)
+                    mf = alloc_fpr((p['m'], h), True, k, h_pin, w_cur); h_pin.add(mf)
+                    df = alloc_fpr((d, h), False, k, h_pin, w_cur)
+                    mnem = {'fadd': 'ps_add', 'fsub': 'ps_sub', 'fmul': 'ps_mul'}[op]
+                    emit_a(f'{mnem} {df}, {nf}, {mf}')
+                elif op in ('fmla', 'fmls'):
+                    nf = alloc_fpr((p['n'], h), True, k, h_pin, w_cur); h_pin.add(nf)
+                    mf = alloc_fpr((p['m'], h), True, k, h_pin, w_cur); h_pin.add(mf)
+                    df = alloc_fpr((d, h), True, k, h_pin, w_cur)
+                    if op == 'fmla':
+                        emit_a(f'ps_madd {df}, {nf}, {mf}, {df}')
+                    else:  # fmls: ps_neg + ps_madd for bit-exact -0.0
+                        touched_fprs.add(SCR0)
+                        emit_a(f'ps_neg {SCR0}, {nf}')
+                        emit_a(f'ps_madd {df}, {SCR0}, {mf}, {df}')
+                elif op == 'rsqrts':
+                    uses_krsq = True
+                    touched_fprs.add(SCR0); touched_fprs.add(SCR1)
+                    nf = alloc_fpr((p['n'], h), True, k, h_pin, w_cur); h_pin.add(nf)
+                    mf = alloc_fpr((p['m'], h), True, k, h_pin, w_cur); h_pin.add(mf)
+                    df = alloc_fpr((d, h), False, k, h_pin, w_cur)
+                    emit_a(f'ps_mul {SCR0}, {nf}, {mf}')
+                    emit_a(f'psq_l {SCR1}, 0(%[krsq]), 0, 0')
+                    emit_a(f'ps_muls0 {SCR0}, {SCR0}, {SCR1}')
+                    emit_a(f'ps_merge11 {SCR1}, {SCR1}, {SCR1}')
+                    emit_a(f'ps_sub {df}, {SCR1}, {SCR0}')
+                elif op == 'recps':
+                    uses_krcp = True
+                    touched_fprs.add(SCR0); touched_fprs.add(SCR1)
+                    nf = alloc_fpr((p['n'], h), True, k, h_pin, w_cur); h_pin.add(nf)
+                    mf = alloc_fpr((p['m'], h), True, k, h_pin, w_cur); h_pin.add(mf)
+                    df = alloc_fpr((d, h), False, k, h_pin, w_cur)
+                    emit_a(f'ps_mul {SCR0}, {nf}, {mf}')
+                    emit_a(f'psq_l {SCR1}, 0(%[krcp]), 0, 0')
+                    emit_a(f'ps_merge00 {SCR1}, {SCR1}, {SCR1}')
+                    emit_a(f'ps_sub {df}, {SCR1}, {SCR0}')
+                dirty_pair.add((d, h))
+                w_cur.add((d, h))
+            if not q and v_width[d] == 4:
+                uses_kz = True
+                d1 = alloc_fpr((d, 1), False, k, set(), w_cur)
+                emit_a(f'psq_l {d1}, 0(%[kz]), 0, 0')
+                dirty_pair.add((d, 1))
+
+        # Store all live-out dirty pairs back into _psb.f
+        for pr in sorted(live_out_pairs):
+            if pr in dirty_pair and pr in pair_to_fpr:
+                emit_a(f'psq_st {pair_to_fpr[pr]}, {pair_off(*pr)}(%[buf]), 0, 0')
+
+        # Build deferred statements & exact original fallback statements
+        def _emit_orig_pc(pc_o):
+            if pc_o in adrp_fused:
+                fk, d_a, val_a = adrp_fused[pc_o]
+                assert fk == 'add'
+                return rw_fn(f'c->x[{d_a}] = {hx(val_a)};')
+            if pc_o in rodata_tbl_swizzle:
+                return self._emit_folded_tbl_c(rodata_tbl_swizzle[pc_o])
+            return rw_fn(self.lift(pc_o, turbo_mem=True).code)
+
+        def_stmts = [_emit_orig_pc(pc_d) for pc_d in sb['deferred']]
+        fb_stmts = [_emit_orig_pc(pc_o) for pc_o in sb['all_pcs']]
+
+        # Assemble #if PPC32 PS superblock + #else clean fallback
+        lines = []
+        lines.append('#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE')
+        lines.append('    {')
+        lines.append(f'        union {{ float f[{n_v}][4]; uint32_t u[{n_v}][4]; }} _psb __attribute__((aligned(16)));')
+        for v in stage_in:
+            s = slot_of[v]
+            if v_width[v] == 4:
+                lines.append(f'        ps_stage4_le(_psb.f[{s}], c->v[{v}].b);')
+            else:
+                lines.append(f'        ps_stage2_le(_psb.f[{s}], c->v[{v}].b);')
+        asm_body = '\\n\\t"\n            "'.join(asm_lines)
+        in_ops = ['[buf] "b" (_psb.f)']
+        if uses_kz:
+            in_ops.append('[kz] "b" (k_ps_zero)')
+        if uses_krsq:
+            in_ops.append('[krsq] "b" (k_ps_rsqrt)')
+        if uses_krcp:
+            in_ops.append('[krcp] "b" (k_ps_recps)')
+        clobs = [f'"fr{f}"' for f in sorted(touched_fprs)] + ['"memory"']
+        lines.append('        __asm__ volatile(')
+        lines.append(f'            "{asm_body}"')
+        lines.append('            :')
+        lines.append(f'            : {", ".join(in_ops)}')
+        lines.append(f'            : {", ".join(clobs)}')
+        lines.append('        );')
+        nan_checks = []
+        for v in live_out:
+            s = slot_of[v]
+            if v_width[v] == 4:
+                nan_checks.append(f'ps_nan4_check_swar(_psb.u[{s}][0], _psb.u[{s}][1], _psb.u[{s}][2], _psb.u[{s}][3])')
+            else:
+                nan_checks.append(f'ps_nan2_check_swar(_psb.u[{s}][0], _psb.u[{s}][1])')
+        lines.append(f'        uint32_t _ps_bad = {" | ".join(nan_checks)};')
+        lines.append('        if (__builtin_expect(_ps_bad == 0u, 1)) {')
+        for v in live_out:
+            s = slot_of[v]
+            if v_width[v] == 4:
+                lines.append(f'            ps_unstage4_le(c->v[{v}].b, _psb.f[{s}]);')
+            else:
+                lines.append(f'            ps_unstage2_le(c->v[{v}].b, _psb.f[{s}]);')
+        for ds in def_stmts:
+            lines.append(f'            {ds}')
+        lines.append('        } else {')
+        for fs in fb_stmts:
+            lines.append(f'            {fs}')
+        lines.append('        }')
+        lines.append('    }')
+        lines.append('#else')
+        for fs in fb_stmts:
+            lines.append(f'    {fs}')
+        lines.append('#endif')
+        return lines
+
     def _emit_hot_turbo_function(self, entry, end, labels, tables, all_labels, direct_ok,
                                  jump, ext_jump, refs, is_split_chunk=False, chunk_header=None,
                                  split_large_jt=False, disp_fn=None, chunk_entry_pcs=None,
-                                 allow_f32_fast=True, rtcache_targets=None, hot0_blr_mode=None):
+                                 allow_f32_fast=True, rtcache_targets=None, hot0_blr_mode=None,
+                                 split_f32_ok=False, rtcache_got_targets=None):
         """Emit a Wave 2 Turbo hot function (or split chunk) with:
         1. Hoisted `uint8_t * __restrict const mem = c->mem;`
         2. Local GPR caching (`_x0.._x30`, `_sp`) with exact CFG liveness + call/tail/ret flush safety
@@ -2606,8 +3157,10 @@ class Module:
                     if df['op'] == 'f32_cmp':
                         has_fcmp_s = True
 
-        # Enable native-BE float promotion + entry FPCR guard on unsplit functions with >= 4 scalar f32 ops
-        use_f32_fast = allow_f32_fast and (not is_split_chunk) and (not all_labels) and (not has_msr_fpcr) and (scalar_f32_count >= 4)
+        # Enable native-BE float promotion + entry FPCR guard on unsplit functions (>=4 ops) & split chunks (split_f32_ok, >=2 ops)
+        use_f32_fast = (allow_f32_fast and (not all_labels) and (not has_msr_fpcr) and
+                        (((not is_split_chunk) and (scalar_f32_count >= 4)) or
+                         (is_split_chunk and split_f32_ok and (scalar_f32_count >= 2))))
 
         # Pre-check ADRP peephole pairs so all analyses agree on fused pairs
         adrp_fused = {}  # a -> (kind, d, val_or_addr)
@@ -2725,7 +3278,25 @@ class Module:
                                 in_loop[pr] = True
                                 stack_l.append(pr)
 
-        # Cap promoted native-BE `float _sN` locals to <= 10 per function (ranked by loop/use weight)
+        # A5: Extract .rodata 16-byte TBL swizzles (always safe) and plan Paired-Singles superblocks
+        rodata_tbl_swizzle, rodata_mask_lds = self._extract_rodata_tbl_swizzles(bb_pcs, adrp_fused)
+        ps_sb_by_start = {}
+        ps_sb_all_pcs = set()
+        if (not all_labels) and (not has_msr_fpcr) and ((not is_split_chunk) or split_f32_ok):
+            ps_sb_by_start, ps_sb_all_pcs = self._plan_ps_superblocks(
+                nbb, bb_pcs, adrp_fused, rodata_tbl_swizzle, rodata_mask_lds
+            )
+            for pc_s, sb_d in ps_sb_by_start.items():
+                decoded_f32[pc_s] = {
+                    'op': 'canon_v_rw',
+                    'v_read': tuple(sorted(sb_d['fb_v_reads'])),
+                    'v_write': tuple(sorted(sb_d['fb_v_writes'])),
+                }
+                for pc_p in sb_d['all_pcs'][1:]:
+                    decoded_f32[pc_p] = {'op': 'canon_v_rw', 'v_read': (), 'v_write': ()}
+        use_fp_fast = use_f32_fast or bool(ps_sb_by_start)
+
+        # A4-B2: Uncapped 32-reg native-BE `float _s0.._s31` promotion (PPC750CL has 32 HW FPRs!)
         allowed_f32_regs = set()
         if use_f32_fast:
             f32_score = Counter()
@@ -2745,13 +3316,7 @@ class Module:
                         f32_score[df['d']] += w_mul
                         f32_score[df['n']] += w_mul
             ranked_f32 = sorted(f32_score, key=lambda r: (-f32_score[r], r))
-            # Cap promoted float locals (<= 14 if function has calls, <= 18 if leaf; PPC750CL has 32 HW FPRs, f0..f13 volatile!)
-            has_any_call = any(
-                self.lift(pc, turbo_mem=True).kind in ('bl', 'blr')
-                for bi_c in range(nbb) for pc in bb_pcs[bi_c]
-                if pc not in adrp_fused
-            )
-            allowed_f32_regs = set(ranked_f32[:(14 if has_any_call else 18)])
+            allowed_f32_regs = set(ranked_f32[:32])
             # Downgrade any decoded_f32 op touching a non-promoted float reg to canonical V-reg op
             for pc in list(decoded_f32.keys()):
                 df = decoded_f32[pc]
@@ -2808,7 +3373,8 @@ class Module:
             return ('got', sym, got)
 
         def classify_leaf(t):
-            if t == entry or not direct_ok(t):
+            # A4-B5: Cross-shard tiny-leaf inlining, strictly excluding HLE-overridden / NO_DIRECT_CALL VAs!
+            if t == entry or not self.in_text(t) or t in NO_DIRECT_CALL or t in EXCLUDE_FROM_HOT_EMIT or t in HOOKS:
                 return None
             return self.tiny_leaves.get(t)
 
@@ -2857,27 +3423,30 @@ class Module:
                     nzcv_live_in[i] = in_v
                     changed = True
 
-        # Plan flag fusions per basic block (adjacent AND small-gap up to 5 intervening insns!)
-        # fused_prod[prod_pc] = (cons_pc, prod_info, cons_info, is_adjacent, fc_id)
-        # fused_cons[cons_pc] = (prod_pc, prod_info, cons_info, is_adjacent, fc_id)
+        # Plan flag fusions per basic block (A4-B3: full-BB window, multi-consumer up to 4,
+        # CMP + CCMP/CCMN chain fusion, cross-BB single-hop CMP; CBZ/TBZ; B.cond, and dead-flag stripping!)
+        # fused_prod[prod_pc] = {'prod': prod, 'is_adj': bool, 'adj_cons': cons_or_None, 'adj_cons_pc': pc_or_None,
+        #                        'evals': [(cond, fc_id), ...]}
+        # fused_ccmp[cc_pc]   = {'ccmp': cc, 'in_fc': int, 'evals': [(cond, out_fc_id), ...]}
+        # fused_cons[cons_pc] = {'cons': cons, 'fc_id': int}
         fused_prod = {}
+        fused_ccmp = {}
         fused_cons = {}
         nzcv_dead_after_pc = set()
         fc_counter = 0
+        seed_bbs_f = {bb_idx[e] for e in (chunk_entry_pcs or (entry,)) if e in bb_idx} | ({0} if nbb > 0 else set())
+        bb_live_after = []
         for i in range(nbb):
             pcs = bb_pcs[i]
             n = len(pcs)
-            if n == 0:
-                continue
-            # Compute per-instruction nzcv_live_after within block i
-            live_after = [False] * n
+            la = [False] * n
             lv = nzcv_live_out[i]
             for idx in range(n - 1, -1, -1):
-                live_after[idx] = lv
+                la[idx] = lv
                 if not lv:
                     nzcv_dead_after_pc.add(pcs[idx])
                 pc = pcs[idx]
-                if pc in adrp_fused:
+                if pc in adrp_fused or pc in ps_sb_all_pcs:
                     continue
                 ins = self.lift(pc, turbo_mem=True)
                 r_f, w_f = _bb_nzcv_rw(pc, ins)
@@ -2885,12 +3454,39 @@ class Module:
                     lv = False
                 if r_f:
                     lv = True
-            if n < 2:
+            bb_live_after.append(la)
+
+        def _alloc_evals_for_cons(prod_d, cons_list_in):
+            """Allocate deduplicated (cond, fc_id) list for 1..4 consumers; returns (evals, cons_fc_ids) or None."""
+            nonlocal fc_counter
+            if not cons_list_in or len(cons_list_in) > 4:
+                return None
+            for _, _, c_d in cons_list_in:
+                if self._fused_cond_expr(prod_d, c_d['cond'], 'A', 'B') is None:
+                    return None
+            cond_to_fc = {}
+            evals = []
+            cons_fcs = []
+            for _, _, c_d in cons_list_in:
+                ck = c_d['cond']
+                if ck not in cond_to_fc:
+                    fid = fc_counter
+                    fc_counter += 1
+                    cond_to_fc[ck] = fid
+                    evals.append((ck, fid))
+                cons_fcs.append(cond_to_fc[ck])
+            return evals, cons_fcs
+
+        for i in range(nbb):
+            pcs = bb_pcs[i]
+            n = len(pcs)
+            if n == 0:
                 continue
+            live_after = bb_live_after[i]
             idx = 0
-            while idx < n - 1:
+            while idx < n:
                 pc = pcs[idx]
-                if pc in adrp_fused:
+                if pc in adrp_fused or pc in ps_sb_all_pcs or pc in fused_cons or pc in fused_ccmp:
                     idx += 1
                     continue
                 prod = self._decode_flag_producer(self.word(pc))
@@ -2898,36 +3494,166 @@ class Module:
                     idx += 1
                     continue
                 if prod['kind'] == 'fcmp_s':
-                    if not use_f32_fast or prod['rn'] not in allowed_f32_regs or (not prod['zero'] and prod['rm'] not in allowed_f32_regs):
+                    if (not use_f32_fast or prod['rn'] not in allowed_f32_regs
+                            or (not prod['zero'] and prod['rm'] not in allowed_f32_regs)):
                         idx += 1
                         continue
-                # Scan forward within same BB (up to 6 insns) for sole consumer
-                found = None
-                for j in range(idx + 1, min(n, idx + 7)):
+                # Scan entire remaining BB for consumers (1..4) or CCMP/CCMN chain -> consumers (1..4)
+                cons_list = []
+                ccmp_chain = []
+                cur_prod = prod
+                aborted = False
+                hit_writer = False
+                j = idx + 1
+                while j < n:
                     pc2 = pcs[j]
-                    if pc2 in adrp_fused:
+                    if pc2 in adrp_fused or pc2 in ps_sb_all_pcs:
+                        j += 1
                         continue
                     ins2 = self.lift(pc2, turbo_mem=True)
                     r2, w2 = _bb_nzcv_rw(pc2, ins2)
+                    if r2 and w2:
+                        # Potential CCMP/CCMN chain link (only if no prior consumers consumed cur_prod)
+                        cc = self._decode_ccmp(self.word(pc2)) if (not cons_list and len(ccmp_chain) < 4) else None
+                        if cc is not None and self._fused_cond_expr(cur_prod, cc['cond'], 'A', 'B') is not None:
+                            ccmp_chain.append((j, pc2, cc))
+                            cur_prod = cc
+                            j += 1
+                            continue
+                        aborted = True
+                        break
                     if r2:
                         cons = self._decode_flag_consumer(self.word(pc2), pc2)
-                        if cons is not None and not live_after[j]:
-                            if self._fused_cond_expr(prod, cons['cond'], 'A', 'B') is not None:
-                                found = (j, pc2, cons)
-                        break
+                        if cons is None or self._fused_cond_expr(cur_prod, cons['cond'], 'A', 'B') is None:
+                            aborted = True
+                            break
+                        cons_list.append((j, pc2, cons))
+                        if len(cons_list) > 4:
+                            aborted = True
+                            break
+                        if not live_after[j]:
+                            break
+                        j += 1
+                        continue
                     if w2:
+                        hit_writer = True
                         break
-                if found is not None:
-                    j, pc2, cons = found
-                    is_adj = (j == idx + 1)
-                    fc_id = -1 if is_adj else fc_counter
-                    if not is_adj:
-                        fc_counter += 1
-                    fused_prod[pc] = (pc2, prod, cons, is_adj, fc_id)
-                    fused_cons[pc2] = (pc, prod, cons, is_adj, fc_id)
-                    idx = j + 1
-                    continue
+                    j += 1
+
+                if not aborted and cons_list and not live_after[cons_list[-1][0]]:
+                    j_last = cons_list[-1][0]
+                    if not ccmp_chain and len(cons_list) == 1 and cons_list[0][0] == idx + 1:
+                        # Adjacent 1-to-1 fast inline fusion (zero _fc temp!)
+                        _, pc2, cons = cons_list[0]
+                        fused_prod[pc] = {'prod': prod, 'is_adj': True, 'adj_cons': cons, 'adj_cons_pc': pc2, 'evals': []}
+                        fused_cons[pc2] = {'cons': cons, 'fc_id': -1}
+                        idx = j_last + 1
+                        continue
+                    if not ccmp_chain:
+                        res = _alloc_evals_for_cons(prod, cons_list)
+                        if res is not None:
+                            evals, cons_fcs = res
+                            fused_prod[pc] = {'prod': prod, 'is_adj': False, 'adj_cons': None, 'adj_cons_pc': None, 'evals': evals}
+                            for (_, c_pc, c_d), fid in zip(cons_list, cons_fcs):
+                                fused_cons[c_pc] = {'cons': c_d, 'fc_id': fid}
+                            idx = j_last + 1
+                            continue
+                    else:
+                        # CMP + CCMP/CCMN (+ ...) + 1..4 consumers chain fusion!
+                        res = _alloc_evals_for_cons(cur_prod, cons_list)
+                        if res is not None:
+                            final_evals, cons_fcs = res
+                            chain_fc = fc_counter
+                            fc_counter += 1
+                            fused_prod[pc] = {
+                                'prod': prod, 'is_adj': False, 'adj_cons': None, 'adj_cons_pc': None,
+                                'evals': [(ccmp_chain[0][2]['cond'], chain_fc)],
+                            }
+                            for ci_k, (_, cc_pc, cc_d) in enumerate(ccmp_chain):
+                                if ci_k + 1 < len(ccmp_chain):
+                                    fused_ccmp[cc_pc] = {
+                                        'ccmp': cc_d, 'in_fc': chain_fc,
+                                        'evals': [(ccmp_chain[ci_k + 1][2]['cond'], chain_fc)],
+                                    }
+                                else:
+                                    fused_ccmp[cc_pc] = {
+                                        'ccmp': cc_d, 'in_fc': chain_fc,
+                                        'evals': final_evals,
+                                    }
+                            for (_, c_pc, c_d), fid in zip(cons_list, cons_fcs):
+                                fused_cons[c_pc] = {'cons': c_d, 'fc_id': fid}
+                            idx = j_last + 1
+                            continue
+
+                # Cross-BB single-hop fusion: CMP; ...; CBZ/CBNZ/TBZ/TBNZ (no NZCV); [BB i+1] ... B.cond/CSEL
+                if (not aborted and not cons_list and not ccmp_chain and not hit_writer
+                        and (not all_labels) and (i + 1 < nbb) and ((i + 1) not in seed_bbs_f)
+                        and bb_pred[i + 1] == [i] and live_after[n - 1]):
+                    last_pc_b = pcs[-1]
+                    lins_b = self.lift(last_pc_b, turbo_mem=True)
+                    r_lb, w_lb = _bb_nzcv_rw(last_pc_b, lins_b)
+                    if (lins_b.kind == 'bcond' and not r_lb and not w_lb
+                            and entry <= lins_b.target < end and lins_b.target in bb_idx
+                            and not nzcv_live_in[bb_idx[lins_b.target]]):
+                        pcs_n = bb_pcs[i + 1]
+                        la_n = bb_live_after[i + 1]
+                        c_next = []
+                        ok_n = True
+                        for jn, pcn in enumerate(pcs_n):
+                            if pcn in adrp_fused or pcn in ps_sb_all_pcs:
+                                continue
+                            if pcn in fused_cons or pcn in fused_ccmp or pcn in fused_prod:
+                                ok_n = False
+                                break
+                            insn = self.lift(pcn, turbo_mem=True)
+                            rn, wn = _bb_nzcv_rw(pcn, insn)
+                            if rn and wn:
+                                ok_n = False
+                                break
+                            if rn:
+                                cn = self._decode_flag_consumer(self.word(pcn), pcn)
+                                if cn is None or self._fused_cond_expr(prod, cn['cond'], 'A', 'B') is None:
+                                    ok_n = False
+                                    break
+                                c_next.append((jn, pcn, cn))
+                                if len(c_next) > 4:
+                                    ok_n = False
+                                    break
+                                if not la_n[jn]:
+                                    break
+                                continue
+                            if wn:
+                                break
+                        if ok_n and c_next and not la_n[c_next[-1][0]]:
+                            res_n = _alloc_evals_for_cons(prod, c_next)
+                            if res_n is not None:
+                                evals_n, fcs_n = res_n
+                                fused_prod[pc] = {'prod': prod, 'is_adj': False, 'adj_cons': None, 'adj_cons_pc': None, 'evals': evals_n}
+                                for (_, c_pc, c_d), fid in zip(c_next, fcs_n):
+                                    fused_cons[c_pc] = {'cons': c_d, 'fc_id': fid}
+                                idx = n
+                                continue
                 idx += 1
+
+        # A4-B3: Dead-flag stripping (strip dead CMP/CMN/TST/FCMP/CCMP/FCCMP; flag-free ADDS/SUBS/ANDS/BICS)
+        dead_strip_pcs = set()
+        dead_arith_pcs = {}
+        for pc in nzcv_dead_after_pc:
+            if pc in fused_prod or pc in fused_ccmp or pc in fused_cons or pc in adrp_fused or pc in ps_sb_all_pcs:
+                continue
+            w_d = self.word(pc)
+            pd = self._decode_flag_producer(w_d)
+            if pd is not None:
+                if pd['kind'] == 'fcmp_s' or pd['rd'] == 31:
+                    dead_strip_pcs.add(pc)
+                    if pd['kind'] == 'fcmp_s':
+                        decoded_f32.pop(pc, None)
+                else:
+                    dead_arith_pcs[pc] = pd
+            elif ((w_d & 0xFFE0FC07) == 0x1E602000 or    # FCMP double
+                  (w_d & 0x3FE00410) == 0x3A400000 or    # CCMP / CCMN
+                  (w_d & 0xFF200C00) == 0x1E200400):     # FCCMP s/d
+                dead_strip_pcs.add(pc)
 
         # Step 3: Exact GPR read/write, 32-bit pointer narrowing proof, register-budgeted promotion & CFG liveness
         used_gprs = set()
@@ -3047,10 +3773,13 @@ class Module:
         for bi in range(nbb):
             is_lp = in_loop[bi]
             for pc in bb_pcs[bi]:
+                if pc in dead_strip_pcs:
+                    insn_gpr_rw[pc] = (set(), set(), False, set())
+                    continue
                 if pc in adrp_fused:
                     kind, d, addr = adrp_fused[pc]
                     r_s, w_s, must_w = set(), {d}, {d}
-                    if kind == 'ld64' and addr == 0x029bc7d0:
+                    if kind == 'ld64' and addr in NO_INLINE_LD64_VAS:
                         has_ppc_calls = True
                     used_gprs.add(d)
                     written_gprs.add(d)
@@ -3081,14 +3810,17 @@ class Module:
                         has_arm_calls = True
                         has_ppc_calls = True
                     elif not has_ppc_calls:
-                        # Check if op emits an out-of-line C call (note: scalar f32 promoted ops don't!)
-                        df_chk = decoded_f32.get(pc) if use_f32_fast else None
-                        if df_chk is not None and df_chk['op'].startswith('f32_'):
-                            if df_chk['op'] == 'f32_toint' or (df_chk['op'] == 'f32_dp1' and df_chk['opc'] == 3):
+                        # Check if op emits an out-of-line C call (note: scalar f32 & PS superblocks don't!)
+                        if pc in ps_sb_all_pcs or pc in rodata_tbl_swizzle:
+                            pass
+                        else:
+                            df_chk = decoded_f32.get(pc) if use_f32_fast else None
+                            if df_chk is not None and df_chk['op'].startswith('f32_'):
+                                if (df_chk['op'] == 'f32_toint' and (df_chk['rm'] != 3 or df_chk['sf'] == 1)) or (df_chk['op'] == 'f32_dp1' and df_chk['opc'] == 3):
+                                    has_ppc_calls = True
+                            elif any(tok in ins.code for tok in _PPC_CALL_TOKS):
                                 has_ppc_calls = True
-                        elif any(tok in ins.code for tok in _PPC_CALL_TOKS):
-                            has_ppc_calls = True
-                    if pc in fused_prod and fused_prod[pc][1]['kind'] != 'fcmp_s' and 'sp' in (r_s | w_s):
+                    if pc in fused_prod and fused_prod[pc]['prod']['kind'] != 'fcmp_s' and 'sp' in (r_s | w_s):
                         sp_ok_u32 = False
                     # Check sp 32-bit safety
                     if sp_ok_u32 and 'sp' in (r_s | w_s):
@@ -3115,6 +3847,10 @@ class Module:
                         r_s, w_s, must_w, is_c = set(), {30}, {30}, False
                         has_ppc_calls = True
                         has_arm_calls = True
+                    elif plt_c and plt_c[0] == 'libc':
+                        r_s, w_s, must_w, is_c = set(), {0}, {0}, True
+                        has_arm_calls = True
+                        has_ppc_calls = True
                     elif plt_c and plt_c[0] in ('tls_get', 'hk_tls_get'):
                         r_s, w_s, must_w, is_c = {0}, {0}, {0}, False
                     elif plt_c and plt_c[0] == 'tls_set':
@@ -3173,13 +3909,26 @@ class Module:
         CALLEE_SAVED_GPRS = set(range(19, 30)) | {'sp'}
         CALL_INPUT_GPRS = set(range(9)) | CALLEE_SAVED_GPRS
 
+        def _libc_in_mask(sym):
+            if sym == 'strlen':
+                return {0}
+            if sym == 'strcmp':
+                return {0, 1}
+            return {0, 1, 2}
+
         def _call_input_mask(t, plt_c=None):
-            """Exact conservative GPR input mask for BL/tail-B to target t."""
+            """Exact conservative GPR input mask for BL/tail-B to target t (A4-B5 cross-shard & nn::os)."""
             if plt_c and plt_c[0] == 'libc':
-                return {0, 1, 2} | CALLEE_SAVED_GPRS
+                return _libc_in_mask(plt_c[1])
             if plt_c and plt_c[0] == 'sead_cs':
                 return {0} | CALLEE_SAVED_GPRS
-            if plt_c is None and direct_ok(t) and t not in self.scratch_in_targets and t not in self.setjmp:
+            if plt_c and plt_c[0] == 'got':
+                sym = plt_c[1]
+                if sym in NN_OS_NOARG_SYMS:
+                    return CALLEE_SAVED_GPRS
+                if sym in NN_OS_ARG0_SYMS:
+                    return {0} | CALLEE_SAVED_GPRS
+            if plt_c is None and t not in self.scratch_in_targets and t not in self.setjmp:
                 c_args = self.callee_arg_reads.get(t)
                 if c_args is not None:
                     return c_args | CALLEE_SAVED_GPRS
@@ -3193,6 +3942,8 @@ class Module:
                 plt_c = classify_plt(t)
                 if plt_c and plt_c[0] == 'cxa_guard_acquire':
                     return reg_set & ({0} | CALLEE_SAVED_GPRS)
+                if plt_c and plt_c[0] == 'libc':
+                    return reg_set & _libc_in_mask(plt_c[1])
                 if t in self.setjmp or t in self.scratch_in_targets:
                     return set(reg_set)
                 return reg_set & _call_input_mask(t, plt_c)
@@ -3212,7 +3963,7 @@ class Module:
                 if t in self.setjmp or t in self.scratch_in_targets:
                     return False
                 plt_c = classify_plt(t)
-                if plt_c and plt_c[0] == 'cxa_guard_acquire':
+                if plt_c and plt_c[0] in ('cxa_guard_acquire', 'libc'):
                     return False
                 return True
             return False
@@ -3251,8 +4002,11 @@ class Module:
                         b_exit[i] = set(abi_ret)
                     elif k == 'b' and not (entry <= last_ins.target < end):
                         t_e = resolve_t(last_ins.target)
-                        if direct_ok(t_e) and t_e not in self.scratch_in_targets and t_e not in self.setjmp and not rfa:
-                            b_exit[i] = reg_set & (_call_input_mask(t_e) | {30})
+                        plt_e = classify_plt(t_e)
+                        if plt_e and plt_e[0] == 'libc':
+                            b_exit[i] = reg_set & (abi_ret | _libc_in_mask(plt_e[1]))
+                        elif t_e not in self.scratch_in_targets and t_e not in self.setjmp and not rfa:
+                            b_exit[i] = reg_set & (_call_input_mask(t_e, plt_e) | {30})
                         else:
                             b_exit[i] = set(reg_set)
                     elif k == 'br':
@@ -3316,21 +4070,164 @@ class Module:
                     if r in CALLER_SAVED_GPRS:
                         call_crossings[r] += 1
 
-            # Wave 25 Exact Pointer-Only & 32-bit Narrowing Dataflow Pass (100% bit-exact!)
-            # Lattice: V_TOP=0 < V_SMALL=1 (<0x1000000) < V_PTR=2 (<0x50000000) < V_U32=3 (<2^32) < V_UNK=4
-            V_TOP, V_SMALL, V_PTR, V_U32, V_UNK = 0, 1, 2, 3, 4
+            # A3 Leap #1A Exact 7-Level Pointer/32-Bit Value Lattice + Pass 2 Backward need_hi32 + Pass 3 cpu_hi0
+            # Lattice: V_TOP=0 < V_ZERO=1 < V_SMALL=2 (<0x1000000) < V_NZPTR=3 ([0x1000,0x50000000))
+            #          < V_PTR=4 ([0,0x50000000)) < V_U32=5 (<2^32) < V_UNK=6
+            V_TOP, V_ZERO, V_SMALL, V_NZPTR, V_PTR, V_U32, V_UNK = 0, 1, 2, 3, 4, 5, 6
+
+            def _vjoin(a_v, b_v):
+                if a_v == V_TOP:
+                    return b_v
+                if b_v == V_TOP:
+                    return a_v
+                if a_v == b_v:
+                    return a_v
+                hi_v = a_v if a_v > b_v else b_v
+                if hi_v == V_NZPTR:
+                    return V_PTR  # V_ZERO/V_SMALL U V_NZPTR may be < 0x1000
+                return hi_v
+
+            def _classify_leap1a_ring(w_r, pc_r, ep_skip_r):
+                """Shared Pass 2 / Pass 3 classifier for 64-bit ring ops narrowable to pure 32-bit."""
+                if (pc_r in adrp_fused or pc_r in fused_prod or pc_r in fused_ccmp or pc_r in fused_cons
+                        or pc_r in dead_strip_pcs or pc_r in ps_sb_all_pcs
+                        or pc_r in prologue_save_regs or pc_r in epilogue_restore_regs):
+                    return None
+                if pc_r in dead_arith_pcs:
+                    da_p = dead_arith_pcs[pc_r]
+                    if not da_p['sf']:
+                        return None
+                    rd_r = da_p['rd']
+                    if rd_r >= 31:
+                        return None
+                    if (w_r & 0xBF800000) == 0xB1000000:  # ADDS/SUBS Xd, Xn/SP, #imm12
+                        rn_r = bits(w_r, 5, 5)
+                        if rn_r == 31 and not sp_ok_u32:
+                            return None
+                        return {'kind': 'addsub_imm', 'rd': rd_r, 'rn': rn_r, 'is_sub': bits(w_r, 30, 1),
+                                'imm': bits(w_r, 10, 12) << (12 if bits(w_r, 22, 1) else 0),
+                                'srcs': () if rn_r == 31 else (rn_r,)}
+                    if (w_r & 0xBFE00000) == 0xAB000000 and bits(w_r, 22, 2) == 0:  # ADDS/SUBS sh==0
+                        rn_r, rm_r, amt_r = bits(w_r, 5, 5), bits(w_r, 16, 5), bits(w_r, 10, 6)
+                        srcs_r = tuple(r for r in ((rn_r,) if amt_r >= 32 else (rn_r, rm_r)) if r < 31)
+                        return {'kind': 'addsub_sh0', 'rd': rd_r, 'rn': rn_r, 'rm': rm_r,
+                                'is_sub': bits(w_r, 30, 1), 'amt': amt_r, 'srcs': srcs_r}
+                    if (w_r & 0xBFE00000) == 0xAB200000 and bits(w_r, 10, 3) <= 4:  # ADDS/SUBS ext
+                        rn_r, rm_r = bits(w_r, 5, 5), bits(w_r, 16, 5)
+                        if rn_r == 31 and not sp_ok_u32:
+                            return None
+                        return {'kind': 'addsub_ext', 'rd': rd_r, 'rn': rn_r, 'rm': rm_r,
+                                'is_sub': bits(w_r, 30, 1), 'opt': bits(w_r, 13, 3), 'amt': bits(w_r, 10, 3),
+                                'srcs': tuple(r for r in (rn_r, rm_r) if r < 31)}
+                    if (w_r & 0xFF800000) == 0xF2000000:  # ANDS Xd, Xn, #imm
+                        try:
+                            imm_b, _ = decode_bit_masks(bits(w_r, 22, 1), bits(w_r, 10, 6), bits(w_r, 16, 6), 64, True)
+                        except Unsupported:
+                            return None
+                        rn_r = bits(w_r, 5, 5)
+                        return {'kind': 'bit_imm', 'rd': rd_r, 'rn': rn_r, 'opc': 0,
+                                'imm32': imm_b & 0xFFFFFFFF, 'srcs': (rn_r,) if rn_r < 31 else ()}
+                    if (w_r & 0xFF000000) == 0xEA000000 and bits(w_r, 22, 2) == 0:  # ANDS/BICS sh==0
+                        rn_r, rm_r, amt_r = bits(w_r, 5, 5), bits(w_r, 16, 5), bits(w_r, 10, 6)
+                        srcs_r = tuple(r for r in ((rn_r,) if amt_r >= 32 else (rn_r, rm_r)) if r < 31)
+                        return {'kind': 'bit_sh0', 'rd': rd_r, 'rn': rn_r, 'rm': rm_r,
+                                'opc': 0, 'N': bits(w_r, 21, 1), 'amt': amt_r, 'srcs': srcs_r}
+                    return None
+                # Non-WB LDR Xd, [ea]
+                if (w_r & 0xFFC00000) == 0xF9400000 or (w_r & 0xFFE00C00) in (0xF8400000, 0xF8600800):
+                    rd_r = w_r & 31
+                    if rd_r < 31 and rd_r not in ep_skip_r:
+                        return {'kind': 'ld64', 'rd': rd_r, 'srcs': ()}
+                    return None
+                # ADD/SUB Xd, Xn/SP, #imm12 (64-bit, non-flag)
+                if (w_r & 0xBF800000) == 0x91000000:
+                    rd_r, rn_r = w_r & 31, bits(w_r, 5, 5)
+                    if rd_r < 31 and (rn_r < 31 or sp_ok_u32):
+                        return {'kind': 'addsub_imm', 'rd': rd_r, 'rn': rn_r, 'is_sub': bits(w_r, 30, 1),
+                                'imm': bits(w_r, 10, 12) << (12 if bits(w_r, 22, 1) else 0),
+                                'srcs': () if rn_r == 31 else (rn_r,)}
+                    return None
+                # ADD/SUB Xd, Xn, Xm {, LSL #amt} (64-bit, sh==0)
+                if (w_r & 0xBFE00000) == 0x8B000000 and bits(w_r, 22, 2) == 0:
+                    rd_r, rn_r, rm_r, amt_r = w_r & 31, bits(w_r, 5, 5), bits(w_r, 16, 5), bits(w_r, 10, 6)
+                    if rd_r < 31:
+                        srcs_r = tuple(r for r in ((rn_r,) if amt_r >= 32 else (rn_r, rm_r)) if r < 31)
+                        return {'kind': 'addsub_sh0', 'rd': rd_r, 'rn': rn_r, 'rm': rm_r,
+                                'is_sub': bits(w_r, 30, 1), 'amt': amt_r, 'srcs': srcs_r}
+                    return None
+                # ADD/SUB Xd, Xn/SP, Rm, ext #amt (64-bit)
+                if (w_r & 0xBFE00000) == 0x8B200000 and bits(w_r, 10, 3) <= 4:
+                    rd_r, rn_r, rm_r = w_r & 31, bits(w_r, 5, 5), bits(w_r, 16, 5)
+                    if rd_r < 31 and (rn_r < 31 or sp_ok_u32):
+                        return {'kind': 'addsub_ext', 'rd': rd_r, 'rn': rn_r, 'rm': rm_r,
+                                'is_sub': bits(w_r, 30, 1), 'opt': bits(w_r, 13, 3), 'amt': bits(w_r, 10, 3),
+                                'srcs': tuple(r for r in (rn_r, rm_r) if r < 31)}
+                    return None
+                # MADD/MSUB/SMADDL/SMSUBL/UMADDL/UMSUBL (64-bit)
+                if (w_r & 0xFF000000) == 0x9B000000 and bits(w_r, 21, 3) in (0, 1, 5):
+                    rd_r, rn_r, rm_r, ra_r = w_r & 31, bits(w_r, 5, 5), bits(w_r, 16, 5), bits(w_r, 10, 5)
+                    if rd_r < 31:
+                        op31 = bits(w_r, 21, 3)
+                        # Note: for SMADDL/UMADDL, rn/rm are 32-bit; ra is 64-bit. All 3 only need lo32 mod 2^32!
+                        srcs_r = tuple(r for r in ((ra_r,) if op31 in (1, 5) else (rn_r, rm_r, ra_r)) if r < 31)
+                        return {'kind': 'madd64', 'rd': rd_r, 'rn': rn_r, 'rm': rm_r, 'ra': ra_r,
+                                'is_sub': bits(w_r, 15, 1), 'op31': op31, 'srcs': srcs_r}
+                    return None
+                # 64-bit bitwise shifted (AND/ORR/EOR/BIC/ORN/EON, sh==0)
+                if (w_r & 0x9F000000) == 0x8A000000 and bits(w_r, 29, 2) in (0, 1, 2) and bits(w_r, 22, 2) == 0:
+                    rd_r, rn_r, rm_r, amt_r = w_r & 31, bits(w_r, 5, 5), bits(w_r, 16, 5), bits(w_r, 10, 6)
+                    if rd_r < 31:
+                        srcs_r = tuple(r for r in ((rn_r,) if amt_r >= 32 else (rn_r, rm_r)) if r < 31)
+                        return {'kind': 'bit_sh0', 'rd': rd_r, 'rn': rn_r, 'rm': rm_r,
+                                'opc': bits(w_r, 29, 2), 'N': bits(w_r, 21, 1), 'amt': amt_r, 'srcs': srcs_r}
+                    return None
+                # 64-bit bitwise immediate (AND/ORR/EOR)
+                if (w_r & 0x9F800000) == 0x92000000 and bits(w_r, 29, 2) in (0, 1, 2):
+                    rd_r, rn_r = w_r & 31, bits(w_r, 5, 5)
+                    if rd_r < 31:
+                        try:
+                            imm_b, _ = decode_bit_masks(bits(w_r, 22, 1), bits(w_r, 10, 6), bits(w_r, 16, 6), 64, True)
+                        except Unsupported:
+                            return None
+                        return {'kind': 'bit_imm', 'rd': rd_r, 'rn': rn_r, 'opc': bits(w_r, 29, 2),
+                                'imm32': imm_b & 0xFFFFFFFF, 'imm64': imm_b,
+                                'srcs': (rn_r,) if rn_r < 31 else ()}
+                    return None
+                # 64-bit MOVZ / MOVN
+                if (w_r & 0x9F800000) == 0x92800000 and bits(w_r, 29, 2) in (0, 2):
+                    rd_r, hw_r, imm16_r = w_r & 31, bits(w_r, 21, 2), bits(w_r, 5, 16)
+                    if rd_r < 31:
+                        val64 = (imm16_r << (hw_r * 16)) if bits(w_r, 29, 2) == 2 else (~(imm16_r << (hw_r * 16)) & ones(64))
+                        return {'kind': 'movz64', 'rd': rd_r, 'val32': val64 & 0xFFFFFFFF, 'val64': val64, 'srcs': ()}
+                    return None
+                # Unfused 64-bit CSEL / CSINC / CSINV / CSNEG
+                if (w_r & 0xBFE00800) == 0x9A800000 and bits(w_r, 12, 4) < 14:
+                    rd_r, rn_r, rm_r = w_r & 31, bits(w_r, 5, 5), bits(w_r, 16, 5)
+                    if rd_r < 31:
+                        return {'kind': 'csel64', 'rd': rd_r, 'rn': rn_r, 'rm': rm_r,
+                                'cond': bits(w_r, 12, 4), 'op': bits(w_r, 30, 1), 'o2': bits(w_r, 10, 2),
+                                'srcs': tuple(r for r in (rn_r, rm_r) if r < 31)}
+                    return None
+                return None
+
             pc_info = {}     # pc -> (deref_r, zero32_r, ptr_r, hard64_r, defs, prop_edges)
+            leap1a_ring = {} # pc -> ring op descriptor (shared between Pass 2 & Pass 3!)
             null_chk_bb = {} # bi -> (reg, nz_target_bi)
             for bi in range(nbb):
                 pcs_b = bb_pcs[bi]
                 for p_i, pc in enumerate(pcs_b):
                     deref_r, zero32_r, ptr_r, hard64_r = set(), set(), set(), set()
                     defs = []        # (r, dkind, darg)
-                    prop_edges = []  # (rd, src, kind) where kind in ('mov', 'add_ptr', 'csel')
+                    prop_edges = []  # (rd, src, kind)
+                    if pc in dead_strip_pcs:
+                        pc_info[pc] = (deref_r, zero32_r, ptr_r, hard64_r, defs, prop_edges)
+                        continue
                     if pc in adrp_fused:
                         fk, d_a, addr_a = adrp_fused[pc]
                         if fk == 'add':
-                            if addr_a < 0x50000000:
+                            if 0x1000 <= addr_a < 0x50000000:
+                                defs.append((d_a, 'nzptr', None))
+                            elif addr_a < 0x50000000:
                                 defs.append((d_a, 'ptr', None))
                             elif addr_a < 0x100000000:
                                 defs.append((d_a, 'u32', None))
@@ -3339,7 +4236,7 @@ class Module:
                         elif fk == 'ld32':
                             defs.append((d_a, 'u32', None))
                         elif fk == 'ld64':
-                            if addr_a == 0x029bc7d0:
+                            if addr_a in NO_INLINE_LD64_VAS:
                                 defs.append((d_a, 'hard64_w', None))
                             elif addr_a in self.got_ptr_slots:
                                 defs.append((d_a, 'ptr', None))
@@ -3362,6 +4259,9 @@ class Module:
                             deref_r.add(rn_ls)
 
                     if k == 'op':
+                        ring_d = _classify_leap1a_ring(w, pc, ep_skip)
+                        if ring_d is not None:
+                            leap1a_ring[pc] = ring_d
                         bf_chk = self._decode_fast_bitfield(w)
                         sl_chk = self._decode_stp_ldp64(w)
                         if 'g_ld64_r(' in ins.code:
@@ -3373,7 +4273,8 @@ class Module:
                             if rd_g < 31:
                                 defs.append((rd_g, 'ptr', None))
                         elif pc in fused_prod:
-                            prod = fused_prod[pc][1]
+                            fp_d = fused_prod[pc]
+                            prod = fp_d['prod']
                             if prod['kind'] != 'fcmp_s':
                                 if prod['sf']:
                                     m_b32 = _RE_LIT64_CONST.match(prod['b']) if (prod['kind'] == 'ands' and not prod.get('inv_b')) else None
@@ -3381,16 +4282,15 @@ class Module:
                                         if prod['rd'] < 31:
                                             defs.append((prod['rd'], 'u32', None))
                                     elif prod['kind'] == 'subs' and prod['rd'] == 31 and re.fullmatch(r'c->x\[\d+\]', prod['a'].strip()):
-                                        # CMP Xn, #imm or CMP Xn, Xm (exact when operands have upper32 == 0!)
                                         ra = int(prod['a'].strip()[5:-1])
                                         pb_s = prod['b'].strip()
                                         m_pb_lit = _RE_LIT64_CONST.match(pb_s)
                                         m_pb_reg = re.fullmatch(r'c->x\[(\d+)\]', pb_s)
                                         if m_pb_lit is not None and int(m_pb_lit.group(1), 16) < 0x100000000:
                                             zero32_r.add(ra)
-                                            # Check pure null-check CMP Xn, #0 fused with B.EQ/B.NE at BB end!
-                                            if int(m_pb_lit.group(1), 16) == 0:
-                                                cons_pc, _, cons_f, is_adj_f, _ = fused_prod[pc]
+                                            if int(m_pb_lit.group(1), 16) == 0 and fp_d['is_adj']:
+                                                cons_f = fp_d['adj_cons']
+                                                cons_pc = fp_d['adj_cons_pc']
                                                 if cons_f['kind'] == 'bcond' and cons_f['cond'] in (0, 1) and cons_pc == pcs_b[-1]:
                                                     tgt_bi = bb_idx.get(cons_f['target'])
                                                     nz_bi = (bi + 1) if cons_f['cond'] == 0 else tgt_bi
@@ -3409,8 +4309,25 @@ class Module:
                                     self._check_code_gpr_64(prod['a'] + '; ' + prod['b'] + ';', hard64_r)
                                     if prod['rd'] < 31:
                                         defs.append((prod['rd'], 'u32', None))
+                        elif pc in fused_ccmp:
+                            cc_p = fused_ccmp[pc]['ccmp']
+                            if cc_p['sf']:
+                                if cc_p['kind'] == 'subs' and re.fullmatch(r'c->x\[\d+\]', cc_p['a'].strip()):
+                                    ra = int(cc_p['a'].strip()[5:-1])
+                                    pb_s = cc_p['b'].strip()
+                                    m_pb_lit = _RE_LIT64_CONST.match(pb_s)
+                                    m_pb_reg = re.fullmatch(r'c->x\[(\d+)\]', pb_s)
+                                    if m_pb_lit is not None and int(m_pb_lit.group(1), 16) < 0x100000000:
+                                        zero32_r.add(ra)
+                                    elif m_pb_reg is not None:
+                                        zero32_r.add(ra)
+                                        zero32_r.add(int(m_pb_reg.group(1)))
+                                    else:
+                                        self._check_code_gpr_64(cc_p['a'] + '; ' + cc_p['b'] + ';', hard64_r)
+                                else:
+                                    self._check_code_gpr_64(cc_p['a'] + '; ' + cc_p['b'] + ';', hard64_r)
                         elif pc in fused_cons:
-                            cons = fused_cons[pc][2]
+                            cons = fused_cons[pc]['cons']
                             if cons['kind'] == 'csel':
                                 if cons['sf']:
                                     rd_c, rn_c, rm_c = cons['rd'], cons['rn'], cons['rm']
@@ -3428,18 +4345,61 @@ class Module:
                                             defs.append((rd_c, 'hard64_w', None))
                                 elif cons['rd'] < 31:
                                     defs.append((cons['rd'], 'u32', None))
+                        elif pc in dead_arith_pcs:
+                            da_p = dead_arith_pcs[pc]
+                            rd_da = da_p['rd']
+                            if not da_p['sf']:
+                                if rd_da < 31:
+                                    defs.append((rd_da, 'u32', None))
+                            else:
+                                # Flag-free 64-bit arithmetic (ring op if classified above)
+                                if rd_da < 31:
+                                    m_b32 = _RE_LIT64_CONST.match(da_p['b']) if (da_p['kind'] == 'ands' and not da_p.get('inv_b')) else None
+                                    if m_b32 is not None and int(m_b32.group(1), 16) < 0x100000000:
+                                        defs.append((rd_da, 'u32', None))
+                                    elif (w & 0xFF800000) == 0xB1000000:  # ADDS imm12
+                                        rn_i = bits(w, 5, 5)
+                                        if rn_i == 31:
+                                            defs.append((rd_da, 'nzptr' if sp_ok_u32 else 'hard64_w', None))
+                                        else:
+                                            ptr_r.add(rn_i)
+                                            defs.append((rd_da, 'add_ptr', rn_i))
+                                            prop_edges.append((rd_da, rn_i, 'add_ptr'))
+                                    elif (w & 0xFF800000) == 0xF1000000:  # SUBS imm12
+                                        rn_i = bits(w, 5, 5)
+                                        imm_s = bits(w, 10, 12) << (12 if bits(w, 22, 1) else 0)
+                                        if rn_i == 31:
+                                            defs.append((rd_da, ('nzptr' if imm_s <= 0xFFF else 'ptr') if sp_ok_u32 else 'hard64_w', None))
+                                        else:
+                                            defs.append((rd_da, 'sub_ptr_imm', (rn_i, imm_s)))
+                                            prop_edges.append((rd_da, rn_i, 'sub_ptr_imm'))
+                                    else:
+                                        defs.append((rd_da, 'unknown_can_d1', None))
                         elif use_f32_fast and pc in decoded_f32 and decoded_f32[pc]['op'].startswith('f32_'):
                             df = decoded_f32[pc]
                             op = df['op']
                             if op in ('f32_ld_x', 'f32_st_x'):
-                                if df['rm'] < 31 and df['option'] not in (2, 6):
-                                    hard64_r.add(df['rm'])
+                                pass  # A3: reg-offset index only uses (uint32_t)rm << sh, never hard64!
                             elif op in ('f32_ld_s', 'f32_st_s'):
                                 if df['kind'] in (1, 3) and df['rn'] < 31:
-                                    hard64_r.add(df['rn'])
+                                    off_s = sext(df['imm9'], 9)
+                                    rn_w = df['rn']
+                                    if off_s >= 0:
+                                        defs.append((rn_w, 'add_ptr', rn_w))
+                                        prop_edges.append((rn_w, rn_w, 'add_ptr'))
+                                    else:
+                                        defs.append((rn_w, 'sub_ptr_imm', (rn_w, -off_s)))
+                                        prop_edges.append((rn_w, rn_w, 'sub_ptr_imm'))
                             elif op in ('f32_ldp', 'f32_stp'):
                                 if df['mode'] in (1, 3) and df['rn'] < 31:
-                                    hard64_r.add(df['rn'])
+                                    off_p = sext(df['imm7'], 7) << 2
+                                    rn_w = df['rn']
+                                    if off_p >= 0:
+                                        defs.append((rn_w, 'add_ptr', rn_w))
+                                        prop_edges.append((rn_w, rn_w, 'add_ptr'))
+                                    else:
+                                        defs.append((rn_w, 'sub_ptr_imm', (rn_w, -off_p)))
+                                        prop_edges.append((rn_w, rn_w, 'sub_ptr_imm'))
                             elif op == 'f32_fromint' and df['sf'] and df['n'] < 31:
                                 hard64_r.add(df['n'])
                             elif op == 'f32_toint' and df['d'] < 31:
@@ -3448,7 +4408,14 @@ class Module:
                                 defs.append((df['d'], 'u32', None))
                         elif sl_chk is not None:
                             if sl_chk['mode'] in (1, 3) and sl_chk['rn'] < 31:
-                                hard64_r.add(sl_chk['rn'])
+                                rn_w = sl_chk['rn']
+                                off_p = sl_chk['off']
+                                if off_p >= 0:
+                                    defs.append((rn_w, 'add_ptr', rn_w))
+                                    prop_edges.append((rn_w, rn_w, 'add_ptr'))
+                                else:
+                                    defs.append((rn_w, 'sub_ptr_imm', (rn_w, -off_p)))
+                                    prop_edges.append((rn_w, rn_w, 'sub_ptr_imm'))
                             if sl_chk['L'] == 0:
                                 for rt_s in (sl_chk['rt'], sl_chk['rt2']):
                                     if rt_s < 31 and rt_s not in pr_skip:
@@ -3457,6 +4424,18 @@ class Module:
                                 for rt_l in (sl_chk['rt'], sl_chk['rt2']):
                                     if rt_l < 31 and rt_l not in ep_skip:
                                         defs.append((rt_l, 'unknown_can_d1', None))
+                        elif (op0_w & 0b0101) == 0b0100 and bits(w, 26, 1) == 0 and bits(w, 24, 6) == 0b001000:
+                            # A3: ldx/stx/lda/stl exclusive & acquire/release (base rn is dereferenced, NEVER hard64!)
+                            sz_e, o2_e, L_e, rs_e, rt_e = (bits(w, 30, 2), bits(w, 23, 1), bits(w, 22, 1),
+                                                           bits(w, 16, 5), bits(w, 0, 5))
+                            if L_e:
+                                if rt_e < 31:
+                                    defs.append((rt_e, 'u32' if sz_e < 3 else 'unknown_can_d1', None))
+                            else:
+                                if sz_e == 3 and rt_e < 31:
+                                    zero32_r.add(rt_e)
+                                if o2_e == 0 and rs_e < 31:
+                                    defs.append((rs_e, 'u32', None))
                         elif bf_chk is not None:
                             if bf_chk['rn_needs_64'] and bf_chk['rn'] < 31:
                                 hard64_r.add(bf_chk['rn'])
@@ -3467,7 +4446,9 @@ class Module:
                             if rd_a < 31:
                                 imm_a = sext((bits(w, 5, 19) << 2) | bits(w, 29, 2), 21)
                                 val_a = (((pc & ~0xFFF) + (imm_a << 12)) if (w & 0x80000000) else (pc + imm_a)) & 0xFFFFFFFFFFFFFFFF
-                                defs.append((rd_a, 'ptr' if val_a < 0x50000000 else ('u32' if val_a < 0x100000000 else 'hard64_w'), None))
+                                defs.append((rd_a, 'nzptr' if 0x1000 <= val_a < 0x50000000 else ('ptr' if val_a < 0x50000000 else ('u32' if val_a < 0x100000000 else 'hard64_w')), None))
+                        elif (w & 0x7FE0FFE0) == 0x2A0003E0 and (w & 31) < 31 and bits(w, 16, 5) == 31:  # MOV Wd/Xd, WZR/XZR -> V_ZERO
+                            defs.append((w & 31, 'zero', None))
                         elif (w & 0xFFE0FFE0) == 0xAA0003E0 and (w & 31) < 31 and bits(w, 16, 5) < 31:  # MOV Xd, Xm
                             rd_m, rm_m = w & 31, bits(w, 16, 5)
                             defs.append((rd_m, 'mov', rm_m))
@@ -3475,41 +4456,98 @@ class Module:
                         elif (w & 0xFF800000) == 0x91000000 and (w & 31) < 31:  # ADD Xd, Xn/SP, #imm12
                             rd_i, rn_i = w & 31, bits(w, 5, 5)
                             if rn_i == 31:
-                                defs.append((rd_i, 'ptr' if sp_ok_u32 else 'hard64_w', None))
+                                defs.append((rd_i, 'nzptr' if sp_ok_u32 else 'hard64_w', None))
                             else:
                                 ptr_r.add(rn_i)
                                 defs.append((rd_i, 'add_ptr', rn_i))
                                 prop_edges.append((rd_i, rn_i, 'add_ptr'))
+                        elif (w & 0xFF800000) == 0xD1000000 and (w & 31) < 31:  # SUB Xd, Xn/SP, #imm12
+                            rd_i, rn_i = w & 31, bits(w, 5, 5)
+                            imm_s = bits(w, 10, 12) << (12 if bits(w, 22, 1) else 0)
+                            if rn_i == 31:
+                                defs.append((rd_i, ('nzptr' if imm_s <= 0xFFF else 'ptr') if sp_ok_u32 else 'hard64_w', None))
+                            else:
+                                defs.append((rd_i, 'sub_ptr_imm', (rn_i, imm_s)))
+                                prop_edges.append((rd_i, rn_i, 'sub_ptr_imm'))
                         elif (w & 0xFFE0FC00) == 0x8B000000 and (w & 31) < 31 and bits(w, 5, 5) < 31 and bits(w, 16, 5) < 31:
                             # ADD Xd, Xn, Xm (unshifted 64-bit reg+reg ADD: exact 32-bit when V_PTR + V_SMALL!)
                             rd_a, rn_a, rm_a = w & 31, bits(w, 5, 5), bits(w, 16, 5)
                             defs.append((rd_a, 'add_reg_ptr', (rn_a, rm_a)))
                             prop_edges.append((rd_a, rn_a, 'add_reg_ptr'))
                             prop_edges.append((rd_a, rm_a, 'add_reg_ptr'))
-                        elif (w & 0x7F800000) == 0x52800000 and (w & 31) < 31 and bits(w, 21, 2) == 0:  # MOVZ Wd/Xd, #imm16 (hw=0 -> < 0x10000)
-                            defs.append((w & 31, 'small', None))
+                        elif (w & 0x7F800000) == 0x52800000 and (w & 31) < 31 and bits(w, 21, 2) == 0:  # MOVZ Wd/Xd, #imm16 (hw=0)
+                            imm16_z = bits(w, 5, 16)
+                            defs.append((w & 31, 'zero' if imm16_z == 0 else 'small', None))
                         elif (w & 0xFF800000) == 0x72800000 and (w & 31) < 31 and bits(w, 21, 2) == 1 and bits(w, 5, 16) < 0x100:  # MOVK Wd, #imm<0x100, LSL #16
                             defs.append((w & 31, 'movk_small', w & 31))
                         elif (w & 0xFFC00000) == 0xF9400000 or (w & 0xFFE00C00) in (0xF8400000, 0xF8600800):  # non-wb LDR Xd
                             rd_l = w & 31
                             if rd_l < 31 and rd_l not in ep_skip:
                                 defs.append((rd_l, 'unknown_can_d1', None))
-                        elif (w & 0xFFE00400) == 0xF8400400 and bits(w, 10, 2) in (1, 3):  # wb LDR Xd
+                        elif (w & 0xFFE00400) == 0xF8400400 and bits(w, 10, 2) in (1, 3):  # wb LDR Xd (A3: no hard64 on rn!)
                             rn_l, rd_l = bits(w, 5, 5), w & 31
+                            off_l = sext(bits(w, 12, 9), 9)
                             if rn_l < 31:
-                                hard64_r.add(rn_l)
+                                if off_l >= 0:
+                                    defs.append((rn_l, 'add_ptr', rn_l))
+                                    prop_edges.append((rn_l, rn_l, 'add_ptr'))
+                                else:
+                                    defs.append((rn_l, 'sub_ptr_imm', (rn_l, -off_l)))
+                                    prop_edges.append((rn_l, rn_l, 'sub_ptr_imm'))
                             if rd_l < 31 and rd_l not in ep_skip:
                                 defs.append((rd_l, 'unknown_can_d1', None))
                         elif (w & 0xFFC00000) == 0xF9000000 or (w & 0xFFE00C00) in (0xF8000000, 0xF8200800):  # non-wb STR Xt
                             rt_s = w & 31
                             if rt_s < 31 and rt_s not in pr_skip:
                                 zero32_r.add(rt_s)
-                        elif (w & 0xFFE00400) == 0xF8000400 and bits(w, 10, 2) in (1, 3):  # wb STR Xt
+                        elif (w & 0xFFE00400) == 0xF8000400 and bits(w, 10, 2) in (1, 3):  # wb STR Xt (A3: no hard64 on rn!)
                             rn_s, rt_s = bits(w, 5, 5), w & 31
+                            off_s = sext(bits(w, 12, 9), 9)
                             if rn_s < 31:
-                                hard64_r.add(rn_s)
+                                if off_s >= 0:
+                                    defs.append((rn_s, 'add_ptr', rn_s))
+                                    prop_edges.append((rn_s, rn_s, 'add_ptr'))
+                                else:
+                                    defs.append((rn_s, 'sub_ptr_imm', (rn_s, -off_s)))
+                                    prop_edges.append((rn_s, rn_s, 'sub_ptr_imm'))
                             if rt_s < 31 and rt_s not in pr_skip:
                                 zero32_r.add(rt_s)
+                        elif (op0_w & 0b0101) == 0b0100 and bits(w, 27, 3) == 0b111 and bits(w, 24, 2) == 0 and bits(w, 21, 1) == 0 and bits(w, 10, 2) in (1, 3):
+                            # A3: Any other WB LDR/STR (8/16/32-bit GPR or SIMD B/H/S/D/Q) -> rn is pointer WB, NOT hard64!
+                            rn_w = bits(w, 5, 5)
+                            off_w = sext(bits(w, 12, 9), 9)
+                            if rn_w < 31:
+                                if off_w >= 0:
+                                    defs.append((rn_w, 'add_ptr', rn_w))
+                                    prop_edges.append((rn_w, rn_w, 'add_ptr'))
+                                else:
+                                    defs.append((rn_w, 'sub_ptr_imm', (rn_w, -off_w)))
+                                    prop_edges.append((rn_w, rn_w, 'sub_ptr_imm'))
+                            if bits(w, 26, 1) == 0:
+                                opc_ls, sz_ls, rt_ls = bits(w, 22, 2), bits(w, 30, 2), w & 31
+                                if opc_ls == 1 and rt_ls < 31:
+                                    defs.append((rt_ls, 'u32', None))
+                                elif opc_ls in (2, 3) and rt_ls < 31:
+                                    defs.append((rt_ls, 'hard64_w' if opc_ls == 2 else 'u32', None))
+                        elif (op0_w & 0b0101) == 0b0100 and bits(w, 27, 3) == 0b101 and bits(w, 23, 2) in (1, 3):
+                            # A3: WB 32-bit/SIMD LDP/STP -> rn is pointer WB, NOT hard64!
+                            rn_w = bits(w, 5, 5)
+                            is_sim_p = bits(w, 26, 1)
+                            opc_p = bits(w, 30, 2)
+                            sc_p = (2 + opc_p) if is_sim_p else (3 if opc_p == 2 else 2)
+                            off_p = sext(bits(w, 15, 7), 7) << sc_p
+                            if rn_w < 31:
+                                if off_p >= 0:
+                                    defs.append((rn_w, 'add_ptr', rn_w))
+                                    prop_edges.append((rn_w, rn_w, 'add_ptr'))
+                                else:
+                                    defs.append((rn_w, 'sub_ptr_imm', (rn_w, -off_p)))
+                                    prop_edges.append((rn_w, rn_w, 'sub_ptr_imm'))
+                            if not is_sim_p and bits(w, 22, 1) == 1:
+                                dk_p = 'hard64_w' if opc_p == 1 else 'u32'
+                                for rt_p in (w & 31, bits(w, 10, 5)):
+                                    if rt_p < 31:
+                                        defs.append((rt_p, dk_p, None))
                         elif _RE_TURBO_LDA.match(ins.code.strip()):
                             m_lda = _RE_TURBO_LDA.match(ins.code.strip())
                             rd_t = int(m_lda.group(1))
@@ -3535,7 +4573,6 @@ class Module:
                             for ww in w_s:
                                 if isinstance(ww, int):
                                     if ww in tmp_n64:
-                                        # Allow D1 pointer proof on 64-bit ADD/SUB/MADD pointer arithmetic (e.g. array indexing)!
                                         can_d1 = (bits(w, 25, 4) & 0b0111) == 0b0101 and (bits(w, 24, 4) == 0b1011)
                                         defs.append((ww, 'unknown_can_d1' if can_d1 else 'unknown_no_d1', None))
                                     else:
@@ -3586,49 +4623,83 @@ class Module:
                             deref_r.add(rn_b)
                     pc_info[pc] = (deref_r, zero32_r, ptr_r, hard64_r, defs, prop_edges)
 
-            # Rule D1: Straight-line (or pure null-check) unconditional dereference proof
+            # A3 Rules D1a (V_NZPTR), D1b (null-checked V_PTR), D1c (bounded ADD/SUB #imm<=0xFFF alias!)
+            # Stops alias tracking on hard64_r reads (prevents mistaking tagged pointers for 32-bit ptrs!).
             def _is_d1_ptr(bi_start, idx_start, reg0):
-                if is_split_chunk:
-                    return False
                 def _scan_bb(bi_s, i_s, aliases_in):
-                    al = set(aliases_in)
+                    al = dict(aliases_in)  # reg -> bounded signed offset from reg0 (in [-0xFFF, +0xFFF])
                     pcs_s = bb_pcs[bi_s]
                     for j in range(i_s, len(pcs_s)):
                         pc_j = pcs_s[j]
-                        dr_j, _, _, _, defs_j, _ = pc_info[pc_j]
-                        if dr_j & al:
-                            return True, al
-                        r_j, w_j, is_c_j, _ = insn_gpr_rw[pc_j]
+                        dr_j, _, _, h64_j, defs_j, _ = pc_info[pc_j]
+                        # Check dereference BEFORE killing on h64_j
+                        for r_dr in dr_j:
+                            if r_dr in al:
+                                return (V_NZPTR if al[r_dr] == 0 else V_PTR), al
+                        # Stop tracking any alias read as hard64 (e.g. bit-63 tag test / LSR #32)
+                        if h64_j:
+                            for r_h in h64_j:
+                                al.pop(r_h, None)
+                            if not al:
+                                return 0, al
+                        _, w_j, is_c_j, _ = insn_gpr_rw[pc_j]
                         if is_c_j:
                             ins_j = self.lift(pc_j, turbo_mem=True)
                             if _is_standard_call(ins_j):
-                                al -= CALLER_SAVED_GPRS
+                                for rc_s in CALLER_SAVED_GPRS:
+                                    al.pop(rc_s, None)
+                            elif ins_j.kind == 'bl':
+                                plt_j = classify_plt(resolve_t(ins_j.target))
+                                if plt_j and plt_j[0] == 'libc':
+                                    if plt_j[1] not in ('memcpy', 'memmove', 'memset'):
+                                        al.pop(0, None)
+                                else:
+                                    al.clear()
                             else:
                                 al.clear()
                         else:
-                            # Propagate MOV Xd, Xsrc into alias set before removing overwritten regs
-                            mov_add = set()
+                            # Propagate MOV and D1c bounded ADD/SUB #imm12 <= 0xFFF aliases
+                            new_al = {}
+                            w_j_raw = self.word(pc_j)
                             for rd_d, dk_d, da_d in defs_j:
                                 if dk_d == 'mov' and da_d in al:
-                                    mov_add.add(rd_d)
-                            al -= w_j
-                            al -= epilogue_restore_regs.get(pc_j, set())
-                            al |= mov_add
+                                    new_al[rd_d] = al[da_d]
+                                elif dk_d == 'add_ptr' and da_d in al and (w_j_raw & 0xFF800000) == 0x91000000:
+                                    imm_c = bits(w_j_raw, 10, 12) << (12 if bits(w_j_raw, 22, 1) else 0)
+                                    no = al[da_d] + imm_c
+                                    if -0xFFF <= no <= 0xFFF:
+                                        new_al[rd_d] = no
+                                elif dk_d == 'sub_ptr_imm' and da_d[0] in al:
+                                    no = al[da_d[0]] - da_d[1]
+                                    if -0xFFF <= no <= 0xFFF:
+                                        new_al[rd_d] = no
+                            for rw_r in w_j:
+                                al.pop(rw_r, None)
+                            for ep_r in epilogue_restore_regs.get(pc_j, ()):
+                                al.pop(ep_r, None)
+                            al.update(new_al)
                         if not al:
-                            return False, al
-                    return False, al
-                hit, al_end = _scan_bb(bi_start, idx_start, {reg0})
+                            return 0, al
+                    return 0, al
+                hit, al_end = _scan_bb(bi_start, idx_start, {reg0: 0})
                 if hit:
-                    return True
-                nc = null_chk_bb.get(bi_start)
-                if nc is not None and nc[0] in al_end:
-                    hit2, _ = _scan_bb(nc[1], 0, al_end)
-                    if hit2:
-                        return True
-                return False
+                    return hit
+                if not is_split_chunk:
+                    nc = null_chk_bb.get(bi_start)
+                    if nc is not None and nc[0] in al_end and al_end[nc[0]] == 0:
+                        hit2, _ = _scan_bb(nc[1], 0, al_end)
+                        if hit2:
+                            return V_PTR  # D1b: value may be 0 before null-check, so V_PTR (not V_NZPTR)
+                return 0
 
-            d1_entry_ptr = {r for r in range(31) if r in raw_in[0] and _is_d1_ptr(0, 0, r)} if (nbb > 0 and not is_split_chunk) else set()
-            d1_def_ptr = set()
+            d1_entry_ptr = {}
+            if nbb > 0 and not is_split_chunk:
+                for r in range(31):
+                    if r in raw_in[0]:
+                        dv = _is_d1_ptr(0, 0, r)
+                        if dv:
+                            d1_entry_ptr[r] = dv
+            d1_def_ptr = {}  # (pc, r) -> V_NZPTR or V_PTR
             for bi in range(nbb):
                 pcs_b = bb_pcs[bi]
                 for p_i, pc in enumerate(pcs_b):
@@ -3636,12 +4707,16 @@ class Module:
                     _, _, is_c_p, _ = insn_gpr_rw[pc]
                     if is_c_p:
                         ins_c = self.lift(pc, turbo_mem=True)
-                        if _is_standard_call(ins_c) and _is_d1_ptr(bi, p_i + 1, 0):
-                            d1_def_ptr.add((pc, 0))
+                        if _is_standard_call(ins_c):
+                            dv = _is_d1_ptr(bi, p_i + 1, 0)
+                            if dv:
+                                d1_def_ptr[(pc, 0)] = dv
                     else:
                         for rd_d, dk_d, _ in defs_p:
-                            if dk_d in ('unknown_can_d1', 'add_ptr', 'add_reg_ptr', 'csel') and _is_d1_ptr(bi, p_i + 1, rd_d):
-                                d1_def_ptr.add((pc, rd_d))
+                            if dk_d in ('unknown_can_d1', 'add_ptr', 'sub_ptr_imm', 'add_reg_ptr', 'csel'):
+                                dv = _is_d1_ptr(bi, p_i + 1, rd_d)
+                                if dv:
+                                    d1_def_ptr[(pc, rd_d)] = dv
 
             # Forward lattice (val_in[bi][0..30], md_in[bi])
             def _step_ptr_pc(pc, st, md):
@@ -3656,6 +4731,12 @@ class Module:
                             st[0] = V_U32
                             md.add(0)
                             return
+                        if plt_c and plt_c[0] == 'libc':
+                            lm = _libc_in_mask(plt_c[1])
+                            md -= (lm | {0})
+                            if plt_c[1] not in ('memcpy', 'memmove', 'memset'):
+                                st[0] = d1_def_ptr.get((pc, 0), V_UNK)
+                            return
                         if t_c in self.setjmp or t_c in self.scratch_in_targets:
                             for r_i in range(31):
                                 st[r_i] = V_UNK
@@ -3665,13 +4746,13 @@ class Module:
                         for r_i in CALLER_SAVED_GPRS:
                             st[r_i] = V_UNK
                         if (pc, 0) in d1_def_ptr:
-                            st[0] = V_PTR
+                            st[0] = d1_def_ptr[(pc, 0)]
                     elif ins_c.kind == 'blr':
                         md -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
                         for r_i in CALLER_SAVED_GPRS:
                             st[r_i] = V_UNK
                         if (pc, 0) in d1_def_ptr:
-                            st[0] = V_PTR
+                            st[0] = d1_def_ptr[(pc, 0)]
                     else:  # rt_svc
                         for r_i in range(31):
                             st[r_i] = V_UNK
@@ -3679,33 +4760,53 @@ class Module:
                     return
                 new_vals = []
                 for rd_d, dk_d, da_d in defs_p:
-                    if dk_d == 'small':
+                    d1_v = d1_def_ptr.get((pc, rd_d), 0)
+                    if dk_d == 'zero':
+                        nv = V_ZERO
+                    elif dk_d == 'small':
                         nv = V_SMALL
                     elif dk_d == 'movk_small':
-                        nv = V_SMALL if st[da_d] == V_SMALL else V_U32
+                        nv = V_SMALL if st[da_d] <= V_SMALL else V_U32
+                    elif dk_d == 'nzptr':
+                        nv = V_NZPTR
                     elif dk_d == 'ptr':
                         nv = V_PTR
                     elif dk_d == 'u32':
                         nv = V_U32
                     elif dk_d == 'mov':
-                        nv = st[da_d] if da_d < 31 else V_SMALL
+                        nv = st[da_d] if da_d < 31 else V_ZERO
                     elif dk_d == 'add_ptr':
-                        nv = V_PTR if (st[da_d] <= V_PTR or (pc, rd_d) in d1_def_ptr) else V_UNK
+                        if st[da_d] == V_NZPTR:
+                            nv = V_NZPTR
+                        elif st[da_d] <= V_PTR:
+                            nv = V_PTR
+                        elif d1_v:
+                            nv = d1_v
+                        else:
+                            nv = V_UNK
+                    elif dk_d == 'sub_ptr_imm':
+                        src_r, imm_s = da_d
+                        if st[src_r] == V_NZPTR and imm_s <= 0xFFF:
+                            nv = V_PTR
+                        elif d1_v:
+                            nv = d1_v
+                        else:
+                            nv = V_UNK
                     elif dk_d == 'add_reg_ptr':
                         s1, s2 = st[da_d[0]], st[da_d[1]]
-                        if (s1 <= V_PTR and s2 == V_SMALL) or (s2 <= V_PTR and s1 == V_SMALL):
-                            nv = V_PTR
-                        elif (pc, rd_d) in d1_def_ptr:
-                            nv = V_PTR
+                        if (s1 <= V_PTR and s2 <= V_SMALL) or (s2 <= V_PTR and s1 <= V_SMALL):
+                            nv = V_NZPTR if (s1 == V_NZPTR or s2 == V_NZPTR) else V_PTR
+                        elif d1_v:
+                            nv = d1_v
                         else:
                             nv = V_UNK
                     elif dk_d == 'csel':
-                        s1 = V_SMALL if da_d[0] == 31 else st[da_d[0]]
-                        s2 = V_SMALL if da_d[1] == 31 else st[da_d[1]]
-                        sv = s1 if s1 >= s2 else s2
-                        nv = V_PTR if (sv == V_UNK and (pc, rd_d) in d1_def_ptr) else sv
+                        s1 = V_ZERO if da_d[0] == 31 else st[da_d[0]]
+                        s2 = V_ZERO if da_d[1] == 31 else st[da_d[1]]
+                        sv = _vjoin(s1, s2)
+                        nv = d1_v if (sv == V_UNK and d1_v) else sv
                     elif dk_d == 'unknown_can_d1':
-                        nv = V_PTR if (pc, rd_d) in d1_def_ptr else V_UNK
+                        nv = d1_v if d1_v else V_UNK
                     else:
                         nv = V_UNK
                     new_vals.append((rd_d, nv))
@@ -3724,7 +4825,7 @@ class Module:
                 q_p = list(seed_p)
                 for sb in seed_p:
                     vis_p[sb] = True
-                    val_in[sb] = [V_PTR if (sb == 0 and r in d1_entry_ptr) else V_UNK for r in range(31)]
+                    val_in[sb] = [d1_entry_ptr.get(r, V_UNK) if sb == 0 else V_UNK for r in range(31)]
                     md_in[sb] = set(range(31)) if is_split_chunk else set()
                 while q_p:
                     bi = q_p.pop(0)
@@ -3742,8 +4843,9 @@ class Module:
                             ch_p = False
                             vs = val_in[s]
                             for r_i in range(31):
-                                if st_b[r_i] > vs[r_i]:
-                                    vs[r_i] = st_b[r_i]
+                                jv = _vjoin(vs[r_i], st_b[r_i])
+                                if jv != vs[r_i]:
+                                    vs[r_i] = jv
                                     ch_p = True
                             if not md_b.issubset(md_in[s]):
                                 md_in[s] |= md_b
@@ -3756,6 +4858,9 @@ class Module:
                         md_in[bi] = set(range(31))
 
             # Verify every use, call flush, and exit flush against val_in -> exact final needs_64!
+            # Also record per-PC leap1a_val_before[pc] & leap1a_val_after[pc] for Pass 2 & Pass 3!
+            leap1a_val_before = {}
+            leap1a_val_after = {}
             abi_ret_int = set(range(31)) if ret_flush_all else (set(range(8)) | set(range(19, 31)))
             dep_if_rd_64 = []  # (rd, src)
             for bi in range(nbb):
@@ -3763,6 +4868,7 @@ class Module:
                 md_b = set(md_in[bi])
                 pcs_b = bb_pcs[bi]
                 for pc in pcs_b:
+                    leap1a_val_before[pc] = tuple(st_b)
                     dr_p, z32_p, ptr_p, h64_p, defs_p, pedges_p = pc_info[pc]
                     _, _, is_c_p, _ = insn_gpr_rw[pc]
                     needs_64 |= h64_p
@@ -3778,11 +4884,16 @@ class Module:
                     for rd_d, dk_d, da_d in defs_p:
                         if dk_d == 'add_reg_ptr':
                             s1, s2 = st_b[da_d[0]], st_b[da_d[1]]
-                            if not ((s1 <= V_PTR and s2 == V_SMALL) or (s2 <= V_PTR and s1 == V_SMALL)):
+                            if not ((s1 <= V_PTR and s2 <= V_SMALL) or (s2 <= V_PTR and s1 <= V_SMALL)):
                                 needs_64.add(da_d[0])
                                 needs_64.add(da_d[1])
+                        elif dk_d == 'sub_ptr_imm':
+                            src_r, imm_s = da_d
+                            if not (st_b[src_r] == V_NZPTR and imm_s <= 0xFFF):
+                                needs_64.add(src_r)
                     for rd_e, src_e, ek_e in pedges_p:
-                        if st_b[src_e] == V_UNK or (ek_e == 'add_ptr' and st_b[src_e] > V_PTR):
+                        if (st_b[src_e] == V_UNK or (ek_e == 'add_ptr' and st_b[src_e] > V_PTR)
+                                or (ek_e == 'sub_ptr_imm' and st_b[src_e] != V_NZPTR)):
                             dep_if_rd_64.append((rd_e, src_e))
                     if is_c_p:
                         ins_c = self.lift(pc, turbo_mem=True)
@@ -3791,6 +4902,8 @@ class Module:
                             plt_c = classify_plt(t_c)
                             if plt_c and plt_c[0] == 'cxa_guard_acquire':
                                 fmask = md_b - {30}
+                            elif plt_c and plt_c[0] == 'libc':
+                                fmask = md_b & _libc_in_mask(plt_c[1])
                             elif t_c in self.setjmp or t_c in self.scratch_in_targets:
                                 fmask = md_b - {30}
                             else:
@@ -3808,8 +4921,9 @@ class Module:
                             if isinstance(r_f, int) and st_b[r_f] == V_UNK:
                                 needs_64.add(r_f)
                     _step_ptr_pc(pc, st_b, md_b)
+                    leap1a_val_after[pc] = tuple(st_b)
                     # Check exit flushes at block-terminating or conditional-external-branch instructions
-                    if not is_c_p and pc not in adrp_fused:
+                    if not is_c_p and pc not in adrp_fused and pc not in dead_strip_pcs:
                         ins_e = self.lift(pc, turbo_mem=True)
                         ek = ins_e.kind
                         emask = None
@@ -3830,8 +4944,10 @@ class Module:
                                 emask = md_b & abi_ret_int
                                 if st_b[0] > V_PTR:
                                     needs_64.add(0)
-                            elif direct_ok(t_e) and t_e not in self.scratch_in_targets and t_e not in self.setjmp and not ret_flush_all:
-                                emask = md_b & (_call_input_mask(t_e) | {30})
+                            elif plt_e and plt_e[0] == 'libc':
+                                emask = md_b & (abi_ret_int | _libc_in_mask(plt_e[1]))
+                            elif t_e not in self.scratch_in_targets and t_e not in self.setjmp and not ret_flush_all:
+                                emask = md_b & (_call_input_mask(t_e, plt_e) | {30})
                             else:
                                 emask = md_b
                         elif ek in ('br', 'trap'):
@@ -3848,7 +4964,7 @@ class Module:
                         for r_f in md_b:
                             if isinstance(r_f, int) and st_b[r_f] == V_UNK:
                                 needs_64.add(r_f)
-            # Fixed-point backward propagation through MOV/CSEL/ADD where src was V_UNK and rd needs 64 bits
+            # Fixed-point backward propagation through MOV/CSEL/ADD/SUB where src was V_UNK and rd needs 64 bits
             ch_dep = True
             while ch_dep:
                 ch_dep = False
@@ -3857,8 +4973,183 @@ class Module:
                         needs_64.add(src_e)
                         ch_dep = True
 
-            # Register-budgeted GPR promotion (PPC750CL: u32=1 unit, u64=2 units; budget=10 w/ calls, 18 leaf)
-            budget = 10 if has_ppc_calls else 18
+            # A3 Pass 2: Backward MAY-liveness `leap1a_need_hi32_after[pc]` (exact Ring Homomorphism Theorem!)
+            # Consistency rule: a ring op omits reading hi32(srcs) IFF Pass 3 emits pure 32-bit for that op!
+            need_hi32_in = [set() for _ in range(nbb)]
+            need_hi32_out = [set() for _ in range(nbb)]
+            leap1a_need_hi32_after = {}
+            ALL_GPR31 = set(range(31))
+
+            def _hi32_step_pc(pc, nh_after):
+                nh = set(nh_after)
+                if pc in dead_strip_pcs:
+                    return nh
+                if pc in adrp_fused:
+                    nh.discard(adrp_fused[pc][1])
+                    return nh
+                r_s_p, w_s_p, is_c_p, must_w_p = insn_gpr_rw[pc]
+                if is_c_p:
+                    ins_c = self.lift(pc, turbo_mem=True)
+                    if ins_c.kind == 'bl':
+                        t_c = resolve_t(ins_c.target)
+                        plt_c = classify_plt(t_c)
+                        if plt_c and plt_c[0] == 'libc':
+                            nh.discard(0)
+                            nh |= _libc_in_mask(plt_c[1])
+                        elif plt_c and plt_c[0] == 'cxa_guard_acquire':
+                            nh.discard(0)
+                            nh |= (ALL_GPR31 - {30})
+                        elif t_c in self.setjmp or t_c in self.scratch_in_targets:
+                            nh |= ALL_GPR31
+                        else:
+                            nh -= CALLER_SAVED_GPRS
+                            nh |= (_call_input_mask(t_c, plt_c) & ALL_GPR31)
+                    elif ins_c.kind == 'blr':
+                        nh -= CALLER_SAVED_GPRS
+                        nh |= (CALL_INPUT_GPRS & ALL_GPR31)
+                    else:
+                        nh |= ALL_GPR31
+                    return nh
+                vb_p = leap1a_val_before[pc]
+                va_p = leap1a_val_after[pc]
+                # Ring op shared with Pass 3!
+                rg_p = leap1a_ring.get(pc)
+                if rg_p is not None:
+                    rd_p = rg_p['rd']
+                    narrowed = (rd_p not in nh) or (va_p[rd_p] <= V_U32)
+                    nh.discard(rd_p)
+                    if not narrowed:
+                        nh.update(rg_p['srcs'])
+                    return nh
+                ins_p = self.lift(pc, turbo_mem=True)
+                kp = ins_p.kind
+                if kp == 'bcond':
+                    m_cbz = _RE_CBZ64.match(ins_p.cond.strip())
+                    if m_cbz:
+                        rc_p = int(m_cbz.group(1))
+                        if vb_p[rc_p] == V_UNK:
+                            nh.add(rc_p)
+                    else:
+                        tmp_h = set()
+                        self._check_code_gpr_64(ins_p.cond, tmp_h)
+                        nh |= tmp_h
+                    return nh
+                if kp == 'op':
+                    # Non-WB / WB STR Xt (HST64): if val_before[rt] <= V_U32, Pass 3 uses HST64_LO32/HST64_ZERO -> no hi32!
+                    w_p = self.word(pc)
+                    if (w_p & 0xFFC00000) == 0xF9000000 or (w_p & 0xFFE00C00) in (0xF8000000, 0xF8200800):
+                        rt_p = w_p & 31
+                        if rt_p < 31 and rt_p not in prologue_save_regs.get(pc, ()) and vb_p[rt_p] == V_UNK:
+                            nh.add(rt_p)
+                        return nh
+                    if pc in fused_prod:
+                        prod = fused_prod[pc]['prod']
+                        if prod['kind'] == 'subs' and prod['sf'] and prod['rd'] == 31 and re.fullmatch(r'c->x\[\d+\]', prod['a'].strip()):
+                            ra = int(prod['a'].strip()[5:-1])
+                            pb_s = prod['b'].strip()
+                            m_lit = _RE_LIT64_CONST.match(pb_s)
+                            m_reg = re.fullmatch(r'c->x\[(\d+)\]', pb_s)
+                            if m_lit is not None and int(m_lit.group(1), 16) < 0x100000000:
+                                if vb_p[ra] == V_UNK:
+                                    nh.add(ra)
+                                return nh
+                            if m_reg is not None:
+                                rb = int(m_reg.group(1))
+                                if vb_p[ra] == V_UNK or vb_p[rb] == V_UNK:
+                                    nh.add(ra); nh.add(rb)
+                                return nh
+                    if pc in fused_ccmp:
+                        cc_p = fused_ccmp[pc]['ccmp']
+                        if cc_p['kind'] == 'subs' and cc_p['sf'] and re.fullmatch(r'c->x\[\d+\]', cc_p['a'].strip()):
+                            ra = int(cc_p['a'].strip()[5:-1])
+                            pb_s = cc_p['b'].strip()
+                            m_lit = _RE_LIT64_CONST.match(pb_s)
+                            m_reg = re.fullmatch(r'c->x\[(\d+)\]', pb_s)
+                            if m_lit is not None and int(m_lit.group(1), 16) < 0x100000000:
+                                if vb_p[ra] == V_UNK:
+                                    nh.add(ra)
+                                return nh
+                            if m_reg is not None:
+                                rb = int(m_reg.group(1))
+                                if vb_p[ra] == V_UNK or vb_p[rb] == V_UNK:
+                                    nh.add(ra); nh.add(rb)
+                                return nh
+                    # Conservative fallback for all other ops (32-bit ops add 0 to nh; 64-bit ops add 64-bit reads!)
+                    for ww in must_w_p:
+                        if isinstance(ww, int):
+                            nh.discard(ww)
+                    nh |= (pc_info[pc][3] & ALL_GPR31)
+                    # Also add any 64-bit read from z32_p/ptr_p/ins.code not handled above
+                    tmp_h = set()
+                    self._check_code_gpr_64(ins_p.code, tmp_h)
+                    # Remove writes from tmp_h unless also read
+                    nh |= (tmp_h & (r_s_p | prologue_save_regs.get(pc, set())) & ALL_GPR31)
+                    return nh
+                if kp == 'bl':
+                    # Non-call inline bypass BLs (tls_get/set, leaf, etc.)
+                    t_bl = resolve_t(ins_p.target)
+                    plt_c = classify_plt(t_bl)
+                    leaf = None if plt_c else classify_leaf(t_bl)
+                    if plt_c:
+                        pk = plt_c[0]
+                        if pk == 'tls_set':
+                            nh.add(1)
+                        elif pk in ('tls_get', 'hk_tls_get', 'sys_tick', 'core_num', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5'):
+                            nh.discard(0)
+                        elif pk == 'add_x0_24':
+                            if vb_p[0] > V_PTR and 0 in nh:
+                                nh.add(0)
+                    elif leaf is not None:
+                        for ww in leaf['must_w']:
+                            if isinstance(ww, int):
+                                nh.discard(ww)
+                        nh |= (leaf['needs_64'] & leaf['r'] & ALL_GPR31)
+                return nh
+
+            bb_hi32_exit = [set() for _ in range(nbb)]
+            for bi in range(nbb):
+                if not bb_pcs[bi]:
+                    continue
+                li_h = self.lift(bb_pcs[bi][-1], turbo_mem=True)
+                lk_h = li_h.kind
+                if lk_h == 'ret':
+                    bb_hi32_exit[bi] = set(abi_ret_int)
+                elif lk_h == 'b' and not (entry <= li_h.target < end):
+                    t_e = resolve_t(li_h.target)
+                    plt_e = classify_plt(t_e)
+                    if plt_e and plt_e[0] == 'libc':
+                        bb_hi32_exit[bi] = abi_ret_int | _libc_in_mask(plt_e[1])
+                    elif t_e not in self.scratch_in_targets and t_e not in self.setjmp and not ret_flush_all:
+                        bb_hi32_exit[bi] = (_call_input_mask(t_e, plt_e) | {30}) & ALL_GPR31
+                    else:
+                        bb_hi32_exit[bi] = set(ALL_GPR31)
+                elif lk_h in ('br', 'trap') or (lk_h == 'bcond' and not (entry <= li_h.target < end)):
+                    bb_hi32_exit[bi] = set(ALL_GPR31)
+                elif bi == nbb - 1 and lk_h not in ('b', 'br', 'ret', 'trap'):
+                    bb_hi32_exit[bi] = set(ALL_GPR31)
+
+            ch_nh = True
+            while ch_nh:
+                ch_nh = False
+                for bi in range(nbb - 1, -1, -1):
+                    os_nh = set(bb_hi32_exit[bi])
+                    for s in bb_succ[bi]:
+                        os_nh |= need_hi32_in[s]
+                    cur_nh = set(os_nh)
+                    for pc in reversed(bb_pcs[bi]):
+                        cur_nh = _hi32_step_pc(pc, cur_nh)
+                    if os_nh != need_hi32_out[bi] or cur_nh != need_hi32_in[bi]:
+                        need_hi32_out[bi] = os_nh
+                        need_hi32_in[bi] = cur_nh
+                        ch_nh = True
+            for bi in range(nbb):
+                cur_nh = set(need_hi32_out[bi])
+                for pc in reversed(bb_pcs[bi]):
+                    leap1a_need_hi32_after[pc] = frozenset(cur_nh)
+                    cur_nh = _hi32_step_pc(pc, cur_nh)
+
+            # A4-B4: Register-budgeted GPR promotion (PPC750CL: u32=1 unit, u64=2 units; budget=16 w/ calls, 24 leaf)
+            budget = 16 if has_ppc_calls else 24
             candidates = []
             for r in used_gprs:
                 if r == 30 and has_arm_calls:
@@ -3878,10 +5169,193 @@ class Module:
                     used_budget += cost
         else:
             promoted_gprs = set()
+            V_TOP, V_ZERO, V_SMALL, V_NZPTR, V_PTR, V_U32, V_UNK = 0, 1, 2, 3, 4, 5, 6
+            leap1a_val_before = {}
+            leap1a_val_after = {}
+            leap1a_ring = {}
+            leap1a_need_hi32_after = {}
+            d1_def_ptr = {}
+            need_hi32_in = [set(range(31)) for _ in range(nbb)]
+            val_in = [[V_UNK] * 31 for _ in range(nbb)]
+            raw_in = [set(range(31)) for _ in range(nbb)]
 
         written_gprs &= promoted_gprs
         narrow_u32_gprs = {r for r in promoted_gprs if r != 'sp' and r not in needs_64}
         sp_narrow = ('sp' in promoted_gprs and sp_ok_u32)
+
+        # A3 Pass 3 prep: Forward MUST-analysis `leap1a_cpu_hi0_before[pc]` + loop preheader `c->x32[r].hi = 0u;` hoisting
+        # Tracks which unpromoted GPRs are guaranteed to have `c->x32[r].hi == 0u` in Cpu memory.
+        leap1a_cpu_hi0_before = {}
+        edge_hi0_clear = {}  # (src_bi, dst_bi) -> set of unpromoted GPRs to clear `.hi = 0u` on loop entry edge
+        if not all_labels and nbb > 0:
+            unprom_gprs = set(range(31)) - {r for r in promoted_gprs if isinstance(r, int)}
+
+            def _is_u32_unprom_write(pc):
+                """Return (rd, is_pure_u32_write) if pc writes an unpromoted GPR via emit_u32_write (or None)."""
+                if pc in dead_strip_pcs or pc in adrp_fused or pc in ps_sb_all_pcs:
+                    return None
+                if pc in prologue_save_regs or pc in epilogue_restore_regs:
+                    return None
+                rg_p = leap1a_ring.get(pc)
+                if rg_p is not None:
+                    rd_p = rg_p['rd']
+                    if rd_p in unprom_gprs:
+                        nh_p = leap1a_need_hi32_after.get(pc)
+                        va_p = leap1a_val_after.get(pc)
+                        if (nh_p is not None and rd_p not in nh_p) or (va_p is not None and va_p[rd_p] <= V_U32):
+                            return (rd_p, True)
+                    return None
+                ins_p = self.lift(pc, turbo_mem=True)
+                if ins_p.kind == 'op':
+                    s_p = ins_p.code.strip()
+                    m_u = re.match(r'^c->x\[(\d+)\] = \(uint32_t\)\(', s_p)
+                    if m_u:
+                        rd_p = int(m_u.group(1))
+                        if rd_p in unprom_gprs:
+                            return (rd_p, True)
+                return None
+
+            def _sim_hi0_block(bi, init_h, record=False):
+                h = set(init_h)
+                for pc in bb_pcs[bi]:
+                    if record:
+                        leap1a_cpu_hi0_before[pc] = frozenset(h)
+                    if pc in dead_strip_pcs:
+                        continue
+                    if pc in adrp_fused:
+                        fk, rd_a, val_a = adrp_fused[pc]
+                        if rd_a in unprom_gprs:
+                            if fk == 'add' and val_a < 0x100000000:
+                                h.add(rd_a)
+                            elif fk == 'ld32' or (fk == 'ld64' and val_a in self.got_ptr_slots):
+                                h.add(rd_a)
+                            else:
+                                h.discard(rd_a)
+                        continue
+                    _, w_s_p, is_c_p, _ = insn_gpr_rw[pc]
+                    if is_c_p:
+                        ins_c = self.lift(pc, turbo_mem=True)
+                        if ins_c.kind == 'bl':
+                            t_c = resolve_t(ins_c.target)
+                            plt_c = classify_plt(t_c)
+                            if plt_c and plt_c[0] == 'libc':
+                                h.discard(0)
+                            elif plt_c and plt_c[0] == 'cxa_guard_acquire':
+                                h.discard(0)
+                            elif t_c in self.setjmp or t_c in self.scratch_in_targets:
+                                h.clear()
+                            else:
+                                h -= CALLER_SAVED_GPRS
+                        elif ins_c.kind == 'blr':
+                            h -= CALLER_SAVED_GPRS
+                        else:
+                            h.clear()
+                        continue
+                    uw = _is_u32_unprom_write(pc)
+                    if uw is not None:
+                        rd_u, _ = uw
+                        nh_p = leap1a_need_hi32_after.get(pc)
+                        if nh_p is None or rd_u in nh_p:
+                            h.add(rd_u)
+                        # If rd_u not in nh_p, Pass 3 skips `.hi = 0u`, so h membership of rd_u is unchanged!
+                        continue
+                    for ww in w_s_p:
+                        if isinstance(ww, int):
+                            h.discard(ww)
+                    for ep_r in epilogue_restore_regs.get(pc, ()):
+                        h.discard(ep_r)
+                return h
+
+            seed_h = sorted({bb_idx[e] for e in (chunk_entry_pcs or (entry,)) if e in bb_idx} | {0})
+            def _run_hi0_fp(clear_map=None):
+                hin = [None] * nbb
+                for sb in seed_h:
+                    hin[sb] = set()
+                q_h = list(seed_h)
+                while q_h:
+                    bi = q_h.pop(0)
+                    out_h = _sim_hi0_block(bi, hin[bi])
+                    for s in bb_succ[bi]:
+                        edge_h = out_h | clear_map.get((bi, s), set()) if clear_map else out_h
+                        if hin[s] is None:
+                            hin[s] = set(edge_h)
+                            q_h.append(s)
+                        else:
+                            new_h = hin[s] & edge_h
+                            if new_h != hin[s]:
+                                hin[s] = new_h
+                                if s not in q_h:
+                                    q_h.append(s)
+                for bi in range(nbb):
+                    if hin[bi] is None:
+                        hin[bi] = set()
+                return hin
+
+            hi0_in = _run_hi0_fp()
+            # Natural-loop preheader `c->x32[r].hi = 0u;` hoisting for unpromoted loop-written 32-bit GPRs
+            if nbb > 1 and not is_split_chunk and unprom_gprs:
+                seed_h_set = set(seed_h)
+                for h_bi in range(1, nbb):
+                    if h_bi in seed_h_set:
+                        continue
+                    back_preds = [p for p in bb_pred[h_bi] if p >= h_bi]
+                    entry_preds = [p for p in bb_pred[h_bi] if p < h_bi]
+                    if not back_preds or not entry_preds:
+                        continue
+                    loop_bbs_h = {h_bi}
+                    stk_h = list(back_preds)
+                    for p in back_preds:
+                        loop_bbs_h.add(p)
+                    while stk_h:
+                        cur_h = stk_h.pop()
+                        for p in bb_pred[cur_h]:
+                            if p not in loop_bbs_h:
+                                loop_bbs_h.add(p)
+                                stk_h.append(p)
+                    # Find unpromoted r written ONLY by u32 writes inside loop (never 64-bit/call clobbered)
+                    u32_w_need = set()
+                    clob_in_lp = set()
+                    for lb in loop_bbs_h:
+                        for pc in bb_pcs[lb]:
+                            if pc in dead_strip_pcs:
+                                continue
+                            _, w_s_p, is_c_p, _ = insn_gpr_rw[pc]
+                            if is_c_p:
+                                ins_c = self.lift(pc, turbo_mem=True)
+                                if ins_c.kind == 'bl':
+                                    plt_c = classify_plt(resolve_t(ins_c.target))
+                                    if plt_c and plt_c[0] in ('libc', 'cxa_guard_acquire'):
+                                        clob_in_lp.add(0)
+                                    elif resolve_t(ins_c.target) in self.setjmp or resolve_t(ins_c.target) in self.scratch_in_targets:
+                                        clob_in_lp |= unprom_gprs
+                                    else:
+                                        clob_in_lp |= (CALLER_SAVED_GPRS & unprom_gprs)
+                                else:
+                                    clob_in_lp |= unprom_gprs
+                                continue
+                            uw = _is_u32_unprom_write(pc)
+                            if uw is not None:
+                                rd_u, _ = uw
+                                nh_p = leap1a_need_hi32_after.get(pc)
+                                if nh_p is None or rd_u in nh_p:
+                                    u32_w_need.add(rd_u)
+                                continue
+                            for ww in w_s_p:
+                                if isinstance(ww, int):
+                                    clob_in_lp.add(ww)
+                            clob_in_lp |= epilogue_restore_regs.get(pc, set())
+                    hoist_hi0 = {
+                        r for r in (u32_w_need - clob_in_lp - hi0_in[h_bi])
+                        if (r not in raw_in[h_bi] or val_in[h_bi][r] <= V_U32 or r not in need_hi32_in[h_bi])
+                    }
+                    if hoist_hi0:
+                        for ep in bb_pred[h_bi]:
+                            if ep not in loop_bbs_h:
+                                edge_hi0_clear.setdefault((ep, h_bi), set()).update(hoist_hi0)
+                if edge_hi0_clear:
+                    hi0_in = _run_hi0_fp(edge_hi0_clear)
+            for bi in range(nbb):
+                _sim_hi0_block(bi, hi0_in[bi], record=True)
 
         # Final exact GPR liveness over the selected promoted_gprs set
         gpr_live_in, gpr_live_out, call_live_after, abi_ret_gprs = _run_gpr_liveness(promoted_gprs, ret_flush_all)
@@ -3898,7 +5372,7 @@ class Module:
                 for pc in bb_pcs[bi]:
                     if pc in adrp_fused:
                         fk, rd_a, val_a = adrp_fused[pc]
-                        if fk == 'ld64' and val_a == 0x029bc7d0:
+                        if fk == 'ld64' and val_a in NO_INLINE_LD64_VAS:
                             d.discard(rd_a)
                         elif rd_a in promoted_gprs:
                             d.add(rd_a)
@@ -3912,6 +5386,8 @@ class Module:
                             if plt_c and plt_c[0] == 'cxa_guard_acquire':
                                 if 0 in promoted_gprs:
                                     d.add(0)
+                            elif plt_c and plt_c[0] == 'libc':
+                                d -= (_libc_in_mask(plt_c[1]) | {0})
                             elif t_c in self.setjmp or t_c in self.scratch_in_targets:
                                 d.clear()
                             else:
@@ -4024,7 +5500,7 @@ class Module:
                 for pc in bb_pcs[bi]:
                     if pc in adrp_fused:
                         fk, rd_a, val_a = adrp_fused[pc]
-                        if fk == 'ld64' and val_a == 0x029bc7d0:
+                        if fk == 'ld64' and val_a in NO_INLINE_LD64_VAS:
                             d.discard(rd_a)
                         elif rd_a in promoted_gprs:
                             d.add(rd_a)
@@ -4039,6 +5515,10 @@ class Module:
                                 call_flushes[pc] = (d - {30}) | ({0} & promoted_gprs)
                                 if 0 in promoted_gprs:
                                     d.add(0)
+                            elif plt_c and plt_c[0] == 'libc':
+                                lm = _libc_in_mask(plt_c[1])
+                                call_flushes[pc] = (d & lm)
+                                d -= (lm | {0})
                             elif t_c in self.setjmp or t_c in self.scratch_in_targets:
                                 call_flushes[pc] = set(d - {30})
                                 d.clear()
@@ -4079,8 +5559,10 @@ class Module:
                                 exit_flushes[bi] |= (d & abi_ret_gprs)
                             elif plt_e and plt_e[0] == 'tls_set':
                                 exit_flushes[bi] |= (d & abi_ret_gprs) | ({0, 1} & promoted_gprs)
-                            elif direct_ok(t_e) and t_e not in self.scratch_in_targets and t_e not in self.setjmp and not ret_flush_all:
-                                exit_flushes[bi] |= (d & (_call_input_mask(t_e) | {30}))
+                            elif plt_e and plt_e[0] == 'libc':
+                                exit_flushes[bi] |= (d & (abi_ret_gprs | _libc_in_mask(plt_e[1])))
+                            elif t_e not in self.scratch_in_targets and t_e not in self.setjmp and not ret_flush_all:
+                                exit_flushes[bi] |= (d & (_call_input_mask(t_e, plt_e) | {30}))
                             else:
                                 exit_flushes[bi] |= set(d)
                         elif ins_n.kind in ('br', 'trap'):
@@ -4122,97 +5604,174 @@ class Module:
         bb_v_out = [[V_CANON] * 32 for _ in range(nbb)]
         used_f32_regs = set()
         v_live_in = [set(range(32)) for _ in range(nbb)]
+        f32_csel_safe_pcs = set()
+        f32_dp1_safe_pcs = set()
+        safe_f32_from_gpr_pcs = set()
 
         if use_f32_fast and nbb > 0:
             abi_ret_v = set(range(32)) if ret_flush_all else set(range(16))
             _UNTYPED_F32_LOAD_OPS = ('f32_ld_lit', 'f32_ld_u', 'f32_ld_x', 'f32_ld_s', 'f32_ldp', 'f32_from_gpr')
 
-            def _v_unsafe_rw(pc):
-                if pc in adrp_fused:
-                    return set(), set()
+            # A4-B2: Track intra-BB constant MOVZ/MOVN/MOVK/ORR/MOV to exempt known non-subnormal FMOV Sd, Wn!
+            for bi in range(nbb):
+                gconst = {}  # r -> uint32_t constant
+                for pc in bb_pcs[bi]:
+                    if pc in adrp_fused:
+                        gconst.pop(adrp_fused[pc][1], None)
+                        continue
+                    w_c = self.word(pc)
+                    df_c = decoded_f32.get(pc)
+                    if df_c is not None and df_c['op'] == 'f32_from_gpr':
+                        rn_f = df_c['n']
+                        if rn_f == 31:
+                            safe_f32_from_gpr_pcs.add(pc)
+                        elif rn_f in gconst:
+                            val_f = gconst[rn_f]
+                            exp_f = (val_f >> 23) & 0xFF
+                            if (exp_f != 0 and exp_f != 0xFF) or (val_f & 0x7FFFFFFF) == 0:
+                                safe_f32_from_gpr_pcs.add(pc)
+                        continue
+                    if (w_c & 0x7F800000) == 0x52800000:  # MOVZ Wd/Xd
+                        rd_c, hw_c, imm_c = w_c & 31, bits(w_c, 21, 2), bits(w_c, 5, 16)
+                        if rd_c < 31:
+                            gconst[rd_c] = (imm_c << (hw_c * 16)) & 0xFFFFFFFF if hw_c < 2 else 0
+                        continue
+                    if (w_c & 0x7F800000) == 0x12800000:  # MOVN Wd/Xd
+                        rd_c, hw_c, imm_c = w_c & 31, bits(w_c, 21, 2), bits(w_c, 5, 16)
+                        if rd_c < 31:
+                            gconst[rd_c] = (~(imm_c << (hw_c * 16))) & 0xFFFFFFFF if hw_c < 2 else 0xFFFFFFFF
+                        continue
+                    if (w_c & 0x7F800000) == 0x72800000:  # MOVK Wd/Xd
+                        rd_c, hw_c, imm_c = w_c & 31, bits(w_c, 21, 2), bits(w_c, 5, 16)
+                        if rd_c < 31 and rd_c in gconst and hw_c < 2:
+                            mask_k = ~(0xFFFF << (hw_c * 16)) & 0xFFFFFFFF
+                            gconst[rd_c] = (gconst[rd_c] & mask_k) | (imm_c << (hw_c * 16))
+                        continue
+                    if (w_c & 0xFF8003E0) == 0x320003E0:  # ORR Wd, WZR, #imm
+                        rd_c = w_c & 31
+                        if rd_c < 31 and not bits(w_c, 22, 1):
+                            try:
+                                imm_o, _ = decode_bit_masks(0, bits(w_c, 10, 6), bits(w_c, 16, 6), 32, False)
+                                gconst[rd_c] = imm_o & 0xFFFFFFFF
+                            except Unsupported:
+                                gconst.pop(rd_c, None)
+                        continue
+                    if (w_c & 0x7FE0FFE0) == 0x2A0003E0:  # MOV Wd/Xd, Wm/Xm
+                        rd_c, rm_c = w_c & 31, bits(w_c, 16, 5)
+                        if rd_c < 31:
+                            if rm_c == 31:
+                                gconst[rd_c] = 0
+                            elif rm_c in gconst:
+                                gconst[rd_c] = gconst[rm_c]
+                            else:
+                                gconst.pop(rd_c, None)
+                        continue
+                    ins_c = self.lift(pc, turbo_mem=True)
+                    if ins_c.kind in ('bl', 'blr') or (ins_c.kind == 'op' and 'rt_svc(' in ins_c.code):
+                        gconst.clear()
+                    elif ins_c.kind == 'op':
+                        _, w_g = insn_gpr_rw[pc][0], insn_gpr_rw[pc][1]
+                        for rg in w_g:
+                            gconst.pop(rg, None)
+
+            # A4-B2: Exact per-instruction backward FTZ transfer (propagates `d in un => src in un` for copy/csel/dp1!)
+            def _v_unsafe_step_back(pc, un):
+                if pc in adrp_fused or pc in dead_strip_pcs:
+                    return un
                 w = self.word(pc)
                 ins = self.lift(pc, turbo_mem=True)
                 if ins.kind == 'bl':
                     t_v = resolve_t(ins.target)
                     plt_c = classify_plt(t_v)
-                    if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
-                        return set(), set()
+                    if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term', 'libc'):
+                        return un
                     if not plt_c and classify_leaf(t_v) is not None:
-                        return set(), set()
+                        return un
                     if plt_c and plt_c[0] == 'cxa_guard_acquire':
-                        return set(), set(range(32))
+                        return un | set(range(32))
                     if plt_c and plt_c[0] == 'math_f1':
-                        return ({0}, set()) if 0 in allowed_f32_regs else ({0}, {0})
+                        return (un - {0}) if 0 in allowed_f32_regs else (un | {0})
                     if plt_c and plt_c[0] == 'math_f2':
-                        return ({0}, set()) if (0 in allowed_f32_regs and 1 in allowed_f32_regs) else ({0}, {0, 1})
+                        return (un - {0}) if (0 in allowed_f32_regs and 1 in allowed_f32_regs) else (un | {0, 1})
                     if plt_c and plt_c[0] == 'math_d1':
-                        return {0}, {0}
+                        return un | {0}
                     if plt_c and plt_c[0] == 'math_d2':
-                        return {0}, {0, 1}
+                        return un | {0, 1}
                     if plt_c and plt_c[0] == 'setjmp':
-                        return set(), set(range(32))
+                        return un | set(range(32))
                     if t_v in self.scratch_in_targets:
-                        return set(), set(range(32))
-                    return set(range(8)) | set(range(16, 32)), set(range(16))
+                        return un | set(range(32))
+                    return (un - (set(range(8)) | set(range(16, 32)))) | set(range(16))
                 if ins.kind == 'blr':
-                    return set(range(8)) | set(range(16, 32)), set(range(16))
+                    return (un - (set(range(8)) | set(range(16, 32)))) | set(range(16))
                 if ins.kind == 'trap' or (ins.kind == 'op' and 'rt_svc(' in ins.code):
-                    return set(), set(range(32))
+                    return un | set(range(32))
                 if ins.kind in ('b', 'bcond', 'br', 'ret'):
-                    return set(), set()
+                    return un
                 df = decoded_f32.get(pc)
                 if df is not None:
                     op = df['op']
                     if op in ('f32_dp2', 'f32_fma', 'f32_imm', 'f32_fromint'):
-                        return {df['d']}, set()
+                        return un - {df['d']}
                     if op == 'f32_dp1':
                         if df['opc'] == 3:  # FSQRT
-                            return {df['d']}, set()
-                        return {df['d']}, {df['n']}
+                            return un - {df['d']}
+                        # Exact conditional backward propagation: n is unsafe IFF d is unsafe!
+                        d_r = df['d']
+                        return ((un - {d_r}) | {df['n']}) if d_r in un else (un - {d_r})
                     if op in ('f32_cmp', 'f32_toint'):
-                        return set(), set()
+                        return un
+                    if op == 'f32_scalar_toint':
+                        return un - {df['d']}
                     if op in ('f32_s2d', 'f32_d2s', 'f32_scalar_fromint'):
-                        return {df['d']}, {df['n']}
+                        return (un - {df['d']}) | {df['n']}
                     if op == 'f32_scalar_idx':
-                        return {df['d']}, {df['m']}
+                        return (un - {df['d']}) | {df['m']}
                     if op in ('f32_ld_lit', 'f32_ld_u', 'f32_ld_x', 'f32_ld_s'):
-                        return {df['rt']}, set()
+                        return un - {df['rt']}
                     if op == 'f32_from_gpr':
-                        return {df['d']}, set()
+                        return un - {df['d']}
                     if op == 'f32_ldp':
-                        return {df['rt'], df['rt2']}, set()
+                        return un - {df['rt'], df['rt2']}
                     if op in ('f32_st_u', 'f32_st_x', 'f32_st_s'):
-                        return set(), {df['rt']}
+                        return un | {df['rt']}
                     if op == 'f32_stp':
-                        return set(), {df['rt'], df['rt2']}
+                        return un | {df['rt'], df['rt2']}
                     if op == 'f32_to_gpr':
-                        return set(), {df['n']}
+                        return un | {df['n']}
                     if op == 'f32_csel':
-                        return {df['d']}, {df['n'], df['m']}
-                    if op in ('f32_scalar_dup', 'v_mov128'):
-                        return {df['d']}, {df['n']}
+                        d_r = df['d']
+                        return ((un - {d_r}) | {df['n'], df['m']}) if d_r in un else (un - {d_r})
+                    if op == 'v_mov128':
+                        d_r = df['d']
+                        return ((un - {d_r}) | {df['n']}) if d_r in un else (un - {d_r})
+                    if op == 'f32_scalar_dup':
+                        d_r = df['d']
+                        if df['idx'] == 0:
+                            return ((un - {d_r}) | {df['n']}) if d_r in un else (un - {d_r})
+                        return (un - {d_r}) | {df['n']}
                     if op == 'canon_v_r':
-                        return set(), set(df['v_read'])
+                        return un | set(df['v_read'])
                     if op == 'canon_v_w':
-                        return set(df['v_write']), set()
+                        return un - set(df['v_write'])
                     if op == 'canon_v_rw':
-                        return set(df['v_write']), set(df['v_read'])
+                        return (un - set(df['v_write'])) | set(df['v_read'])
                 if self._touches_v_regs(w, ins.code):
-                    return set(), set(range(32))
-                return set(), set()
+                    return un | set(range(32))
+                return un
 
             # Forward state transfer simulation for one basic block
             def sim_block_v(bi, init_st):
                 st = list(init_st)
                 for pc in bb_pcs[bi]:
-                    if pc in adrp_fused:
+                    if pc in adrp_fused or pc in dead_strip_pcs:
                         continue
                     w = self.word(pc)
                     ins = self.lift(pc, turbo_mem=True)
                     if ins.kind == 'bl':
                         t_sv = resolve_t(ins.target)
                         plt_c = classify_plt(t_sv)
-                        if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'cxa_guard_acquire', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
+                        if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'cxa_guard_acquire', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term', 'libc'):
                             continue
                         if not plt_c and classify_leaf(t_sv) is not None:
                             continue
@@ -4281,11 +5840,16 @@ class Module:
                                 st[r] = V_CANON
                             continue
                         if op in ('f32_st_u', 'f32_st_x', 'f32_st_s', 'f32_stp', 'f32_to_gpr'):
-                            # Uses _s{r} ONLY if already V_DIRTY; stays pure integer on V_CANON/V_CLEAN!
+                            continue
+                        if op == 'f32_scalar_toint':
+                            n, d = df['n'], df['d']
+                            if st[n] == V_CANON:
+                                st[n] = V_CLEAN
+                            st[d] = V_CANON
                             continue
                         if op == 'f32_dp1':
                             opc, d, n = df['opc'], df['d'], df['n']
-                            if opc == 3:
+                            if opc == 3 or pc in f32_dp1_safe_pcs:
                                 if st[n] == V_CANON:
                                     st[n] = V_CLEAN
                                 st[d] = V_DIRTY
@@ -4296,7 +5860,11 @@ class Module:
                             continue
                         if op == 'f32_csel':
                             d, n, m = df['d'], df['n'], df['m']
-                            if st[n] == V_DIRTY and st[m] == V_DIRTY:
+                            if (st[n] == V_DIRTY and st[m] == V_DIRTY) or pc in f32_csel_safe_pcs:
+                                if st[n] == V_CANON:
+                                    st[n] = V_CLEAN
+                                if st[m] == V_CANON:
+                                    st[m] = V_CLEAN
                                 st[d] = V_DIRTY
                             else:
                                 if st[n] == V_DIRTY:
@@ -4361,13 +5929,13 @@ class Module:
             for i in range(nbb):
                 u, d = set(), set()
                 for pc in bb_pcs[i]:
-                    if pc in adrp_fused:
+                    if pc in adrp_fused or pc in dead_strip_pcs:
                         continue
                     ins = self.lift(pc, turbo_mem=True)
                     if ins.kind == 'bl':
                         t_vu = resolve_t(ins.target)
                         plt_c = classify_plt(t_vu)
-                        if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term'):
+                        if plt_c and plt_c[0] in ('tls_get', 'hk_tls_get', 'tls_set', 'sys_tick', 'core_num', 'noop_ret', 'add_x0_24', 'u8_lt8', 'u16_ne_glob_42d2598', 'u32_eq5', 'safe_str_term', 'libc'):
                             continue
                         if not plt_c and classify_leaf(t_vu) is not None:
                             continue
@@ -4425,21 +5993,13 @@ class Module:
                         v_live_in[i] = in_s
                         changed = True
 
-            # Iterative FTZ-safe proof + forward V state meet (eliminates ALL untyped lfs->stfs & join flushes!)
+            # Iterative FTZ-safe proof + forward V state meet + loop-entry V-reg reload hoisting!
             v_unsafe_edge = [set() for _ in range(nbb)]
-            for _ftz_pass in range(4):
+            loop_v_hoist = set()  # (header_bi, r) where bb_v_in[h][r] forced V_DIRTY & pre-loop entry reloads _s{r}
+            seed_v_list = sorted(seed_bbs_f)
+            for _ftz_pass in range(6):
                 u_in = [set() for _ in range(nbb)]
                 u_out = [set(bb_v_exit[i]) | v_unsafe_edge[i] for i in range(nbb)]
-                bb_u_gen = [set() for _ in range(nbb)]
-                bb_u_kill = [set() for _ in range(nbb)]
-                for i in range(nbb):
-                    g, kl = set(), set()
-                    for pc in bb_pcs[i]:
-                        p_k, p_ur = _v_unsafe_rw(pc)
-                        g |= (p_ur - kl)
-                        kl |= p_k
-                    bb_u_gen[i] = g
-                    bb_u_kill[i] = kl
                 ch_u = True
                 while ch_u:
                     ch_u = False
@@ -4447,49 +6007,91 @@ class Module:
                         os_u = set(bb_v_exit[i]) | v_unsafe_edge[i]
                         for s in bb_succ[i]:
                             os_u |= u_in[s]
-                        is_u = bb_u_gen[i] | (os_u - bb_u_kill[i])
-                        if os_u != u_out[i] or is_u != u_in[i]:
+                        cur_u = set(os_u)
+                        for pc in reversed(bb_pcs[i]):
+                            cur_u = _v_unsafe_step_back(pc, cur_u)
+                        if os_u != u_out[i] or cur_u != u_in[i]:
                             u_out[i] = os_u
-                            u_in[i] = is_u
+                            u_in[i] = cur_u
                             ch_u = True
 
-                # Downgrade any untyped f32_ld_* / f32_from_gpr whose output reaches ANY unsafe use or exit/join!
+                # Downgrade untyped loads whose output reaches unsafe use; compute safe f32_csel / f32_dp1 sets!
+                new_csel_safe = set()
+                new_dp1_safe = set()
                 for i in range(nbb):
                     un = set(u_out[i])
                     for pc in reversed(bb_pcs[i]):
                         df = decoded_f32.get(pc)
-                        if df is not None and df['op'] in _UNTYPED_F32_LOAD_OPS:
-                            if any(r in un for r in df['s_write']):
-                                decoded_f32[pc] = {'op': 'canon_v_w', 'v_write': df['s_write'], 'v_read': ()}
-                        p_k, p_ur = _v_unsafe_rw(pc)
-                        un = (un - p_k) | p_ur
+                        if df is not None:
+                            op = df['op']
+                            if op in _UNTYPED_F32_LOAD_OPS and pc not in safe_f32_from_gpr_pcs:
+                                if any(r in un for r in df['s_write']):
+                                    decoded_f32[pc] = {'op': 'canon_v_w', 'v_write': df['s_write'], 'v_read': ()}
+                            elif op == 'f32_csel' and df['d'] not in un:
+                                new_csel_safe.add(pc)
+                            elif op == 'f32_dp1' and df['opc'] in (0, 1, 2) and df['d'] not in un:
+                                new_dp1_safe.add(pc)
+                        un = _v_unsafe_step_back(pc, un)
+                f32_csel_safe_pcs = new_csel_safe
+                f32_dp1_safe_pcs = new_dp1_safe
+                # Revoke any loop_v_hoist that became unsafe
+                loop_v_hoist = {(h, r) for (h, r) in loop_v_hoist if r not in u_in[h]}
 
-                # Re-run forward V state meet with downgraded loads
-                bb_v_in = [[V_CANON] * 32 for _ in range(nbb)]
-                bb_v_out = [[V_CANON] * 32 for _ in range(nbb)]
-                visited = [False] * nbb
-                visited[0] = True
-                q = [0]
-                while q:
-                    bi = q.pop(0)
-                    out_st = sim_block_v(bi, bb_v_in[bi])
-                    bb_v_out[bi] = out_st
-                    for s in bb_succ[bi]:
-                        if not visited[s]:
-                            visited[s] = True
-                            bb_v_in[s] = list(out_st)
-                            q.append(s)
-                        else:
-                            new_in = list(bb_v_in[s])
-                            diff = False
-                            for r in range(32):
-                                if new_in[r] != out_st[r] and new_in[r] != V_CANON:
-                                    new_in[r] = V_CANON
-                                    diff = True
-                            if diff:
-                                bb_v_in[s] = new_in
-                                if s not in q:
-                                    q.append(s)
+                # Re-run forward V state meet seeded at ALL chunk/fn entry points
+                def _run_v_fwd():
+                    vin = [[V_CANON] * 32 for _ in range(nbb)]
+                    vout = [[V_CANON] * 32 for _ in range(nbb)]
+                    vis_v = [False] * nbb
+                    q_v = list(seed_v_list)
+                    for sb in seed_v_list:
+                        vis_v[sb] = True
+                    while q_v:
+                        bi = q_v.pop(0)
+                        out_st = sim_block_v(bi, vin[bi])
+                        vout[bi] = out_st
+                        for s in bb_succ[bi]:
+                            if not vis_v[s]:
+                                vis_v[s] = True
+                                vin[s] = [V_DIRTY if (s, r) in loop_v_hoist else out_st[r] for r in range(32)]
+                                q_v.append(s)
+                            else:
+                                new_in = list(vin[s])
+                                diff = False
+                                for r in range(32):
+                                    if (s, r) in loop_v_hoist:
+                                        if new_in[r] != V_DIRTY:
+                                            new_in[r] = V_DIRTY
+                                            diff = True
+                                    elif new_in[r] != out_st[r] and new_in[r] != V_CANON:
+                                        new_in[r] = V_CANON
+                                        diff = True
+                                if diff:
+                                    vin[s] = new_in
+                                    if s not in q_v:
+                                        q_v.append(s)
+                    return vin, vout, vis_v
+
+                bb_v_in, bb_v_out, vis_v = _run_v_fwd()
+
+                # A4-B2: Loop-entry V-reg reload hoisting (keep loop-carried float regs in FPR across back-edges!)
+                added_hoist = False
+                for h_bi in range(1, nbb):
+                    if h_bi in seed_bbs_f or not vis_v[h_bi]:
+                        continue
+                    bpreds = [p for p in bb_pred[h_bi] if p >= h_bi and vis_v[p]]
+                    epreds = [p for p in bb_pred[h_bi] if p < h_bi and vis_v[p]]
+                    if not bpreds or not epreds:
+                        continue
+                    for r in allowed_f32_regs:
+                        if (h_bi, r) in loop_v_hoist:
+                            continue
+                        if bb_v_in[h_bi][r] == V_CANON and r in v_live_in[h_bi] and r not in u_in[h_bi]:
+                            if (all(bb_v_out[bp][r] in (V_DIRTY, V_CLEAN) for bp in bpreds)
+                                    and any(bb_v_out[bp][r] == V_DIRTY for bp in bpreds)):
+                                loop_v_hoist.add((h_bi, r))
+                                added_hoist = True
+                if added_hoist:
+                    bb_v_in, bb_v_out, vis_v = _run_v_fwd()
 
                 # Check if any V_DIRTY reg gets flushed on a CFG join edge; if so mark unsafe at that edge & repeat!
                 added_edge = False
@@ -4500,7 +6102,7 @@ class Module:
                                 if r not in v_unsafe_edge[bi]:
                                     v_unsafe_edge[bi].add(r)
                                     added_edge = True
-                if not added_edge:
+                if not added_edge and not added_hoist:
                     break
 
         # Step 5: Emit function body!
@@ -4515,8 +6117,64 @@ class Module:
                 return f'_w{r}' if r in narrow_u32_gprs else f'_x{r}'
             return f'c->x[{r}]'
 
+        def lo32_var(r):
+            if r == 31:
+                return '0u'
+            if r == 'sp':
+                if 'sp' in promoted_gprs:
+                    return '_sp32' if sp_narrow else '(uint32_t)_sp'
+                return 'c->sp32.lo'
+            if r in promoted_gprs:
+                return f'_w{r}' if r in narrow_u32_gprs else f'(uint32_t)_x{r}'
+            return f'c->x32[{r}].lo'
+
+        def emit_u32_write(pc_w, rd, expr32):
+            if rd == 31:
+                return f'(void)({expr32});'
+            if rd in promoted_gprs:
+                if rd in narrow_u32_gprs:
+                    return f'_w{rd} = (uint32_t)({expr32});'
+                return f'_x{rd} = (uint64_t)(uint32_t)({expr32});'
+            nh = leap1a_need_hi32_after.get(pc_w)
+            hi0 = leap1a_cpu_hi0_before.get(pc_w, ())
+            if (nh is not None and rd not in nh) or (rd in hi0):
+                return f'c->x32[{rd}].lo = (uint32_t)({expr32});'
+            return f'c->x32[{rd}].hi = 0u; c->x32[{rd}].lo = (uint32_t)({expr32});'
+
         def rw(code):
-            return self._rewrite_gprs(code, promoted_gprs, narrow_u32_gprs, sp_narrow)
+            return self._rewrite_unpromoted_lo32(self._rewrite_gprs(code, promoted_gprs, narrow_u32_gprs, sp_narrow))
+
+        def emit_cmp_cond_expr(pc_c, prod_c, cond_c):
+            """Build exact C condition expression for integer CMP/CCMP, narrowing 64-bit u32-proven compares to cmplw!"""
+            sf_c = prod_c['sf']
+            pk_c = prod_c['kind']
+            if sf_c and pk_c == 'subs' and prod_c['rd'] == 31 and cond_c in (0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13):
+                vb_c = leap1a_val_before.get(pc_c)
+                if vb_c is not None and re.fullmatch(r'c->x\[\d+\]', prod_c['a'].strip()):
+                    ra_c = int(prod_c['a'].strip()[5:-1])
+                    if vb_c[ra_c] <= V_U32:
+                        pb_s = prod_c['b'].strip()
+                        m_lit = _RE_LIT64_CONST.match(pb_s)
+                        m_reg = re.fullmatch(r'c->x\[(\d+)\]', pb_s)
+                        b32 = None
+                        if m_lit is not None and int(m_lit.group(1), 16) < 0x100000000:
+                            b32 = f'0x{int(m_lit.group(1), 16):x}u'
+                        elif m_reg is not None and vb_c[int(m_reg.group(1))] <= V_U32:
+                            b32 = lo32_var(int(m_reg.group(1)))
+                        if b32 is not None:
+                            a32 = lo32_var(ra_c)
+                            # Exact for ALL 0 <= a, b < 2^32 (signed & unsigned comparisons are identical!)
+                            op_u = {
+                                0: '==', 1: '!=', 2: '>=', 3: '<', 4: '<', 5: '>=',
+                                8: '>', 9: '<=', 10: '>=', 11: '<', 12: '>', 13: '<=',
+                            }[cond_c]
+                            return f'({a32} {op_u} {b32})'
+            ut_c = f'uint{64 if sf_c else 32}_t'
+            a_e = rw(prod_c['a'])
+            b_e = rw(prod_c['b'])
+            if pk_c == 'ands' and prod_c.get('inv_b'):
+                b_e = f'({ut_c})~({b_e})'
+            return self._fused_cond_expr(prod_c, cond_c, f'({ut_c})({a_e})', f'({ut_c})({b_e})')
 
         def rw_fp(code):
             c_rw = rw(code)
@@ -4552,9 +6210,9 @@ class Module:
                 if r not in promoted_gprs:
                     continue
                 if r == 'sp':
-                    stmts.append('_sp32 = (uint32_t)c->sp;' if sp_narrow else '_sp = c->sp;')
+                    stmts.append('_sp32 = c->sp32.lo;' if sp_narrow else '_sp = c->sp;')
                 elif r in narrow_u32_gprs:
-                    stmts.append(f'_w{r} = (uint32_t)c->x[{r}];')
+                    stmts.append(f'_w{r} = c->x32[{r}].lo;')
                 else:
                     stmts.append(f'_x{r} = c->x[{r}];')
             return ' '.join(stmts)
@@ -4601,18 +6259,25 @@ class Module:
                         fg = flush_gprs_code(dirty_set & pf)
                         if fg:
                             stmts.append(fg)
+                    hi0_c = edge_hi0_clear.get((from_bi, ti))
+                    if hi0_c:
+                        for r_h in sorted(hi0_c):
+                            stmts.append(f'c->x32[{r_h}].hi = 0u;')
                 if use_f32_fast:
                     tgt_in = bb_v_in[ti]
                     tgt_lv = v_live_in[ti]
                     for r in range(32):
                         if st[r] == V_DIRTY and tgt_in[r] == V_CANON and r in tgt_lv:
                             stmts.append(f'hot_v_setf32(c, {r}, _s{r});')
+                        elif st[r] == V_CANON and tgt_in[r] == V_DIRTY:
+                            used_f32_regs.add(r)
+                            stmts.append(f'_s{r} = v_getf32(&c->v[{r}], 0);')
             return ' '.join(stmts)
 
         def emit_jump_stmt(st, dirty_set, t, from_pc=None, from_bi=None):
             if entry <= t < end:
                 es = edge_sync_code(st, dirty_set, t, from_bi=from_bi)
-                mb = '__asm__ volatile("" ::: "memory"); ' if (from_pc is not None and t <= from_pc) else ''
+                mb = '/*BE_BARRIER*/ ' if (from_pc is not None and t <= from_pc) else ''
                 return (es + ' ' if es else '') + mb + jump(t)
             # External tail jump (check SDK fontll PLT direct + PLT bypass too!)
             dt = self.sdk_fontll_plt_direct.get(t)
@@ -4692,7 +6357,7 @@ class Module:
                     d_copy = set(dirty_set)
                     x0_v = gpr_var(0)
                     cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
-                    s_pre = [f'{x0_v} = {cast}(HLD16((uint32_t){x0_v}) != HLD16((uint32_t)HLD64(0x42d2598u)));']
+                    s_pre = [f'{x0_v} = {cast}(HLD16({lo32_var(0)}) != HLD16(HLD32(0x42d2598u)));']
                     if 0 in promoted_gprs:
                         d_copy.add(0)
                     es = edge_sync_code(st, d_copy, t, is_ret=True)
@@ -4714,7 +6379,8 @@ class Module:
                     es = edge_sync_code(st, dirty_set, t, is_ret=True)
                     return ' '.join(s_pre + ([es] if es else []) + ['return;'])
                 if pk == 'libc':
-                    es = edge_sync_code(st, dirty_set, t, is_ext=True)
+                    ext_m = (abi_ret_gprs | _libc_in_mask(sym)) if not ret_flush_all else None
+                    es = edge_sync_code(st, dirty_set, t, is_ext=True, ext_mask=ext_m)
                     return (es + ' ' if es else '') + f'TAIL_CALL(hle_{sym}(c));'
                 if pk == 'sead_cs':
                     self.stats[f'cold_sead_cs_{sym}'] += 1
@@ -4766,14 +6432,18 @@ class Module:
                 if pk in ('got', 'cxa_guard_acquire'):
                     es = edge_sync_code(st, dirty_set, t, is_ext=True)
                     if got is not None:
-                        return (es + ' ' if es else '') + f'TAIL_CALL(rt_tail(c, (uint32_t)HLD64(0x{got:x}u)));'
+                        if rtcache_got_targets is not None:
+                            rtcache_got_targets.add(got)
+                            self.stats['hot0_tc_got_tails'] += 1
+                            return (es + ' ' if es else '') + f'TAIL_CALL(_tc_got_{got:08x}(c));'
+                        return (es + ' ' if es else '') + f'TAIL_CALL(rt_tail(c, HLD32(0x{got:x}u)));'
                     if rtcache_targets is not None and _is_rtcache_target(t):
                         rtcache_targets.add(t)
                         self.stats['hot0_tc_tails'] += 1
                         return (es + ' ' if es else '') + f'TAIL_CALL(_tc_{t:08x}(c));'
                     return (es + ' ' if es else '') + f'TAIL_CALL(rt_tail(c, 0x{t:x}u));'
             t_ext = resolve_t(t)
-            ext_m = (_call_input_mask(t_ext) | {30}) if (direct_ok(t_ext) and t_ext not in self.scratch_in_targets and t_ext not in self.setjmp and not ret_flush_all) else None
+            ext_m = (_call_input_mask(t_ext) | {30}) if (t_ext not in self.scratch_in_targets and t_ext not in self.setjmp and not ret_flush_all) else None
             es = edge_sync_code(st, dirty_set, t, is_ext=True, ext_mask=ext_m)
             return (es + ' ' if es else '') + jump(t)
 
@@ -4781,7 +6451,7 @@ class Module:
             fval = struct.unpack('<f', struct.pack('<I', val))[0]
             return fval.hex() + 'f'
 
-        def emit_scalar_f32_op(df, st):
+        def emit_scalar_f32_op(df, st, pc_f):
             op = df['op']
             stmts = []
             if op == 'f32_ld_lit':
@@ -4792,8 +6462,8 @@ class Module:
                 return ' '.join(stmts)
             if op in ('f32_ld_u', 'f32_st_u'):
                 rt, rn, off = df['rt'], df['rn'], df['off']
-                base = gpr_var('sp' if rn == 31 else rn)
-                ea = f'(uint32_t){base} + 0x{off:x}u' if off else f'(uint32_t){base}'
+                base32 = lo32_var('sp' if rn == 31 else rn)
+                ea = f'{base32} + 0x{off:x}u' if off else base32
                 if op == 'f32_ld_u':
                     used_f32_regs.add(rt)
                     stmts.append(f'_s{rt} = HLDF32({ea});')
@@ -4805,9 +6475,10 @@ class Module:
                     stmts.append(f'turbo_v_st_m(c, mem, 2, {rt}, {ea});')
                 return ' '.join(stmts)
             if op in ('f32_ld_x', 'f32_st_x'):
-                rt, rn, rm, opt, S = df['rt'], df['rn'], df['rm'], df['option'], df['S']
-                base = 'c->sp' if rn == 31 else f'c->x[{rn}]'
-                ea = rw(f'(uint32_t)({base} + {extend_expr(rm, opt, 2 if S else 0)})')
+                rt, rn, rm, S = df['rt'], df['rn'], df['rm'], df['S']
+                base32 = lo32_var('sp' if rn == 31 else rn)
+                rm32 = lo32_var(rm)
+                ea = f'({base32} + ({rm32} << 2))' if S else f'({base32} + {rm32})'
                 if op == 'f32_ld_x':
                     used_f32_regs.add(rt)
                     stmts.append(f'_s{rt} = HLDF32({ea});')
@@ -4825,14 +6496,16 @@ class Module:
                 imm9_32 = imm9 & 0xFFFFFFFF
                 post = (kind == 1)
                 wb = kind in (1, 3)
-                base = gpr_var('sp' if rn == 31 else rn)
+                base_r = 'sp' if rn == 31 else rn
+                base = gpr_var(base_r)
+                base32 = lo32_var(base_r)
                 def _st_f32_lane(r_l, ea_l):
                     if st[r_l] == V_DIRTY:
                         used_f32_regs.add(r_l)
                         return f'HSTF32({ea_l}, _s{r_l});'
                     return f'turbo_v_st_m(c, mem, 2, {r_l}, {ea_l});'
                 if not wb:
-                    ea = f'(uint32_t){base} + 0x{imm9_32:x}u' if imm9 else f'(uint32_t){base}'
+                    ea = f'{base32} + 0x{imm9_32:x}u' if imm9 else base32
                     if op == 'f32_ld_s':
                         used_f32_regs.add(rt)
                         stmts.append(f'_s{rt} = HLDF32({ea});')
@@ -4840,14 +6513,14 @@ class Module:
                     else:
                         stmts.append(_st_f32_lane(rt, ea))
                     return ' '.join(stmts)
-                if rn == 31 and sp_narrow:
+                if (rn == 31 and sp_narrow) or (rn < 31 and rn in narrow_u32_gprs):
                     ea_e = 'b_' if post else f'b_ + 0x{imm9_32:x}u'
                     nb_e = f'b_ + 0x{imm9_32:x}u' if post else 'ea_'
                     if op == 'f32_ld_s':
                         used_f32_regs.add(rt)
                         st[rt] = V_DIRTY
-                        return f'{{ uint32_t b_ = _sp32; uint32_t ea_ = {ea_e}; _s{rt} = HLDF32(ea_); _sp32 = {nb_e}; }}'
-                    stmts.append(f'{{ uint32_t b_ = _sp32; uint32_t ea_ = {ea_e}; {_st_f32_lane(rt, "ea_")} _sp32 = {nb_e}; }}')
+                        return f'{{ uint32_t b_ = {base}; uint32_t ea_ = {ea_e}; _s{rt} = HLDF32(ea_); {base} = {nb_e}; }}'
+                    stmts.append(f'{{ uint32_t b_ = {base}; uint32_t ea_ = {ea_e}; {_st_f32_lane(rt, "ea_")} {base} = {nb_e}; }}')
                     return ' '.join(stmts)
                 ea_e = 'b_' if post else f'b_ + {hx(imm9_u)}'
                 nb_e = f'b_ + {hx(imm9_u)}' if post else 'ea_'
@@ -4864,7 +6537,9 @@ class Module:
                 off_32 = off & 0xFFFFFFFF
                 post = (mode == 1)
                 wb = mode in (1, 3)
-                base = gpr_var('sp' if rn == 31 else rn)
+                base_r = 'sp' if rn == 31 else rn
+                base = gpr_var(base_r)
+                base32 = lo32_var(base_r)
                 def _st_pair_lanes(ea0, ea1):
                     s0 = (f'HSTF32({ea0}, _s{rt});' if (st[rt] == V_DIRTY and (used_f32_regs.add(rt) or True))
                           else f'turbo_v_st_m(c, mem, 2, {rt}, {ea0});')
@@ -4872,7 +6547,7 @@ class Module:
                           else f'turbo_v_st_m(c, mem, 2, {rt2}, {ea1});')
                     return f'{s0} {s1}'
                 if not wb:
-                    ea_e = f'(uint32_t){base} + 0x{off_32:x}u' if off else f'(uint32_t){base}'
+                    ea_e = f'{base32} + 0x{off_32:x}u' if off else base32
                     if op == 'f32_ldp':
                         used_f32_regs.add(rt)
                         used_f32_regs.add(rt2)
@@ -4881,7 +6556,7 @@ class Module:
                         return f'{{ uint32_t ea_ = {ea_e}; float f0_ = HLDF32(ea_), f1_ = HLDF32(ea_ + 4u); _s{rt} = f0_; _s{rt2} = f1_; }}'
                     stmts.append(f'{{ uint32_t ea_ = {ea_e}; {_st_pair_lanes("ea_", "ea_ + 4u")} }}')
                     return ' '.join(stmts)
-                if rn == 31 and sp_narrow:
+                if (rn == 31 and sp_narrow) or (rn < 31 and rn in narrow_u32_gprs):
                     ea_e = 'b_' if post else f'b_ + 0x{off_32:x}u'
                     nb_e = f'b_ + 0x{off_32:x}u' if post else 'ea_'
                     if op == 'f32_ldp':
@@ -4889,8 +6564,8 @@ class Module:
                         used_f32_regs.add(rt2)
                         st[rt] = V_DIRTY
                         st[rt2] = V_DIRTY
-                        return f'{{ uint32_t b_ = _sp32; uint32_t ea_ = {ea_e}; float f0_ = HLDF32(ea_), f1_ = HLDF32(ea_ + 4u); _s{rt} = f0_; _s{rt2} = f1_; _sp32 = {nb_e}; }}'
-                    stmts.append(f'{{ uint32_t b_ = _sp32; uint32_t ea_ = {ea_e}; {_st_pair_lanes("ea_", "ea_ + 4u")} _sp32 = {nb_e}; }}')
+                        return f'{{ uint32_t b_ = {base}; uint32_t ea_ = {ea_e}; float f0_ = HLDF32(ea_), f1_ = HLDF32(ea_ + 4u); _s{rt} = f0_; _s{rt2} = f1_; {base} = {nb_e}; }}'
+                    stmts.append(f'{{ uint32_t b_ = {base}; uint32_t ea_ = {ea_e}; {_st_pair_lanes("ea_", "ea_ + 4u")} {base} = {nb_e}; }}')
                     return ' '.join(stmts)
                 ea_e = 'b_' if post else (f'b_ + {hx(off_u)}' if off else 'b_')
                 wb_s = f' {base} = {"ea_ + " + hx(off_u) if post else "ea_"};'
@@ -4939,8 +6614,8 @@ class Module:
                     used_f32_regs.add(d)
                     stmts.append(f'_s{d} = turbo_f32_sqrt(_s{n});')
                     st[d] = V_DIRTY
-                elif st[n] == V_DIRTY:
-                    used_f32_regs.add(n)
+                elif st[n] == V_DIRTY or pc_f in f32_dp1_safe_pcs:
+                    ensure_s_read(st, n, stmts)
                     used_f32_regs.add(d)
                     expr = {0: f'_s{n}', 1: f'fabsf(_s{n})', 2: f'-_s{n}'}[opc]
                     stmts.append(f'_s{d} = {expr};')
@@ -4958,25 +6633,25 @@ class Module:
             if op == 'f32_from_gpr':
                 d, n = df['d'], df['n']
                 used_f32_regs.add(d)
-                src = '0u' if n == 31 else f'(uint32_t){gpr_var(n)}'
-                stmts.append(f'_s{d} = turbo_u32_f32({src});')
+                if n == 31:
+                    stmts.append(f'_s{d} = 0.0f;')
+                else:
+                    stmts.append(f'_s{d} = turbo_u32_f32({lo32_var(n)});')
                 st[d] = V_DIRTY
                 return ' '.join(stmts)
             if op == 'f32_to_gpr':
                 d, n = df['d'], df['n']
                 if d != 31:
-                    dst = gpr_var(d)
-                    cast = '' if d in narrow_u32_gprs else '(uint64_t)'
                     if st[n] == V_DIRTY:
                         used_f32_regs.add(n)
-                        stmts.append(f'{dst} = {cast}turbo_f32_u32(_s{n});')
+                        stmts.append(emit_u32_write(pc_f, d, f'turbo_f32_u32(_s{n})'))
                     else:
-                        stmts.append(f'{dst} = {cast}v_get32(&c->v[{n}], 0);')
+                        stmts.append(emit_u32_write(pc_f, d, f'v_get32(&c->v[{n}], 0)'))
                 return ' '.join(stmts)
             if op == 'f32_fromint':
                 sf, uns, d, n = df['sf'], df['uns'], df['d'], df['n']
                 used_f32_regs.add(d)
-                src = ('0ull' if n == 31 else gpr_var(n)) if sf else ('0u' if n == 31 else f'(uint32_t){gpr_var(n)}')
+                src = ('0ull' if n == 31 else gpr_var(n)) if sf else lo32_var(n)
                 stmts.append(f'_s{d} = turbo_f32_fromint_fast({src}, {64 if sf else 32}, {uns});')
                 st[d] = V_DIRTY
                 return ' '.join(stmts)
@@ -4987,13 +6662,20 @@ class Module:
                 stmts.append(f'_s{d} = turbo_f32_fromint_fast(v_get32(&c->v[{n}], 0), 32, {uns});')
                 st[d] = V_DIRTY
                 return ' '.join(stmts)
+            if op == 'f32_scalar_toint':
+                d, n, uns = df['d'], df['n'], df['uns']
+                ensure_s_read(st, n, stmts)
+                stmts.append(f'v_set32(&c->v[{d}], (uint32_t)turbo_f32_toint_fast(_s{n}, 3, 32, {uns}));')
+                st[d] = V_CANON
+                return ' '.join(stmts)
             if op == 'f32_toint':
                 sf, uns, rm, d, n = df['sf'], df['uns'], df['rm'], df['d'], df['n']
                 ensure_s_read(st, n, stmts)
                 if d != 31:
-                    dst = gpr_var(d)
-                    cast = '' if sf else '(uint32_t)'
-                    stmts.append(f'{dst} = {cast}turbo_f32_toint_fast(_s{n}, {rm}, {64 if sf else 32}, {uns});')
+                    if sf:
+                        stmts.append(f'{gpr_var(d)} = turbo_f32_toint_fast(_s{n}, {rm}, 64, {uns});')
+                    else:
+                        stmts.append(emit_u32_write(pc_f, d, f'turbo_f32_toint_fast(_s{n}, {rm}, 32, {uns})'))
                 return ' '.join(stmts)
             if op == 'f32_cmp':
                 n, m, zero = df['n'], df['m'], df['zero']
@@ -5006,9 +6688,9 @@ class Module:
             if op == 'f32_csel':
                 d, n, m, cnd = df['d'], df['n'], df['m'], df['cond']
                 ce = f'COND_{COND_NAMES[cnd].upper()}(c)' if cnd < 14 else '1'
-                if st[n] == V_DIRTY and st[m] == V_DIRTY:
-                    used_f32_regs.add(n)
-                    used_f32_regs.add(m)
+                if (st[n] == V_DIRTY and st[m] == V_DIRTY) or pc_f in f32_csel_safe_pcs:
+                    ensure_s_read(st, n, stmts)
+                    ensure_s_read(st, m, stmts)
                     used_f32_regs.add(d)
                     stmts.append(f'_s{d} = ({ce}) ? _s{n} : _s{m};')
                     st[d] = V_DIRTY
@@ -5075,7 +6757,18 @@ class Module:
         def emit_fused_consumer(cons, cond_expr_s, st, dirty_set, from_pc=None, from_bi=None):
             ck = cons['kind']
             if ck == 'bcond':
-                return f'if ({cond_expr_s}) {{ {emit_jump_stmt(st, dirty_set, cons["target"], from_pc=from_pc, from_bi=from_bi)} }}'
+                ce_b = cond_expr_s
+                if ce_b.startswith('(') and ce_b.endswith(')'):
+                    dp = 0
+                    wrap = True
+                    for ci_p, ch_p in enumerate(ce_b):
+                        dp += (1 if ch_p == '(' else (-1 if ch_p == ')' else 0))
+                        if dp == 0 and ci_p < len(ce_b) - 1:
+                            wrap = False
+                            break
+                    if wrap:
+                        ce_b = ce_b[1:-1]
+                return f'if ({ce_b}) {{ {emit_jump_stmt(st, dirty_set, cons["target"], from_pc=from_pc, from_bi=from_bi)} }}'
             if ck == 'csel':
                 sf, op, o2, rd, rn, rm = cons['sf'], cons['op'], cons['o2'], cons['rd'], cons['rn'], cons['rm']
                 if rd == 31:
@@ -5100,10 +6793,10 @@ class Module:
             if ck == 'fcsel':
                 t, rd, rn, rm = cons['t'], cons['rd'], cons['rn'], cons['rm']
                 if (t == 0 and use_f32_fast and rd in allowed_f32_regs and rn in allowed_f32_regs
-                        and rm in allowed_f32_regs and st[rn] == V_DIRTY and st[rm] == V_DIRTY):
+                        and rm in allowed_f32_regs and ((st[rn] == V_DIRTY and st[rm] == V_DIRTY) or from_pc in f32_csel_safe_pcs)):
                     stmts = []
-                    used_f32_regs.add(rn)
-                    used_f32_regs.add(rm)
+                    ensure_s_read(st, rn, stmts)
+                    ensure_s_read(st, rm, stmts)
                     used_f32_regs.add(rd)
                     stmts.append(f'_s{rd} = ({cond_expr_s}) ? _s{rn} : _s{rm};')
                     st[rd] = V_DIRTY
@@ -5129,6 +6822,30 @@ class Module:
                 if pc != bb_starts[bi] and pc in labels:
                     body.append(f'L_{pc:x}:;')
 
+                # 0. A4-B3 Dead-flag stripping (dead CMP/CMN/TST/FCMP/CCMP/FCCMP)
+                if pc in dead_strip_pcs:
+                    body.append('    /* dead flag op */')
+                    idx += 1
+                    continue
+
+                # 0b. A5 Paired-Singles Superblock!
+                if pc in ps_sb_by_start:
+                    sb = ps_sb_by_start[pc]
+                    assert pcs[idx:idx + len(sb['all_pcs'])] == sb['all_pcs']
+                    if use_f32_fast:
+                        fl_sb = []
+                        flush_v_regs(st, sb['fb_v_reads'], fl_sb)
+                        if fl_sb:
+                            body.append('    ' + ' '.join(fl_sb))
+                    body.extend(self._emit_ps_superblock(sb, rw, adrp_fused, rodata_tbl_swizzle))
+                    if use_f32_fast:
+                        for rv_w in sb['fb_v_writes']:
+                            st[rv_w] = V_CANON
+                    for pc_s in sb['all_pcs']:
+                        dirty |= (insn_gpr_rw[pc_s][1] & promoted_gprs)
+                    idx += len(sb['all_pcs'])
+                    continue
+
                 # 1. ADRP peephole
                 if pc in adrp_fused:
                     fk, d, val = adrp_fused[pc]
@@ -5139,8 +6856,10 @@ class Module:
                         if d in promoted_gprs:
                             dirty.add(d)
                     elif fk == 'ld64':
-                        if val != 0x029bc7d0:
-                            if val in self.got_ptr_slots or d in narrow_u32_gprs:
+                        if val not in NO_INLINE_LD64_VAS:
+                            nh_a = leap1a_need_hi32_after.get(pc)
+                            if (val in self.got_ptr_slots or d in narrow_u32_gprs
+                                    or (pc, d) in d1_def_ptr or (nh_a is not None and d not in nh_a)):
                                 cast = '' if d in narrow_u32_gprs else '(uint64_t)'
                                 body.append(f'    {dst} = {cast}HLD32(0x{val:x}u);')
                             else:
@@ -5161,9 +6880,11 @@ class Module:
                     idx += 1
                     continue
 
-                # 2. Fused flag producer!
+                # 2. Fused flag producer (A4-B3: adjacent 1-to-1, multi-consumer 1-to-4, CCMP chain, cross-BB)!
                 if pc in fused_prod:
-                    cons_pc, prod, cons, is_adj, fc_id = fused_prod[pc]
+                    fp_d = fused_prod[pc]
+                    prod = fp_d['prod']
+                    is_adj = fp_d['is_adj']
                     pk = prod['kind']
                     stmts = []
                     if pk == 'fcmp_s':
@@ -5172,43 +6893,54 @@ class Module:
                             ensure_s_read(st, prod['rm'], stmts)
                         fa = f'_s{prod["rn"]}'
                         fb = '0.0f' if prod['zero'] else f'_s{prod["rm"]}'
-                        ce = self._fused_cond_expr(prod, cons['cond'], fa, fb)
                         if is_adj:
+                            cons = fp_d['adj_cons']
+                            cons_pc = fp_d['adj_cons_pc']
+                            ce = self._fused_cond_expr(prod, cons['cond'], fa, fb)
                             stmts.append(emit_fused_consumer(cons, ce, st, dirty, from_pc=cons_pc, from_bi=bi))
                             body.append('    ' + ' '.join(stmts))
                             if cons['kind'] == 'csel' and cons['rd'] in promoted_gprs:
                                 dirty.add(cons['rd'])
                             idx += 2
                             continue
-                        stmts.append(f'int _fc{fc_id} = ({ce});')
+                        for c_k, fid in fp_d['evals']:
+                            ce = self._fused_cond_expr(prod, c_k, fa, fb)
+                            stmts.append(f'_fc{fid} = ({ce});')
                         body.append('    ' + ' '.join(stmts))
                         idx += 1
                         continue
                     # Integer producer (subs / adds / ands)
                     sf, rd = prod['sf'], prod['rd']
                     ut = f'uint{64 if sf else 32}_t'
-                    a_e = rw(prod['a'])
-                    b_e = rw(prod['b'])
-                    if pk == 'ands' and prod.get('inv_b'):
-                        b_e = f'({ut})~({b_e})'
                     if rd == 31:
-                        ce = self._fused_cond_expr(prod, cons['cond'], f'({ut})({a_e})', f'({ut})({b_e})')
                         if is_adj:
+                            cons = fp_d['adj_cons']
+                            cons_pc = fp_d['adj_cons_pc']
+                            ce = emit_cmp_cond_expr(pc, prod, cons['cond'])
                             body.append('    ' + emit_fused_consumer(cons, ce, st, dirty, from_pc=cons_pc, from_bi=bi))
                             if cons['kind'] == 'csel' and cons['rd'] in promoted_gprs:
                                 dirty.add(cons['rd'])
                             idx += 2
                             continue
-                        body.append(f'    int _fc{fc_id} = ({ce});')
+                        for c_k, fid in fp_d['evals']:
+                            ce = emit_cmp_cond_expr(pc, prod, c_k)
+                            stmts.append(f'_fc{fid} = ({ce});')
+                        body.append('    ' + ' '.join(stmts))
                         idx += 1
                         continue
                     # Producer writes rd != 31: capture operands in locals before writing rd!
+                    a_e = rw(prod['a'])
+                    b_e = rw(prod['b'])
+                    if pk == 'ands' and prod.get('inv_b'):
+                        b_e = f'({ut})~({b_e})'
                     dst = gpr_var(rd)
                     op_sym = '-' if pk == 'subs' else ('+' if pk == 'adds' else '&')
-                    ce = self._fused_cond_expr(prod, cons['cond'], '_fa', '_fb', '_fr')
                     if rd in promoted_gprs:
                         dirty.add(rd)
                     if is_adj:
+                        cons = fp_d['adj_cons']
+                        cons_pc = fp_d['adj_cons_pc']
+                        ce = self._fused_cond_expr(prod, cons['cond'], '_fa', '_fb', '_fr')
                         body.append(
                             f'    {{ {ut} _fa = ({ut})({a_e}), _fb = ({ut})({b_e}), _fr = ({ut})(_fa {op_sym} _fb); '
                             f'{dst} = _fr; {emit_fused_consumer(cons, ce, st, dirty, from_pc=cons_pc, from_bi=bi)} }}'
@@ -5217,17 +6949,41 @@ class Module:
                             dirty.add(cons['rd'])
                         idx += 2
                         continue
-                    body.append(
-                        f'    int _fc{fc_id}; {{ {ut} _fa = ({ut})({a_e}), _fb = ({ut})({b_e}), _fr = ({ut})(_fa {op_sym} _fb); '
-                        f'{dst} = _fr; _fc{fc_id} = ({ce}); }}'
+                    ev_s = ' '.join(
+                        f'_fc{fid} = ({self._fused_cond_expr(prod, c_k, "_fa", "_fb", "_fr")});'
+                        for c_k, fid in fp_d['evals']
                     )
+                    body.append(
+                        f'    {{ {ut} _fa = ({ut})({a_e}), _fb = ({ut})({b_e}), _fr = ({ut})(_fa {op_sym} _fb); '
+                        f'{dst} = _fr; {ev_s} }}'
+                    )
+                    idx += 1
+                    continue
+
+                # 2b. Fused CCMP/CCMN link!
+                if pc in fused_ccmp:
+                    fc_d = fused_ccmp[pc]
+                    cc_p = fc_d['ccmp']
+                    in_fc = fc_d['in_fc']
+                    evals_c = fc_d['evals']
+                    stmts = [f'int _fcp = _fc{in_fc};']
+                    for c_k, out_fid in evals_c:
+                        cur_e = emit_cmp_cond_expr(pc, cc_p, c_k)
+                        fb_val = self._eval_nzcv_cond(c_k, cc_p['nzcv'])
+                        if fb_val:
+                            stmts.append(f'_fc{out_fid} = (!_fcp) || ({cur_e});')
+                        else:
+                            stmts.append(f'_fc{out_fid} = _fcp && ({cur_e});')
+                    body.append('    { ' + ' '.join(stmts) + ' }')
                     idx += 1
                     continue
 
                 # 3. Deferred fused flag consumer!
                 if pc in fused_cons:
-                    _, _, cons, is_adj, fc_id = fused_cons[pc]
-                    assert not is_adj
+                    fc_c = fused_cons[pc]
+                    cons = fc_c['cons']
+                    fc_id = fc_c['fc_id']
+                    assert fc_id >= 0
                     body.append('    ' + emit_fused_consumer(cons, f'_fc{fc_id}', st, dirty, from_pc=pc, from_bi=bi))
                     if cons['kind'] == 'csel' and cons['rd'] in promoted_gprs:
                         dirty.add(cons['rd'])
@@ -5247,7 +7003,13 @@ class Module:
                     idx += 1
                     continue
                 if k == 'bcond':
-                    c_e = rw(ins.cond)
+                    # A3: 32-bit CBZ64 / CBNZ64 when proven <= V_U32!
+                    m_cbz = _RE_CBZ64.match(ins.cond.strip())
+                    vb_b = leap1a_val_before.get(pc)
+                    if m_cbz and vb_b is not None and vb_b[int(m_cbz.group(1))] <= V_U32:
+                        c_e = f'{lo32_var(int(m_cbz.group(1)))} {m_cbz.group(2)} 0u'
+                    else:
+                        c_e = rw(ins.cond)
                     body.append(f'    if ({c_e}) {{ {emit_jump_stmt(st, dirty, ins.target, from_pc=pc, from_bi=bi)} }}')
                     idx += 1
                     continue
@@ -5332,7 +7094,7 @@ class Module:
                         self.stats['cold_u16_ne_glob_42d2598'] += 1
                         x0_v = gpr_var(0)
                         cast = '' if 0 in narrow_u32_gprs else '(uint64_t)'
-                        body.append(f'    {x0_v} = {cast}(HLD16((uint32_t){x0_v}) != HLD16((uint32_t)HLD64(0x42d2598u)));')
+                        body.append(f'    {x0_v} = {cast}(HLD16({lo32_var(0)}) != HLD16(HLD32(0x42d2598u)));')
                         if 0 in promoted_gprs:
                             dirty.add(0)
                         idx += 1
@@ -5362,7 +7124,12 @@ class Module:
                         if fg:
                             slow_stmts.append(fg)
                         if got is not None:
-                            slow_stmts.append(f'rt_call(c, (uint32_t)HLD64(0x{got:x}u), 0x{pc + 4:x}u);')
+                            if rtcache_got_targets is not None and (pc + 4) < 0x100000000:
+                                rtcache_got_targets.add(got)
+                                self.stats['hot0_tc_got_calls'] += 1
+                                slow_stmts.append(f'c->x[30] = 0x{pc + 4:x}u; _tc_got_{got:08x}(c);')
+                            else:
+                                slow_stmts.append(f'rt_call(c, HLD32(0x{got:x}u), 0x{pc + 4:x}u);')
                         elif rtcache_targets is not None and _is_rtcache_target(t):
                             rtcache_targets.add(t)
                             self.stats['hot0_tc_calls'] += 1
@@ -5501,7 +7268,25 @@ class Module:
                         dirty |= (leaf['w'] & promoted_gprs)
                         idx += 1
                         continue
-                    # General call (direct, libc HLE, 1-hop PLT GOT, or rt_call)
+                    # A4-B5: Pure libc HLE calls — skip callee-saved flush, skip x30 write, preserve V-regs & x1..x18!
+                    if plt_c and plt_c[0] == 'libc':
+                        stmts = []
+                        lm = _libc_in_mask(plt_c[1])
+                        fg = flush_gprs_code(dirty & lm)
+                        if fg:
+                            stmts.append(fg)
+                        dirty -= (lm | {0})
+                        stmts.append(f'hle_{plt_c[1]}(c);')
+                        la = call_live_after.get(pc, promoted_gprs)
+                        to_reload = la & {0}
+                        rl = reload_gprs_code(to_reload)
+                        if rl:
+                            stmts.append(rl)
+                        dirty -= to_reload
+                        body.append('    ' + ' '.join(stmts))
+                        idx += 1
+                        continue
+                    # General call (direct, sead_cs, 1-hop PLT GOT _tc_got_, or rt_call)
                     stmts = []
                     is_scratch_callee = (t in self.scratch_in_targets)
                     if use_f32_fast:
@@ -5520,13 +7305,16 @@ class Module:
                         dirty.clear()
                     else:
                         dirty -= (CALL_INPUT_GPRS | CALLER_SAVED_GPRS)
-                    if plt_c and plt_c[0] == 'libc':
-                        stmts.append(f'c->x[30] = {hx(pc + 4)}; hle_{plt_c[1]}(c);')
-                    elif plt_c and plt_c[0] == 'sead_cs':
+                    if plt_c and plt_c[0] == 'sead_cs':
                         self.stats[f'cold_sead_cs_{plt_c[1]}'] += 1
                         stmts.append(f'c->x[30] = {hx(pc + 4)}; rt_sead_cs_{plt_c[1]}(c);')
                     elif plt_c and plt_c[0] == 'got':
-                        stmts.append(f'rt_call(c, (uint32_t)HLD64(0x{plt_c[2]:x}u), 0x{pc + 4:x}u);')
+                        if rtcache_got_targets is not None and (pc + 4) < 0x100000000:
+                            rtcache_got_targets.add(plt_c[2])
+                            self.stats['hot0_tc_got_calls'] += 1
+                            stmts.append(f'c->x[30] = 0x{pc + 4:x}u; _tc_got_{plt_c[2]:08x}(c);')
+                        else:
+                            stmts.append(f'rt_call(c, HLD32(0x{plt_c[2]:x}u), 0x{pc + 4:x}u);')
                     elif direct_ok(t):
                         refs.add(t)
                         stmts.append(f'c->x[30] = {hx(pc + 4)}; {fname(t)}(c);')
@@ -5647,7 +7435,20 @@ class Module:
                 if ep_cur:
                     dirty -= ep_cur
 
-                # 5. Scalar f32 / canonical V-reg handling (when use_f32_fast)
+                # 5. Solo .rodata-folded TBL (outside PS superblocks -> zero-swap 4-word integer swizzle!)
+                if pc in rodata_tbl_swizzle:
+                    t_info = rodata_tbl_swizzle[pc]
+                    stmts = []
+                    if use_f32_fast:
+                        t_reads = {sp[1] for sp in t_info[5] if sp[0] == 'lane'}
+                        flush_v_regs(st, t_reads, stmts)
+                        st[t_info[0]] = V_CANON
+                    stmts.append(self._emit_folded_tbl_c(t_info))
+                    body.append('    ' + ' '.join(stmts))
+                    idx += 1
+                    continue
+
+                # 5b. Scalar f32 / canonical V-reg handling (when use_f32_fast)
                 if use_f32_fast:
                     df = decoded_f32.get(pc)
                     if df is not None:
@@ -5687,7 +7488,7 @@ class Module:
                             idx += 1
                             continue
                         # Pure scalar f32 op!
-                        body.append('    ' + emit_scalar_f32_op(df, st))
+                        body.append('    ' + emit_scalar_f32_op(df, st, pc))
                         idx += 1
                         continue
                     if self._touches_v_regs(self.word(pc), ins.code):
@@ -5727,12 +7528,25 @@ class Module:
                             if sl0['mode'] == 3:
                                 off_u = sl0['off'] & ones(64)
                                 off32 = sl0['off'] & 0xFFFFFFFF
-                                if rn0 == 31 and sp_narrow:
-                                    stmts.append(f'_sp32 = _sp32 + 0x{off32:x}u;')
+                                if (rn0 == 31 and sp_narrow) or (rn0 < 31 and rn0 in narrow_u32_gprs):
+                                    stmts.append(f'{base_v} = {base_v} + 0x{off32:x}u;')
                                 else:
                                     stmts.append(f'{base_v} = (uint64_t)({base_v} + {hx(off_u)});')
                             off0_32 = eff_off0 & 0xFFFFFFFF
-                            ea0 = f'(uint32_t){base_v} + 0x{off0_32:x}u' if off0_32 else f'(uint32_t){base_v}'
+                            base32 = lo32_var(base_r)
+                            ea0 = f'{base32} + 0x{off0_32:x}u' if off0_32 else base32
+                            # Fast path: single non-WB STP of zero/u32 values -> HST64_ZERO / HST64_LO32!
+                            vb_sl = leap1a_val_before.get(pc)
+                            pr_sl = prologue_save_regs.get(pc, ())
+                            if (len(chain) == 1 and sl0['mode'] == 2 and vb_sl is not None
+                                    and all(r == 31 or (r not in pr_sl and vb_sl[r] <= V_U32) for r in (sl0['rt'], sl0['rt2']))):
+                                def _hst64_u32(ea_s, r_s):
+                                    if r_s == 31 or vb_sl[r_s] == V_ZERO:
+                                        return f'HST64_ZERO({ea_s});'
+                                    return f'HST64_LO32({ea_s}, {lo32_var(r_s)});'
+                                body.append(f'    {{ uint32_t ea_ = {ea0}; {_hst64_u32("ea_", sl0["rt"])} {_hst64_u32("ea_ + 8u", sl0["rt2"])} }}')
+                                idx += 1
+                                continue
                             stmts.append(f'uint8_t *p_ = mem + ({ea0});')
                             vals = []
                             for slk, pc_slk in chain:
@@ -5807,8 +7621,8 @@ class Module:
                             if chain[-1][0]['mode'] == 1:
                                 off_u = chain[-1][0]['off'] & ones(64)
                                 off32 = chain[-1][0]['off'] & 0xFFFFFFFF
-                                if rn0 == 31 and sp_narrow:
-                                    stmts.append(f'_sp32 = _sp32 + 0x{off32:x}u;')
+                                if (rn0 == 31 and sp_narrow) or (rn0 < 31 and rn0 in narrow_u32_gprs):
+                                    stmts.append(f'{base_v} = {base_v} + 0x{off32:x}u;')
                                 else:
                                     stmts.append(f'{base_v} = (uint64_t)({base_v} + {hx(off_u)});')
                             for pi, (slk, pc_slk) in enumerate(ordered):
@@ -5834,9 +7648,127 @@ class Module:
                 # 6b. Fast exact UBFM/SBFM bitfield lowering (LSL/LSR/ASR/SXTB/SXTH/SXTW/UBFX/SBFX/UBFIZ/SBFIZ)
                 bf_op = self._decode_fast_bitfield(self.word(pc))
                 if bf_op is not None:
-                    body.append('    ' + bf_op['emit'](gpr_var, narrow_u32_gprs))
+                    body.append('    ' + self._rewrite_unpromoted_lo32(bf_op['emit'](gpr_var, narrow_u32_gprs)))
                     idx += 1
                     continue
+
+                # 6c. A3 Leap #1A Pass 3 per-statement 32-bit emission & dead-flag arithmetic!
+                w_cur = self.word(pc)
+                rg_cur = leap1a_ring.get(pc)
+                if rg_cur is not None:
+                    rd_rg = rg_cur['rd']
+                    nh_rg = leap1a_need_hi32_after.get(pc)
+                    va_rg = leap1a_val_after.get(pc)
+                    if (nh_rg is not None and rd_rg not in nh_rg) or (va_rg is not None and va_rg[rd_rg] <= V_U32):
+                        rk = rg_cur['kind']
+                        emitted_rg = None
+                        if rk == 'ld64':
+                            m_ld64 = _RE_LD64_SIMPLE.match(ins.code.strip())
+                            if m_ld64:
+                                emitted_rg = emit_u32_write(pc, rd_rg, f'HLD32({rw(m_ld64.group(2))})')
+                        elif rk == 'addsub_imm':
+                            b32 = lo32_var('sp' if rg_cur['rn'] == 31 else rg_cur['rn'])
+                            imm32 = rg_cur['imm'] & 0xFFFFFFFF
+                            op_s = '-' if rg_cur['is_sub'] else '+'
+                            emitted_rg = emit_u32_write(pc, rd_rg, f'{b32} {op_s} 0x{imm32:x}u' if imm32 else b32)
+                        elif rk == 'addsub_sh0':
+                            a32 = lo32_var(rg_cur['rn'])
+                            amt_r = rg_cur['amt']
+                            b32 = '0u' if amt_r >= 32 else (f'({lo32_var(rg_cur["rm"])} << {amt_r})' if amt_r else lo32_var(rg_cur['rm']))
+                            op_s = '-' if rg_cur['is_sub'] else '+'
+                            emitted_rg = emit_u32_write(pc, rd_rg, f'{a32} {op_s} {b32}')
+                        elif rk == 'addsub_ext':
+                            a32 = lo32_var('sp' if rg_cur['rn'] == 31 else rg_cur['rn'])
+                            rm32 = lo32_var(rg_cur['rm'])
+                            opt_r, amt_r = rg_cur['opt'], rg_cur['amt']
+                            ext_e = {
+                                0: f'(uint32_t)(uint8_t){rm32}', 1: f'(uint32_t)(uint16_t){rm32}',
+                                2: rm32, 3: rm32,
+                                4: f'(uint32_t)(int32_t)(int8_t){rm32}', 5: f'(uint32_t)(int32_t)(int16_t){rm32}',
+                                6: rm32, 7: rm32,
+                            }[opt_r]
+                            b32 = f'({ext_e} << {amt_r})' if amt_r else ext_e
+                            op_s = '-' if rg_cur['is_sub'] else '+'
+                            emitted_rg = emit_u32_write(pc, rd_rg, f'{a32} {op_s} {b32}')
+                        elif rk == 'madd64':
+                            n32, m32 = lo32_var(rg_cur['rn']), lo32_var(rg_cur['rm'])
+                            if rg_cur['ra'] == 31 and not rg_cur['is_sub']:
+                                expr32 = f'{n32} * {m32}'
+                            else:
+                                a32 = lo32_var(rg_cur['ra'])
+                                op_s = '-' if rg_cur['is_sub'] else '+'
+                                expr32 = f'{a32} {op_s} ({n32} * {m32})'
+                            emitted_rg = emit_u32_write(pc, rd_rg, expr32)
+                        elif rk == 'bit_sh0':
+                            amt_r, opc_r, n_inv = rg_cur['amt'], rg_cur['opc'], rg_cur['N']
+                            if opc_r == 1 and not n_inv and rg_cur['rn'] == 31 and amt_r == 0:
+                                expr32 = lo32_var(rg_cur['rm'])
+                            else:
+                                a32 = lo32_var(rg_cur['rn'])
+                                b32 = '0u' if amt_r >= 32 else (f'({lo32_var(rg_cur["rm"])} << {amt_r})' if amt_r else lo32_var(rg_cur['rm']))
+                                if n_inv:
+                                    b32 = f'(~{b32})'
+                                op_s = ('&', '|', '^')[opc_r]
+                                expr32 = f'{a32} {op_s} {b32}'
+                            emitted_rg = emit_u32_write(pc, rd_rg, expr32)
+                        elif rk == 'bit_imm':
+                            opc_r, imm32 = rg_cur['opc'], rg_cur['imm32']
+                            if opc_r == 1 and rg_cur['rn'] == 31:
+                                expr32 = f'0x{imm32:x}u'
+                            else:
+                                op_s = ('&', '|', '^')[opc_r]
+                                expr32 = f'{lo32_var(rg_cur["rn"])} {op_s} 0x{imm32:x}u'
+                            emitted_rg = emit_u32_write(pc, rd_rg, expr32)
+                        elif rk == 'movz64':
+                            emitted_rg = emit_u32_write(pc, rd_rg, f'0x{rg_cur["val32"]:x}u')
+                        elif rk == 'csel64':
+                            ce = f'COND_{COND_NAMES[rg_cur["cond"]].upper()}(c)'
+                            a32, b32 = lo32_var(rg_cur['rn']), lo32_var(rg_cur['rm'])
+                            op_o2 = (rg_cur['op'], rg_cur['o2'])
+                            if op_o2 == (0, 1):
+                                b32 = f'({b32} + 1u)'
+                            elif op_o2 == (1, 0):
+                                b32 = f'(~{b32})'
+                            elif op_o2 == (1, 1):
+                                b32 = f'(0u - {b32})'
+                            emitted_rg = emit_u32_write(pc, rd_rg, f'({ce}) ? {a32} : {b32}')
+                        if emitted_rg is not None:
+                            body.append('    ' + emitted_rg)
+                            idx += 1
+                            continue
+
+                # A4-B3: Flag-free ADDS/SUBS/ANDS/BICS when NZCV is dead after pc (not already handled by leap1a_ring)
+                if pc in dead_arith_pcs:
+                    da_p = dead_arith_pcs[pc]
+                    sf_d, rd_d, pk_d = da_p['sf'], da_p['rd'], da_p['kind']
+                    ut_d = f'uint{64 if sf_d else 32}_t'
+                    a_e = rw(da_p['a'])
+                    b_e = rw(da_p['b'])
+                    if pk_d == 'ands' and da_p.get('inv_b'):
+                        b_e = f'({ut_d})~({b_e})'
+                    op_s = '-' if pk_d == 'subs' else ('+' if pk_d == 'adds' else '&')
+                    if not sf_d:
+                        body.append('    ' + emit_u32_write(pc, rd_d, f'({ut_d})({a_e}) {op_s} ({ut_d})({b_e})'))
+                    else:
+                        body.append(f'    {gpr_var(rd_d)} = (uint64_t)((uint64_t)({a_e}) {op_s} (uint64_t)({b_e}));')
+                    idx += 1
+                    continue
+
+                # A3: Narrow non-WB STR Xt (`HST64`) -> `HST64_ZERO` / `HST64_LO32` when value <= V_U32!
+                if ((w_cur & 0xFFC00000) == 0xF9000000 or (w_cur & 0xFFE00C00) in (0xF8000000, 0xF8200800)):
+                    rt_st = w_cur & 31
+                    if rt_st not in prologue_save_regs.get(pc, ()):
+                        vb_st = leap1a_val_before.get(pc)
+                        if rt_st == 31 or (vb_st is not None and vb_st[rt_st] <= V_U32):
+                            m_st = re.match(r'^HST64\((.+),\s*(?:0ull|c->x\[\d+\])\);$', ins.code.strip())
+                            if m_st:
+                                ea_st = rw(m_st.group(1))
+                                if rt_st == 31 or vb_st[rt_st] == V_ZERO:
+                                    body.append(f'    HST64_ZERO({ea_st});')
+                                else:
+                                    body.append(f'    HST64_LO32({ea_st}, {lo32_var(rt_st)});')
+                                idx += 1
+                                continue
 
                 if 'rt_svc(' in ins.code:
                     stmts = []
@@ -5862,12 +7794,32 @@ class Module:
                         body.append(f'    {ins.code}')
                 elif pc in prologue_save_regs or pc in epilogue_restore_regs:
                     skip_pe = prologue_save_regs.get(pc, set()) | epilogue_restore_regs.get(pc, set())
-                    body.append('    ' + self._rewrite_gprs(ins.code, promoted_gprs - skip_pe, narrow_u32_gprs - skip_pe, sp_narrow))
+                    body.append('    ' + self._rewrite_unpromoted_lo32(
+                        self._rewrite_gprs(ins.code, promoted_gprs - skip_pe, narrow_u32_gprs - skip_pe, sp_narrow)
+                    ))
                 elif pc in nonadj_got_ld:
-                    code_g = ins.code.replace('HLD64(', 'HLD32(')
-                    body.append('    ' + rw(code_g))
+                    rd_g, _ = nonadj_got_ld[pc]
+                    m_lg = _RE_LD64_SIMPLE.match(ins.code.strip())
+                    if m_lg:
+                        body.append('    ' + emit_u32_write(pc, rd_g, f'HLD32({rw(m_lg.group(2))})'))
+                    else:
+                        body.append('    ' + rw(ins.code.replace('HLD64(', 'HLD32(')))
                 else:
-                    body.append('    ' + rw(ins.code))
+                    s_ins = ins.code.strip()
+                    # A3: Unpromoted `c->sp = c->sp ± imm` -> `c->sp32.lo = c->sp32.lo ± imm32;`
+                    if 'sp' not in promoted_gprs and sp_ok_u32:
+                        m_sp_s = _RE_SP_ADD_SELF.match(s_ins)
+                        if m_sp_s:
+                            imm32 = int(m_sp_s.group(2), 16) & 0xFFFFFFFF
+                            body.append(f'    c->sp32.lo = c->sp32.lo {m_sp_s.group(1)} 0x{imm32:x}u;')
+                            idx += 1
+                            continue
+                    # A3: Unpromoted 32-bit write `c->x[rd] = (uint32_t)(expr);` -> skip `.hi = 0u` when hi0 or dead!
+                    m_u32_w = re.match(r'^c->x\[(\d+)\] = \(uint32_t\)\((.+)\);$', s_ins)
+                    if m_u32_w and int(m_u32_w.group(1)) not in promoted_gprs:
+                        body.append('    ' + emit_u32_write(pc, int(m_u32_w.group(1)), rw(m_u32_w.group(2))))
+                    else:
+                        body.append('    ' + rw(ins.code))
                 idx += 1
 
             # Fallthrough sync to next block or out of function end
@@ -5884,9 +7836,10 @@ class Module:
                         es = edge_sync_code(st, dirty, 0, is_ext=True)
                         body.append(f'    {es + " " if es else ""}rt_udf(c, {hx(end)});')
 
-        # Step 6: Assemble final C function (emit _slow separately into -Os zzz_slow file if collector attached)
+        # Step 6: Assemble final C function (A4-B2: guard -> rt_bc_vm_exec when rtcache_targets is set, -5.05 MiB!)
         out = []
-        if use_f32_fast:
+        emit_slow_copy = use_fp_fast and (not is_split_chunk) and (rtcache_targets is None)
+        if emit_slow_copy:
             slow_lines = [f'void {fname(entry)}_slow(Cpu *c) {{']
             slow_refs = set()
             def slow_jump(t):
@@ -5923,11 +7876,20 @@ class Module:
             out.append(f'    FN_ENTER({hx(entry)});')
             if entry in HOOKS:
                 out.append(f'    if (rt_hook(c, {hx(entry)})) return;')
-        if use_f32_fast:
-            out.append(f'    if (__builtin_expect((c->fpcr & 0x07C00000ull) != 0ull, 0)) {{ {fname(entry)}_slow(c); return; }}')
+        if use_fp_fast and not is_split_chunk:
+            if rtcache_targets is not None:
+                out.append(f'    if (__builtin_expect((c->fpcr & FPCR_HOT_GUARD_MASK) != 0ull, 0)) {{ TAIL_CALL(rt_bc_vm_exec(c, 0x{entry:x}ull)); }}')
+            else:
+                out.append(f'    if (__builtin_expect((c->fpcr & FPCR_HOT_GUARD_MASK) != 0ull, 0)) {{ {fname(entry)}_slow(c); return; }}')
 
-        # Declare hoisted mem (if used in body)
-        need_mem = any(tok in line for line in body for tok in ('HLD', 'HST', 'hot_st64_step', 'hot_ld64_step', 'le_st64', 'le_ld64', 'turbo_v_ld_m', 'turbo_v_st_m', 'turbo_v_ld1_m', 'turbo_v_st1_m', 'turbo_lda', 'memset(mem'))
+        # Declare hoisted mem (if used in body) and scope A4-B4 back-edge barriers!
+        need_mem = any(tok in line for line in body for tok in (
+            'HLD', 'HST', 'HST64_LO32', 'HST64_ZERO', 'hot_st64_step', 'hot_ld64_step',
+            'le_st64', 'le_ld64', 'turbo_v_ld_m', 'turbo_v_st_m', 'turbo_v_ld1_m', 'turbo_v_st1_m',
+            'turbo_v_st2_2s', 'turbo_v_ld2_2s', 'turbo_v_ld1r_s', 'turbo_lda', 'memset(mem',
+        ))
+        be_barrier = '__asm__ volatile("" : "+m"(*(acnh_gmem_t (*)[])mem)); ' if need_mem else '__asm__ volatile("" ::: "memory"); '
+        body = [line.replace('/*BE_BARRIER*/ ', be_barrier) if '/*BE_BARRIER*/ ' in line else line for line in body]
         if need_mem:
             out.append('    uint8_t * __restrict const mem = c->mem;')
 
@@ -5937,11 +7899,11 @@ class Module:
         for r in sorted(promoted_gprs, key=lambda x: (100 if x == 'sp' else x)):
             if r == 'sp':
                 if sp_narrow:
-                    gpr32_decls.append('_sp32 = (uint32_t)c->sp' if 'sp' in entry_live_gprs else '_sp32 = 0u')
+                    gpr32_decls.append('_sp32 = c->sp32.lo' if 'sp' in entry_live_gprs else '_sp32 = 0u')
                 else:
                     gpr64_decls.append('_sp = c->sp' if 'sp' in entry_live_gprs else '_sp = 0ull')
             elif r in narrow_u32_gprs:
-                gpr32_decls.append(f'_w{r} = (uint32_t)c->x[{r}]' if r in entry_live_gprs else f'_w{r} = 0u')
+                gpr32_decls.append(f'_w{r} = c->x32[{r}].lo' if r in entry_live_gprs else f'_w{r} = 0u')
             else:
                 gpr64_decls.append(f'_x{r} = c->x[{r}]' if r in entry_live_gprs else f'_x{r} = 0ull')
         if gpr64_decls:
@@ -5949,7 +7911,11 @@ class Module:
         if gpr32_decls:
             out.append('    uint32_t ' + ', '.join(gpr32_decls) + ';')
 
-        # Declare promoted scalar float locals (capped <= 10!)
+        # Declare function-top fused condition flags (multi-consumer, CCMP chains, cross-BB)
+        if fc_counter > 0:
+            out.append('    int ' + ', '.join(f'_fc{i} = 0' for i in range(fc_counter)) + ';')
+
+        # Declare promoted scalar float locals (uncapped up to 32!)
         if used_f32_regs:
             f_decls = [f'_s{r} = 0.0f' for r in sorted(used_f32_regs)]
             out.append('    float ' + ', '.join(f_decls) + ';')
@@ -5993,7 +7959,7 @@ class Module:
                             continue
                         if (w1 & 0xFFC00000) == 0xF9400000 and (w1 & 31) == d and bits(w1, 5, 5) == d:
                             addr = (page + (bits(w1, 10, 12) << 3)) & 0xFFFFFFFF
-                            if inline_mode and addr != 0x029bc7d0:
+                            if inline_mode and addr not in NO_INLINE_LD64_VAS:
                                 out.append(f'    c->x[{d}] = LD64(0x{addr:x}u);')
                             else:
                                 out.append(f'    g_ld64_r(c, {d}, 0x{addr:x}u);')
@@ -6055,7 +8021,7 @@ class Module:
                         out.append('    c->x[0] = (uint64_t)(LD8((uint32_t)c->x[0]) < 8u);')
                     elif ck == 'u16_ne_glob_42d2598':
                         self.stats['cold_u16_ne_glob_42d2598'] += 1
-                        out.append('    c->x[0] = (uint64_t)(LD16((uint32_t)c->x[0]) != LD16((uint32_t)LD64(0x42d2598u)));')
+                        out.append('    c->x[0] = (uint64_t)(LD16((uint32_t)c->x[0]) != LD16(LD32(0x42d2598u)));')
                     elif ck == 'u32_eq5':
                         self.stats['cold_u32_eq5'] += 1
                         out.append('    c->x[0] = (uint64_t)(LD32((uint32_t)c->x[0]) == 5u);')
@@ -6123,8 +8089,27 @@ class Module:
         return last
 
     def _emit_split_function(self, entry, end, labels, tables, all_labels, direct_ok, ext_jump, refs,
-                             inline_mode=False, rtcache_targets=None, hot0_blr_mode=None):
+                             inline_mode=False, rtcache_targets=None, hot0_blr_mode=None,
+                             rtcache_got_targets=None):
         """Split a large CFG into tail-calling static noinline chunks (<= 600 insns, <= 220 labels each)."""
+        # A4-B2: Enable native-BE scalar-f32 & Paired-Singles fast paths on split functions (guard FPCR once in wrapper!)
+        split_f32_ok = False
+        if inline_mode and not all_labels and rtcache_targets is not None:
+            _has_msr_fpcr = False
+            _sf32 = 0
+            _vf32 = 0
+            for _a in range(entry, end, 4):
+                _w = self.word(_a)
+                if (_w & 0xFFFFFFE0) == 0xD51B4400:
+                    _has_msr_fpcr = True
+                    break
+                _df = self._decode_scalar_f32(_w, _a)
+                if _df is not None and _df['op'].startswith('f32_'):
+                    _sf32 += 1
+                elif self._decode_ps_vec_op(_w, _a, None) is not None:
+                    _vf32 += 1
+            if not _has_msr_fpcr and (_sf32 >= 4 or _vf32 >= 2):
+                split_f32_ok = True
         MAX_CHUNK_INSNS = 600
         MAX_CHUNK_LABELS = 220
         chunks = []
@@ -6266,6 +8251,7 @@ class Module:
                     lo, hi, labels, tables, all_labels, direct_ok, jump_from, ext_jump, refs,
                     is_split_chunk=True, chunk_header=hdr, split_large_jt=True, disp_fn=disp_fn,
                     chunk_entry_pcs=ents, rtcache_targets=rtcache_targets, hot0_blr_mode=hot0_blr_mode,
+                    split_f32_ok=split_f32_ok, rtcache_got_targets=rtcache_got_targets,
                 )
                 out.extend(chunk_out)
                 continue
@@ -6286,6 +8272,8 @@ class Module:
         out.append(f'    FN_ENTER({hx(entry)});')
         if entry in HOOKS:
             out.append(f'    if (rt_hook(c, {hx(entry)})) return;')
+        if split_f32_ok:
+            out.append(f'    if (__builtin_expect((c->fpcr & FPCR_HOT_GUARD_MASK) != 0ull, 0)) {{ TAIL_CALL(rt_bc_vm_exec(c, 0x{entry:x}ull)); }}')
         if chunk_needs_pc[0]:
             out.append(f'    c->pc = {lit(entry)};')
         out.append(f'    TAIL_CALL({cname(0)}(c));')
@@ -6353,35 +8341,67 @@ def discover_entries(m):
     return entries, len(starts), len(fde), rounds
 
 
-def write_if_changed(path, text):
+def _retry_win_io(fn, *args, retries=8, base_delay=0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != 'win32' or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
+
+
+def _remove_file(path):
     try:
-        with open(path) as f:
-            if f.read() == text:
-                return
+        _retry_win_io(os.remove, path)
     except FileNotFoundError:
         pass
-    with open(path, 'w') as f:
-        f.write(text)
+
+
+def write_if_changed(path, text):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            if f.read() == text:
+                return
+    except (FileNotFoundError, UnicodeDecodeError, OSError):
+        pass
+    tmp = f'{path}.{os.getpid()}.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        _retry_win_io(os.replace, tmp, path)
+    except Exception:
+        _remove_file(tmp)
+        raise
 
 
 def _is_rtcache_target(t):
     """Static rt_call/rt_tail target eligible for hot_0 direct pointer caching (_tc_XXXXXXXX)."""
+    hle_lo, hle_hi = HLE_VA_RANGE
     return (
-        t != 0x02967710
-        and t != 0x02967940
+        t not in NO_RTCACHE_VAS
         and 0 < t < 0x10000000
-        and not (0x04AC0000 <= t < 0x04B40000)
+        and not (hle_lo < hle_hi and hle_lo <= t < hle_hi)
     )
 
 
-HOT_0_PS_C = r'''// Local intra-RPL Espresso PPC750CL Paired-Single fast-path helpers for acnh_hot_0.rpl.
-// Eliminates .fimport_acnh_rt trampoline hops on all hot Q=1/Q=0 vector FP ops while tail-calling
-// acnh_rt.rpl's v_fop_s/v_fma_s/v_fidx_s on FPCR_SLOW != 0 or NaN edge cases (zero slow-path bloat!).
+HOT_0_PS_C = r'''// Local intra-RPL Espresso PPC750CL Paired-Single fast-path helpers for hot_*.rpl.
+// Eliminates .fimport_<rt_module> trampoline hops on all hot Q=1/Q=0 vector FP ops while tail-calling
+// the runtime RPL's v_fop_s/v_fma_s/v_fidx_s on FPCR_SLOW != 0 or NaN/Inf edge cases (zero slow-path bloat!).
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include "cpu.h"
 #include "simd.h"
+#include "rpl_shared.h"
+typedef uint32_t __attribute__((aligned(1), may_alias)) _hot_u32u;
+
+#ifdef __WIIU__
+extern float __ieee754_sqrtf(float);
+#define _hot0_ieee_sqrtf(x) __ieee754_sqrtf(x)
+#else
+#define _hot0_ieee_sqrtf(x) sqrtf(x)
+#endif
 
 static inline int32_t hot0_f32_ord_key(uint32_t u) {
     uint32_t m = (uint32_t)((int32_t)u >> 31) & 0x7FFFFFFFu;
@@ -6390,73 +8410,84 @@ static inline int32_t hot0_f32_ord_key(uint32_t u) {
 
 #ifdef __WIIU__
 static inline void hot0_ppc_stage4_le(uint32_t *dst, const uint8_t *src, uint32_t xor_mask) {
-    uint32_t t, o;
     if (__builtin_constant_p(xor_mask) && xor_mask == 0u) {
-        __asm__ (
-            "lwbrx %[t], 0, %[s]\n\t"
-            "li    %[o], 4\n\t"
-            "stw   %[t], 0(%[d])\n\t"
-            "lwbrx %[t], %[s], %[o]\n\t"
-            "li    %[o], 8\n\t"
-            "stw   %[t], 4(%[d])\n\t"
-            "lwbrx %[t], %[s], %[o]\n\t"
-            "li    %[o], 12\n\t"
-            "stw   %[t], 8(%[d])\n\t"
-            "lwbrx %[t], %[s], %[o]\n\t"
-            "stw   %[t], 12(%[d])"
-            : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[4])dst)
-            : [s]"b"(src), [d]"b"(dst), "m"(*(const uint32_t (*)[4])src)
-        );
+        ps_stage4_le((float *)dst, src);
     } else {
+        uint32_t t0, t1, o;
         __asm__ (
-            "lwbrx %[t], 0, %[s]\n\t"
+            "lwbrx %[t0], 0, %[s]\n\t"
             "li    %[o], 4\n\t"
-            "xor   %[t], %[t], %[x]\n\t"
-            "stw   %[t], 0(%[d])\n\t"
-            "lwbrx %[t], %[s], %[o]\n\t"
+            "lwbrx %[t1], %[s], %[o]\n\t"
+            "xor   %[t0], %[t0], %[x]\n\t"
+            "xor   %[t1], %[t1], %[x]\n\t"
+            "stw   %[t0], 0(%[d])\n\t"
             "li    %[o], 8\n\t"
-            "xor   %[t], %[t], %[x]\n\t"
-            "stw   %[t], 4(%[d])\n\t"
-            "lwbrx %[t], %[s], %[o]\n\t"
+            "stw   %[t1], 4(%[d])\n\t"
+            "lwbrx %[t0], %[s], %[o]\n\t"
             "li    %[o], 12\n\t"
-            "xor   %[t], %[t], %[x]\n\t"
-            "stw   %[t], 8(%[d])\n\t"
-            "lwbrx %[t], %[s], %[o]\n\t"
-            "xor   %[t], %[t], %[x]\n\t"
-            "stw   %[t], 12(%[d])"
-            : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[4])dst)
+            "lwbrx %[t1], %[s], %[o]\n\t"
+            "xor   %[t0], %[t0], %[x]\n\t"
+            "xor   %[t1], %[t1], %[x]\n\t"
+            "stw   %[t0], 8(%[d])\n\t"
+            "stw   %[t1], 12(%[d])"
+            : [t0]"=&r"(t0), [t1]"=&r"(t1), [o]"=&r"(o), "=m"(*(uint32_t (*)[4])dst)
             : [s]"b"(src), [d]"b"(dst), [x]"r"(xor_mask), "m"(*(const uint32_t (*)[4])src)
         );
     }
 }
 
 static inline void hot0_ppc_stage2_le(uint32_t *dst, const uint8_t *src, uint32_t xor_mask) {
-    uint32_t t, o;
     if (__builtin_constant_p(xor_mask) && xor_mask == 0u) {
-        __asm__ (
-            "lwbrx %[t], 0, %[s]\n\t"
-            "li    %[o], 4\n\t"
-            "stw   %[t], 0(%[d])\n\t"
-            "lwbrx %[t], %[s], %[o]\n\t"
-            "stw   %[t], 4(%[d])"
-            : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[2])dst)
-            : [s]"b"(src), [d]"b"(dst), "m"(*(const uint32_t (*)[2])src)
-        );
+        ps_stage2_le((float *)dst, src);
     } else {
+        uint32_t t0, t1, o;
         __asm__ (
-            "lwbrx %[t], 0, %[s]\n\t"
+            "lwbrx %[t0], 0, %[s]\n\t"
             "li    %[o], 4\n\t"
-            "xor   %[t], %[t], %[x]\n\t"
-            "stw   %[t], 0(%[d])\n\t"
-            "lwbrx %[t], %[s], %[o]\n\t"
-            "xor   %[t], %[t], %[x]\n\t"
-            "stw   %[t], 4(%[d])"
-            : [t]"=&r"(t), [o]"=&r"(o), "=m"(*(uint32_t (*)[2])dst)
+            "lwbrx %[t1], %[s], %[o]\n\t"
+            "xor   %[t0], %[t0], %[x]\n\t"
+            "xor   %[t1], %[t1], %[x]\n\t"
+            "stw   %[t0], 0(%[d])\n\t"
+            "stw   %[t1], 4(%[d])"
+            : [t0]"=&r"(t0), [t1]"=&r"(t1), [o]"=&r"(o), "=m"(*(uint32_t (*)[2])dst)
             : [s]"b"(src), [d]"b"(dst), [x]"r"(xor_mask), "m"(*(const uint32_t (*)[2])src)
         );
     }
 }
 #endif
+
+void hot0_v_fsqrt_s(Cpu *c, int Q, int d, int n) {
+    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        const uint8_t *vn = c->v[n].b;
+        float r0 = _hot0_ieee_sqrtf(le_ldf32(vn + 0));
+        float r1 = _hot0_ieee_sqrtf(le_ldf32(vn + 4));
+        uint32_t u0, u1;
+        memcpy(&u0, &r0, 4);
+        memcpy(&u1, &r1, 4);
+        if (Q) {
+            float r2 = _hot0_ieee_sqrtf(le_ldf32(vn + 8));
+            float r3 = _hot0_ieee_sqrtf(le_ldf32(vn + 12));
+            uint32_t u2, u3;
+            memcpy(&u2, &r2, 4);
+            memcpy(&u3, &r3, 4);
+            if (__builtin_expect(!ps_nan4_check_swar(u0, u1, u2, u3), 1)) {
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0,  u0); le_st32(vd + 4,  u1);
+                le_st32(vd + 8,  u2); le_st32(vd + 12, u3);
+                return;
+            }
+        } else {
+            if (__builtin_expect(!ps_nan2_check_swar(u0, u1), 1)) {
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0, u0); le_st32(vd + 4, u1);
+                ((_hot_u32u *)vd)[2] = 0u;
+                ((_hot_u32u *)vd)[3] = 0u;
+                return;
+            }
+        }
+    }
+    TAIL_CALL(v_fop_s(c, FOP_SQRT, Q, d, n, n));
+}
 
 void hot0_v_fadd4(Cpu *c, int d, int n, int m) {
 #ifdef __WIIU__
@@ -6478,10 +8509,7 @@ void hot0_v_fadd4(Cpu *c, int d, int n, int m) {
             : [p]"b"(buf)
         );
         uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+        if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0,  r0);
             le_st32(vd + 4,  r1);
@@ -6514,10 +8542,7 @@ void hot0_v_fsub4(Cpu *c, int d, int n, int m) {
             : [p]"b"(buf)
         );
         uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+        if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0,  r0);
             le_st32(vd + 4,  r1);
@@ -6550,10 +8575,7 @@ void hot0_v_fmul4(Cpu *c, int d, int n, int m) {
             : [p]"b"(buf)
         );
         uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+        if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0,  r0);
             le_st32(vd + 4,  r1);
@@ -6582,13 +8604,12 @@ void hot0_v_fadd2(Cpu *c, int d, int n, int m) {
             : [p]"b"(buf)
         );
         uint32_t r0 = buf[8], r1 = buf[9];
-        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+        if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0, r0);
             le_st32(vd + 4, r1);
-            ((acnh_u32u *)vd)[2] = 0u;
-            ((acnh_u32u *)vd)[3] = 0u;
+            ((_hot_u32u *)vd)[2] = 0u;
+            ((_hot_u32u *)vd)[3] = 0u;
             return;
         }
     }
@@ -6612,13 +8633,12 @@ void hot0_v_fsub2(Cpu *c, int d, int n, int m) {
             : [p]"b"(buf)
         );
         uint32_t r0 = buf[8], r1 = buf[9];
-        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+        if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0, r0);
             le_st32(vd + 4, r1);
-            ((acnh_u32u *)vd)[2] = 0u;
-            ((acnh_u32u *)vd)[3] = 0u;
+            ((_hot_u32u *)vd)[2] = 0u;
+            ((_hot_u32u *)vd)[3] = 0u;
             return;
         }
     }
@@ -6642,13 +8662,12 @@ void hot0_v_fmul2(Cpu *c, int d, int n, int m) {
             : [p]"b"(buf)
         );
         uint32_t r0 = buf[8], r1 = buf[9];
-        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+        if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0, r0);
             le_st32(vd + 4, r1);
-            ((acnh_u32u *)vd)[2] = 0u;
-            ((acnh_u32u *)vd)[3] = 0u;
+            ((_hot_u32u *)vd)[2] = 0u;
+            ((_hot_u32u *)vd)[3] = 0u;
             return;
         }
     }
@@ -6656,7 +8675,7 @@ void hot0_v_fmul2(Cpu *c, int d, int n, int m) {
     TAIL_CALL(v_fop_s(c, FOP_MUL, 0, d, n, m));
 }
 
-void hot0_v_fmin4(Cpu *c, int d, int n, int m) {
+static inline void hot0_v_fminmax4_impl(Cpu *c, int is_max, int d, int n, int m) {
     if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
         const uint8_t *vn = c->v[n].b;
         const uint8_t *vm = c->v[m].b;
@@ -6664,46 +8683,30 @@ void hot0_v_fmin4(Cpu *c, int d, int n, int m) {
         uint32_t a1 = le_ld32(vn + 4),  b1 = le_ld32(vm + 4);
         uint32_t a2 = le_ld32(vn + 8),  b2 = le_ld32(vm + 8);
         uint32_t a3 = le_ld32(vn + 12), b3 = le_ld32(vm + 12);
-        if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (b0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (a1 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (a2 & 0x7FFFFFFFu) <= 0x7F800000u && (b2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (a3 & 0x7FFFFFFFu) <= 0x7F800000u && (b3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
-            uint32_t r0 = hot0_f32_ord_key(a0) <= hot0_f32_ord_key(b0) ? a0 : b0;
-            uint32_t r1 = hot0_f32_ord_key(a1) <= hot0_f32_ord_key(b1) ? a1 : b1;
-            uint32_t r2 = hot0_f32_ord_key(a2) <= hot0_f32_ord_key(b2) ? a2 : b2;
-            uint32_t r3 = hot0_f32_ord_key(a3) <= hot0_f32_ord_key(b3) ? a3 : b3;
+        if (__builtin_expect(!(ps_nan4_check_swar(a0, a1, a2, a3) | ps_nan4_check_swar(b0, b1, b2, b3)), 1)) {
+            uint32_t r0 = is_max ? (hot0_f32_ord_key(a0) >= hot0_f32_ord_key(b0) ? a0 : b0)
+                                 : (hot0_f32_ord_key(a0) <= hot0_f32_ord_key(b0) ? a0 : b0);
+            uint32_t r1 = is_max ? (hot0_f32_ord_key(a1) >= hot0_f32_ord_key(b1) ? a1 : b1)
+                                 : (hot0_f32_ord_key(a1) <= hot0_f32_ord_key(b1) ? a1 : b1);
+            uint32_t r2 = is_max ? (hot0_f32_ord_key(a2) >= hot0_f32_ord_key(b2) ? a2 : b2)
+                                 : (hot0_f32_ord_key(a2) <= hot0_f32_ord_key(b2) ? a2 : b2);
+            uint32_t r3 = is_max ? (hot0_f32_ord_key(a3) >= hot0_f32_ord_key(b3) ? a3 : b3)
+                                 : (hot0_f32_ord_key(a3) <= hot0_f32_ord_key(b3) ? a3 : b3);
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
             le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
             return;
         }
     }
-    TAIL_CALL(v_fop_s(c, FOP_MIN, 1, d, n, m));
+    TAIL_CALL(v_fop_s(c, is_max ? FOP_MAX : FOP_MIN, 1, d, n, m));
+}
+
+void hot0_v_fmin4(Cpu *c, int d, int n, int m) {
+    hot0_v_fminmax4_impl(c, 0, d, n, m);
 }
 
 void hot0_v_fmax4(Cpu *c, int d, int n, int m) {
-    if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
-        const uint8_t *vn = c->v[n].b;
-        const uint8_t *vm = c->v[m].b;
-        uint32_t a0 = le_ld32(vn + 0),  b0 = le_ld32(vm + 0);
-        uint32_t a1 = le_ld32(vn + 4),  b1 = le_ld32(vm + 4);
-        uint32_t a2 = le_ld32(vn + 8),  b2 = le_ld32(vm + 8);
-        uint32_t a3 = le_ld32(vn + 12), b3 = le_ld32(vm + 12);
-        if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (b0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (a1 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (a2 & 0x7FFFFFFFu) <= 0x7F800000u && (b2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (a3 & 0x7FFFFFFFu) <= 0x7F800000u && (b3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
-            uint32_t r0 = hot0_f32_ord_key(a0) >= hot0_f32_ord_key(b0) ? a0 : b0;
-            uint32_t r1 = hot0_f32_ord_key(a1) >= hot0_f32_ord_key(b1) ? a1 : b1;
-            uint32_t r2 = hot0_f32_ord_key(a2) >= hot0_f32_ord_key(b2) ? a2 : b2;
-            uint32_t r3 = hot0_f32_ord_key(a3) >= hot0_f32_ord_key(b3) ? a3 : b3;
-            uint8_t *vd = c->v[d].b;
-            le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
-            le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
-            return;
-        }
-    }
-    TAIL_CALL(v_fop_s(c, FOP_MAX, 1, d, n, m));
+    hot0_v_fminmax4_impl(c, 1, d, n, m);
 }
 
 void hot0_v_frecps(Cpu *c, int Q, int d, int n, int m) {
@@ -6730,10 +8733,7 @@ void hot0_v_frecps(Cpu *c, int Q, int d, int n, int m) {
                 : [p]"b"(buf)
             );
             uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-            if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
                 uint8_t *vd = c->v[d].b;
                 le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
                 le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
@@ -6753,12 +8753,11 @@ void hot0_v_frecps(Cpu *c, int Q, int d, int n, int m) {
                 : [p]"b"(buf)
             );
             uint32_t r0 = buf[8], r1 = buf[9];
-            if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
                 uint8_t *vd = c->v[d].b;
                 le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                ((acnh_u32u *)vd)[2] = 0u;
-                ((acnh_u32u *)vd)[3] = 0u;
+                ((_hot_u32u *)vd)[2] = 0u;
+                ((_hot_u32u *)vd)[3] = 0u;
                 return;
             }
         }
@@ -6797,10 +8796,7 @@ void hot0_v_frsqrts(Cpu *c, int Q, int d, int n, int m) {
                 : [p]"b"(buf)
             );
             uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-            if (__builtin_expect((r0 & 0x7FFFFFFFu) < 0x7F800000u &&
-                                 (r1 & 0x7FFFFFFFu) < 0x7F800000u &&
-                                 (r2 & 0x7FFFFFFFu) < 0x7F800000u &&
-                                 (r3 & 0x7FFFFFFFu) < 0x7F800000u, 1)) {
+            if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
                 uint8_t *vd = c->v[d].b;
                 le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
                 le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
@@ -6822,12 +8818,11 @@ void hot0_v_frsqrts(Cpu *c, int Q, int d, int n, int m) {
                 : [p]"b"(buf)
             );
             uint32_t r0 = buf[8], r1 = buf[9];
-            if (__builtin_expect((r0 & 0x7FFFFFFFu) < 0x7F800000u &&
-                                 (r1 & 0x7FFFFFFFu) < 0x7F800000u, 1)) {
+            if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
                 uint8_t *vd = c->v[d].b;
                 le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                ((acnh_u32u *)vd)[2] = 0u;
-                ((acnh_u32u *)vd)[3] = 0u;
+                ((_hot_u32u *)vd)[2] = 0u;
+                ((_hot_u32u *)vd)[3] = 0u;
                 return;
             }
         }
@@ -6855,10 +8850,7 @@ void hot0_v_fidx_mul4(Cpu *c, int d, int n, int m, int idx) {
             : [p]"b"(buf)
         );
         uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+        if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0,  r0);
             le_st32(vd + 4,  r1);
@@ -6895,10 +8887,7 @@ void hot0_v_fidx_mla4(Cpu *c, int d, int n, int m, int idx) {
             : [p]"b"(buf)
         );
         uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-        if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                             (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+        if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
             uint8_t *vd = c->v[d].b;
             le_st32(vd + 0,  r0);
             le_st32(vd + 4,  r1);
@@ -6914,138 +8903,56 @@ void hot0_v_fidx_mla4(Cpu *c, int d, int n, int m, int idx) {
 void hot0_v_fop_s(Cpu *c, int op, int Q, int d, int n, int m) {
 #ifdef __WIIU__
     if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
+        if (op == FOP_ADD) {
+            if (Q) { TAIL_CALL(hot0_v_fadd4(c, d, n, m)); }
+            TAIL_CALL(hot0_v_fadd2(c, d, n, m));
+        }
+        if (op == FOP_SUB) {
+            if (Q) { TAIL_CALL(hot0_v_fsub4(c, d, n, m)); }
+            TAIL_CALL(hot0_v_fsub2(c, d, n, m));
+        }
+        if (op == FOP_MUL) {
+            if (Q) { TAIL_CALL(hot0_v_fmul4(c, d, n, m)); }
+            TAIL_CALL(hot0_v_fmul2(c, d, n, m));
+        }
+        if (op == FOP_SQRT) {
+            TAIL_CALL(hot0_v_fsqrt_s(c, Q, d, n));
+        }
+        if (op == FOP_RECPS) {
+            TAIL_CALL(hot0_v_frecps(c, Q, d, n, m));
+        }
+        if (op == FOP_RSQRTS) {
+            TAIL_CALL(hot0_v_frsqrts(c, Q, d, n, m));
+        }
         const uint8_t *vn = c->v[n].b;
         const uint8_t *vm = c->v[m].b;
-        if (op == FOP_ADD || op == FOP_SUB || op == FOP_MUL) {
-            uint32_t buf[12] __attribute__((aligned(16)));
+        if (op == FOP_MAX || op == FOP_MIN || op == FOP_MAXNM || op == FOP_MINNM) {
+            int is_max = (op == FOP_MAX || op == FOP_MAXNM);
             if (Q) {
-                hot0_ppc_stage4_le(buf + 0, vn, 0u);
-                hot0_ppc_stage4_le(buf + 4, vm, 0u);
-                double fa0, fa1, fb0, fb1;
-                if (op == FOP_ADD) {
-                    __asm__ (
-                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
-                        "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
-                        "ps_add %[fa0], %[fa0], %[fb0]\n\t"
-                        "ps_add %[fa1], %[fa1], %[fb1]\n\t"
-                        "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
-                        "psq_st %[fa1], 40(%[p]), 0, 0"
-                        : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
-                        : [p]"b"(buf)
-                    );
-                } else if (op == FOP_SUB) {
-                    __asm__ (
-                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
-                        "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
-                        "ps_sub %[fa0], %[fa0], %[fb0]\n\t"
-                        "ps_sub %[fa1], %[fa1], %[fb1]\n\t"
-                        "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
-                        "psq_st %[fa1], 40(%[p]), 0, 0"
-                        : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
-                        : [p]"b"(buf)
-                    );
-                } else {
-                    __asm__ (
-                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
-                        "psq_l  %[fa1],  8(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb1], 24(%[p]), 0, 0\n\t"
-                        "ps_mul %[fa0], %[fa0], %[fb0]\n\t"
-                        "ps_mul %[fa1], %[fa1], %[fb1]\n\t"
-                        "psq_st %[fa0], 32(%[p]), 0, 0\n\t"
-                        "psq_st %[fa1], 40(%[p]), 0, 0"
-                        : [fa0]"=&f"(fa0), [fa1]"=&f"(fa1), [fb0]"=&f"(fb0), [fb1]"=&f"(fb1), "+m"(buf)
-                        : [p]"b"(buf)
-                    );
-                }
-                uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                uint32_t a0 = le_ld32(vn + 0),  b0 = le_ld32(vm + 0);
+                uint32_t a1 = le_ld32(vn + 4),  b1 = le_ld32(vm + 4);
+                uint32_t a2 = le_ld32(vn + 8),  b2 = le_ld32(vm + 8);
+                uint32_t a3 = le_ld32(vn + 12), b3 = le_ld32(vm + 12);
+                if (__builtin_expect(!(ps_nan4_check_swar(a0, a1, a2, a3) | ps_nan4_check_swar(b0, b1, b2, b3)), 1)) {
+                    uint32_t r0 = is_max ? (hot0_f32_ord_key(a0) >= hot0_f32_ord_key(b0) ? a0 : b0) : (hot0_f32_ord_key(a0) <= hot0_f32_ord_key(b0) ? a0 : b0);
+                    uint32_t r1 = is_max ? (hot0_f32_ord_key(a1) >= hot0_f32_ord_key(b1) ? a1 : b1) : (hot0_f32_ord_key(a1) <= hot0_f32_ord_key(b1) ? a1 : b1);
+                    uint32_t r2 = is_max ? (hot0_f32_ord_key(a2) >= hot0_f32_ord_key(b2) ? a2 : b2) : (hot0_f32_ord_key(a2) <= hot0_f32_ord_key(b2) ? a2 : b2);
+                    uint32_t r3 = is_max ? (hot0_f32_ord_key(a3) >= hot0_f32_ord_key(b3) ? a3 : b3) : (hot0_f32_ord_key(a3) <= hot0_f32_ord_key(b3) ? a3 : b3);
                     uint8_t *vd = c->v[d].b;
-                    le_st32(vd + 0,  r0);
-                    le_st32(vd + 4,  r1);
-                    le_st32(vd + 8,  r2);
-                    le_st32(vd + 12, r3);
+                    le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
+                    le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
                     return;
                 }
             } else {
-                hot0_ppc_stage2_le(buf + 0, vn, 0u);
-                hot0_ppc_stage2_le(buf + 4, vm, 0u);
-                double fa0, fb0;
-                if (op == FOP_ADD) {
-                    __asm__ (
-                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
-                        "ps_add %[fa0], %[fa0], %[fb0]\n\t"
-                        "psq_st %[fa0], 32(%[p]), 0, 0"
-                        : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
-                        : [p]"b"(buf)
-                    );
-                } else if (op == FOP_SUB) {
-                    __asm__ (
-                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
-                        "ps_sub %[fa0], %[fa0], %[fb0]\n\t"
-                        "psq_st %[fa0], 32(%[p]), 0, 0"
-                        : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
-                        : [p]"b"(buf)
-                    );
-                } else {
-                    __asm__ (
-                        "psq_l  %[fa0],  0(%[p]), 0, 0\n\t"
-                        "psq_l  %[fb0], 16(%[p]), 0, 0\n\t"
-                        "ps_mul %[fa0], %[fa0], %[fb0]\n\t"
-                        "psq_st %[fa0], 32(%[p]), 0, 0"
-                        : [fa0]"=&f"(fa0), [fb0]"=&f"(fb0), "+m"(buf)
-                        : [p]"b"(buf)
-                    );
-                }
-                uint32_t r0 = buf[8], r1 = buf[9];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
-                    uint8_t *vd = c->v[d].b;
-                    le_st32(vd + 0, r0);
-                    le_st32(vd + 4, r1);
-                    ((acnh_u32u *)vd)[2] = 0u;
-                    ((acnh_u32u *)vd)[3] = 0u;
-                    return;
-                }
-            }
-        } else if (op == FOP_MAX || op == FOP_MIN || op == FOP_MAXNM || op == FOP_MINNM) {
-            int is_max = (op == FOP_MAX || op == FOP_MAXNM);
-            uint32_t a0 = le_ld32(vn + 0), b0 = le_ld32(vm + 0);
-            uint32_t a1 = le_ld32(vn + 4), b1 = le_ld32(vm + 4);
-            if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (b0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (a1 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
-                int32_t ka0 = hot0_f32_ord_key(a0), kb0 = hot0_f32_ord_key(b0);
-                int32_t ka1 = hot0_f32_ord_key(a1), kb1 = hot0_f32_ord_key(b1);
-                uint32_t r0 = is_max ? (ka0 >= kb0 ? a0 : b0) : (ka0 <= kb0 ? a0 : b0);
-                uint32_t r1 = is_max ? (ka1 >= kb1 ? a1 : b1) : (ka1 <= kb1 ? a1 : b1);
-                if (Q) {
-                    uint32_t a2 = le_ld32(vn + 8),  b2 = le_ld32(vm + 8);
-                    uint32_t a3 = le_ld32(vn + 12), b3 = le_ld32(vm + 12);
-                    if (__builtin_expect((a2 & 0x7FFFFFFFu) <= 0x7F800000u && (b2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                         (a3 & 0x7FFFFFFFu) <= 0x7F800000u && (b3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
-                        int32_t ka2 = hot0_f32_ord_key(a2), kb2 = hot0_f32_ord_key(b2);
-                        int32_t ka3 = hot0_f32_ord_key(a3), kb3 = hot0_f32_ord_key(b3);
-                        uint32_t r2 = is_max ? (ka2 >= kb2 ? a2 : b2) : (ka2 <= kb2 ? a2 : b2);
-                        uint32_t r3 = is_max ? (ka3 >= kb3 ? a3 : b3) : (ka3 <= kb3 ? a3 : b3);
-                        uint8_t *vd = c->v[d].b;
-                        le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
-                        le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
-                        return;
-                    }
-                } else {
+                uint32_t a0 = le_ld32(vn + 0), b0 = le_ld32(vm + 0);
+                uint32_t a1 = le_ld32(vn + 4), b1 = le_ld32(vm + 4);
+                if (__builtin_expect(!(ps_nan2_check_swar(a0, a1) | ps_nan2_check_swar(b0, b1)), 1)) {
+                    uint32_t r0 = is_max ? (hot0_f32_ord_key(a0) >= hot0_f32_ord_key(b0) ? a0 : b0) : (hot0_f32_ord_key(a0) <= hot0_f32_ord_key(b0) ? a0 : b0);
+                    uint32_t r1 = is_max ? (hot0_f32_ord_key(a1) >= hot0_f32_ord_key(b1) ? a1 : b1) : (hot0_f32_ord_key(a1) <= hot0_f32_ord_key(b1) ? a1 : b1);
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                    ((acnh_u32u *)vd)[2] = 0u;
-                    ((acnh_u32u *)vd)[3] = 0u;
+                    ((_hot_u32u *)vd)[2] = 0u;
+                    ((_hot_u32u *)vd)[3] = 0u;
                     return;
                 }
             }
@@ -7078,10 +8985,7 @@ void hot0_v_fop_s(Cpu *c, int op, int Q, int d, int n, int m) {
                     : [p]"b"(buf)
                 );
                 uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
                     le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
@@ -7104,19 +9008,14 @@ void hot0_v_fop_s(Cpu *c, int op, int Q, int d, int n, int m) {
                     : [p]"b"(buf)
                 );
                 uint32_t r0 = buf[8], r1 = buf[9];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                    ((acnh_u32u *)vd)[2] = 0u;
-                    ((acnh_u32u *)vd)[3] = 0u;
+                    ((_hot_u32u *)vd)[2] = 0u;
+                    ((_hot_u32u *)vd)[3] = 0u;
                     return;
                 }
             }
-        } else if (op == FOP_RECPS) {
-            TAIL_CALL(hot0_v_frecps(c, Q, d, n, m));
-        } else if (op == FOP_RSQRTS) {
-            TAIL_CALL(hot0_v_frsqrts(c, Q, d, n, m));
         }
     }
 #endif
@@ -7151,10 +9050,7 @@ void hot0_v_fma_s(Cpu *c, int sub, int Q, int d, int n, int m) {
                 : [p]"b"(buf)
             );
             uint32_t r0 = buf[12], r1 = buf[13], r2 = buf[14], r3 = buf[15];
-            if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
                 uint8_t *vd = c->v[d].b;
                 le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
                 le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
@@ -7175,12 +9071,11 @@ void hot0_v_fma_s(Cpu *c, int sub, int Q, int d, int n, int m) {
                 : [p]"b"(buf)
             );
             uint32_t r0 = buf[12], r1 = buf[13];
-            if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                 (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+            if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
                 uint8_t *vd = c->v[d].b;
                 le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                ((acnh_u32u *)vd)[2] = 0u;
-                ((acnh_u32u *)vd)[3] = 0u;
+                ((_hot_u32u *)vd)[2] = 0u;
+                ((_hot_u32u *)vd)[3] = 0u;
                 return;
             }
         }
@@ -7211,10 +9106,7 @@ void hot0_v_fidx_s(Cpu *c, int opc, int u, int Q, int d, int n, int m, int idx) 
                     : [p]"b"(buf)
                 );
                 uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
                     le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
@@ -7232,12 +9124,11 @@ void hot0_v_fidx_s(Cpu *c, int opc, int u, int Q, int d, int n, int m, int idx) 
                     : [p]"b"(buf)
                 );
                 uint32_t r0 = buf[8], r1 = buf[9];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                    ((acnh_u32u *)vd)[2] = 0u;
-                    ((acnh_u32u *)vd)[3] = 0u;
+                    ((_hot_u32u *)vd)[2] = 0u;
+                    ((_hot_u32u *)vd)[3] = 0u;
                     return;
                 }
             }
@@ -7264,10 +9155,7 @@ void hot0_v_fidx_s(Cpu *c, int opc, int u, int Q, int d, int n, int m, int idx) 
                     : [p]"b"(buf)
                 );
                 uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
                     le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
@@ -7287,12 +9175,11 @@ void hot0_v_fidx_s(Cpu *c, int opc, int u, int Q, int d, int n, int m, int idx) 
                     : [p]"b"(buf)
                 );
                 uint32_t r0 = buf[8], r1 = buf[9];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                    ((acnh_u32u *)vd)[2] = 0u;
-                    ((acnh_u32u *)vd)[3] = 0u;
+                    ((_hot_u32u *)vd)[2] = 0u;
+                    ((_hot_u32u *)vd)[3] = 0u;
                     return;
                 }
             }
@@ -7324,12 +9211,11 @@ void hot0_v_fpair_s(Cpu *c, int op, int Q, int d, int n, int m) {
                     : [p]"b"(buf)
                 );
                 uint32_t r0 = buf[4], r1 = buf[5];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan2_check_swar(r0, r1), 1)) {
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                    ((acnh_u32u *)vd)[2] = 0u;
-                    ((acnh_u32u *)vd)[3] = 0u;
+                    ((_hot_u32u *)vd)[2] = 0u;
+                    ((_hot_u32u *)vd)[3] = 0u;
                     return;
                 }
             } else {
@@ -7354,10 +9240,7 @@ void hot0_v_fpair_s(Cpu *c, int op, int Q, int d, int n, int m) {
                     : [p]"b"(buf)
                 );
                 uint32_t r0 = buf[8], r1 = buf[9], r2 = buf[10], r3 = buf[11];
-                if (__builtin_expect((r0 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r2 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (r3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan4_check_swar(r0, r1, r2, r3), 1)) {
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0,  r0); le_st32(vd + 4,  r1);
                     le_st32(vd + 8,  r2); le_st32(vd + 12, r3);
@@ -7370,25 +9253,21 @@ void hot0_v_fpair_s(Cpu *c, int op, int Q, int d, int n, int m) {
             if (!Q) {
                 uint32_t a0 = le_ld32(vn + 0), a1 = le_ld32(vn + 4);
                 uint32_t b0 = le_ld32(vm + 0), b1 = le_ld32(vm + 4);
-                if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (a1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (b0 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!ps_nan4_check_swar(a0, a1, b0, b1), 1)) {
                     uint32_t r0 = is_max ? (hot0_f32_ord_key(a0) >= hot0_f32_ord_key(a1) ? a0 : a1)
                                          : (hot0_f32_ord_key(a0) <= hot0_f32_ord_key(a1) ? a0 : a1);
                     uint32_t r1 = is_max ? (hot0_f32_ord_key(b0) >= hot0_f32_ord_key(b1) ? b0 : b1)
                                          : (hot0_f32_ord_key(b0) <= hot0_f32_ord_key(b1) ? b0 : b1);
                     uint8_t *vd = c->v[d].b;
                     le_st32(vd + 0, r0); le_st32(vd + 4, r1);
-                    ((acnh_u32u *)vd)[2] = 0u;
-                    ((acnh_u32u *)vd)[3] = 0u;
+                    ((_hot_u32u *)vd)[2] = 0u;
+                    ((_hot_u32u *)vd)[3] = 0u;
                     return;
                 }
             } else {
                 uint32_t a0 = le_ld32(vn + 0), a1 = le_ld32(vn + 4), a2 = le_ld32(vn + 8), a3 = le_ld32(vn + 12);
                 uint32_t b0 = le_ld32(vm + 0), b1 = le_ld32(vm + 4), b2 = le_ld32(vm + 8), b3 = le_ld32(vm + 12);
-                if (__builtin_expect((a0 & 0x7FFFFFFFu) <= 0x7F800000u && (a1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (a2 & 0x7FFFFFFFu) <= 0x7F800000u && (a3 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (b0 & 0x7FFFFFFFu) <= 0x7F800000u && (b1 & 0x7FFFFFFFu) <= 0x7F800000u &&
-                                     (b2 & 0x7FFFFFFFu) <= 0x7F800000u && (b3 & 0x7FFFFFFFu) <= 0x7F800000u, 1)) {
+                if (__builtin_expect(!(ps_nan4_check_swar(a0, a1, a2, a3) | ps_nan4_check_swar(b0, b1, b2, b3)), 1)) {
                     uint32_t r0 = is_max ? (hot0_f32_ord_key(a0) >= hot0_f32_ord_key(a1) ? a0 : a1)
                                          : (hot0_f32_ord_key(a0) <= hot0_f32_ord_key(a1) ? a0 : a1);
                     uint32_t r1 = is_max ? (hot0_f32_ord_key(a2) >= hot0_f32_ord_key(a3) ? a2 : a3)
@@ -7408,120 +9287,133 @@ void hot0_v_fpair_s(Cpu *c, int op, int Q, int d, int n, int m) {
     TAIL_CALL(v_fpair_s(c, op, Q, d, n, m));
 }
 
+static inline uint32_t hot0_fcmp_lane(int cop, int swap, uint32_t ua, uint32_t ub) {
+    if (swap) { uint32_t t = ua; ua = ub; ub = t; }
+    uint32_t ma = ua & 0x7FFFFFFFu;
+    uint32_t mb = ub & 0x7FFFFFFFu;
+    if (__builtin_expect(ma > 0x7F800000u || mb > 0x7F800000u, 0)) return 0u;
+    if (cop >= 3) { ua = ma; ub = mb; }
+    if (ma == 0u) ua = 0u;
+    if (mb == 0u) ub = 0u;
+    int32_t ka = hot0_f32_ord_key(ua);
+    int32_t kb = hot0_f32_ord_key(ub);
+    int ok = (cop == 0) ? (ka == kb) : (cop == 1 || cop == 3) ? (ka >= kb) : (ka > kb);
+    return ok ? 0xFFFFFFFFu : 0u;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("Os")))
+#endif
 void hot0_v_fcmp_s(Cpu *c, int cop, int swap, int Q, int d, int n, int m) {
-    if (__builtin_expect((c->fpcr & FPCR_FZ) == 0ull, 1)) {
+    if (__builtin_expect((c->fpcr & FPCR_FZ_FAST_GUARD) == 0ull, 1)) {
         const uint8_t *vn = c->v[n].b;
         const uint8_t *vm = (m < 0) ? NULL : c->v[m].b;
-        uint32_t res[4] = {0u, 0u, 0u, 0u};
-        int ne = Q ? 4 : 2;
-        for (int i = 0; i < ne; i++) {
-            uint32_t ua = le_ld32(vn + (i << 2));
-            uint32_t ub = (m < 0) ? 0u : le_ld32(vm + (i << 2));
-            if (swap) { uint32_t t = ua; ua = ub; ub = t; }
-            uint32_t ma = ua & 0x7FFFFFFFu;
-            uint32_t mb = ub & 0x7FFFFFFFu;
-            if (__builtin_expect(ma <= 0x7F800000u && mb <= 0x7F800000u, 1)) {
-                if (cop >= 3) { ua = ma; ub = mb; }
-                if (ma == 0u) ua = 0u;
-                if (mb == 0u) ub = 0u;
-                int32_t ka = hot0_f32_ord_key(ua);
-                int32_t kb = hot0_f32_ord_key(ub);
-                int ok = (cop == 0) ? (ka == kb) : (cop == 1 || cop == 3) ? (ka >= kb) : (ka > kb);
-                res[i] = ok ? 0xFFFFFFFFu : 0u;
-            }
+        uint32_t r0 = hot0_fcmp_lane(cop, swap, le_ld32(vn + 0), vm ? le_ld32(vm + 0) : 0u);
+        uint32_t r1 = hot0_fcmp_lane(cop, swap, le_ld32(vn + 4), vm ? le_ld32(vm + 4) : 0u);
+        uint32_t r2 = 0u, r3 = 0u;
+        if (Q) {
+            r2 = hot0_fcmp_lane(cop, swap, le_ld32(vn + 8),  vm ? le_ld32(vm + 8)  : 0u);
+            r3 = hot0_fcmp_lane(cop, swap, le_ld32(vn + 12), vm ? le_ld32(vm + 12) : 0u);
         }
-        acnh_u32u *dst = (acnh_u32u *)c->v[d].b;
-        dst[0] = res[0]; dst[1] = res[1]; dst[2] = res[2]; dst[3] = res[3];
+        _hot_u32u *dst = (_hot_u32u *)c->v[d].b;
+        dst[0] = r0; dst[1] = r1; dst[2] = r2; dst[3] = r3;
         return;
     }
     TAIL_CALL(v_fcmp_s(c, cop, swap, Q, d, n, m));
 }
 
-static const uint8_t hot0_recip_tab[256] = {
-    255, 253, 251, 249, 247, 245, 243, 241, 240, 238, 236, 234, 232, 230, 229, 227,
-    225, 223, 221, 220, 218, 216, 215, 213, 211, 210, 208, 206, 205, 203, 201, 200,
-    198, 197, 195, 194, 192, 191, 189, 188, 186, 185, 183, 182, 180, 179, 177, 176,
-    174, 173, 172, 170, 169, 167, 166, 165, 163, 162, 161, 159, 158, 157, 156, 154,
-    153, 152, 150, 149, 148, 147, 145, 144, 143, 142, 141, 139, 138, 137, 136, 135,
-    134, 132, 131, 130, 129, 128, 127, 126, 124, 123, 122, 121, 120, 119, 118, 117,
-    116, 115, 114, 113, 112, 111, 110, 109, 108, 107, 106, 105, 104, 103, 102, 101,
-    100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 88, 87, 86,
-    85, 84, 83, 82, 81, 81, 80, 79, 78, 77, 76, 75, 75, 74, 73, 72,
-    71, 70, 70, 69, 68, 67, 66, 66, 65, 64, 63, 63, 62, 61, 60, 59,
-    59, 58, 57, 56, 56, 55, 54, 53, 53, 52, 51, 51, 50, 49, 48, 48,
-    47, 46, 46, 45, 44, 44, 43, 42, 42, 41, 40, 40, 39, 38, 38, 37,
-    36, 36, 35, 34, 34, 33, 32, 32, 31, 30, 30, 29, 29, 28, 27, 27,
-    26, 26, 25, 24, 24, 23, 23, 22, 21, 21, 20, 20, 19, 18, 18, 17,
-    17, 16, 16, 15, 15, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9,
-    8, 7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0,
-};
-
-static const uint8_t hot0_rsqrt_tab[384] = {
-    255, 253, 251, 249, 247, 245, 243, 242, 240, 238, 236, 234, 233, 231, 229, 228,
-    226, 224, 223, 221, 219, 218, 216, 215, 213, 212, 210, 209, 207, 206, 204, 203,
-    201, 200, 198, 197, 196, 194, 193, 192, 190, 189, 188, 186, 185, 184, 183, 181,
-    180, 179, 178, 176, 175, 174, 173, 172, 170, 169, 168, 167, 166, 165, 164, 163,
-    162, 160, 159, 158, 157, 156, 155, 154, 153, 152, 151, 150, 149, 148, 147, 146,
-    145, 144, 143, 142, 141, 140, 140, 139, 138, 137, 136, 135, 134, 133, 132, 131,
-    131, 130, 129, 128, 127, 126, 126, 125, 124, 123, 122, 121, 121, 120, 119, 118,
-    118, 117, 116, 115, 114, 114, 113, 112, 111, 111, 110, 109, 109, 108, 107, 106,
-    105, 105, 104, 104, 103, 103, 101, 101, 100, 100, 99, 99, 97, 97, 96, 96,
-    95, 95, 93, 93, 92, 92, 91, 91, 90, 90, 88, 88, 87, 87, 86, 86,
-    85, 85, 84, 84, 82, 82, 81, 81, 80, 80, 79, 79, 78, 78, 77, 77,
-    76, 76, 75, 75, 74, 74, 72, 72, 71, 71, 70, 70, 69, 69, 68, 68,
-    67, 67, 66, 66, 65, 65, 64, 64, 63, 63, 62, 62, 61, 61, 60, 60,
-    60, 60, 59, 59, 58, 58, 57, 57, 56, 56, 55, 55, 54, 54, 53, 53,
-    52, 52, 51, 51, 51, 51, 50, 50, 49, 49, 48, 48, 47, 47, 46, 46,
-    46, 46, 45, 45, 44, 44, 43, 43, 42, 42, 42, 42, 41, 41, 40, 40,
-    39, 39, 38, 38, 38, 38, 37, 37, 36, 36, 35, 35, 35, 35, 34, 34,
-    33, 33, 33, 33, 32, 32, 31, 31, 30, 30, 30, 30, 29, 29, 28, 28,
-    28, 28, 27, 27, 26, 26, 26, 26, 25, 25, 24, 24, 24, 24, 23, 23,
-    22, 22, 22, 22, 21, 21, 20, 20, 20, 20, 19, 19, 19, 19, 18, 18,
-    17, 17, 17, 17, 16, 16, 16, 16, 15, 15, 14, 14, 14, 14, 13, 13,
-    13, 13, 12, 12, 11, 11, 11, 11, 10, 10, 10, 10, 9, 9, 9, 9,
-    8, 8, 8, 8, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4,
-    4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0,
-};
-
 void hot0_v_faux_s(Cpu *c, int op, int Q, int d, int n) {
+#ifdef __WIIU__
     if (__builtin_expect((c->fpcr & FPCR_SLOW) == 0ull, 1)) {
         const uint8_t *vn = c->v[n].b;
-        uint32_t res[4];
-        int ne = Q ? 4 : 2;
+        uint32_t buf[8] __attribute__((aligned(16)));
         if (op == VFAUX_RECPE) {
-            for (int i = 0; i < ne; i++) {
-                uint32_t x = le_ld32(vn + (i << 2));
-                uint32_t mag = x & 0x7FFFFFFFu;
-                uint32_t e = mag >> 23;
-                if (__builtin_expect(e < 1u || e > 252u, 0))
-                    TAIL_CALL(v_faux_s(c, op, Q, d, n));
-                uint32_t est = (uint32_t)hot0_recip_tab[(mag >> 15) & 0xFFu];
-                res[i] = (x & 0x80000000u) | ((253u - e) << 23) | (est << 15);
+            uint32_t u0 = le_ld32(vn + 0), u1 = le_ld32(vn + 4);
+            if (Q) {
+                uint32_t u2 = le_ld32(vn + 8), u3 = le_ld32(vn + 12);
+                if (__builtin_expect(((u0 & 0x7FFFFFFFu) - 0x00800000u) < 0x7E000000u &&
+                                     ((u1 & 0x7FFFFFFFu) - 0x00800000u) < 0x7E000000u &&
+                                     ((u2 & 0x7FFFFFFFu) - 0x00800000u) < 0x7E000000u &&
+                                     ((u3 & 0x7FFFFFFFu) - 0x00800000u) < 0x7E000000u, 1)) {
+                    buf[0] = u0; buf[1] = u1; buf[2] = u2; buf[3] = u3;
+                    double f0, f1;
+                    __asm__ (
+                        "psq_l  %[f0],  0(%[p]), 0, 0\n\t"
+                        "psq_l  %[f1],  8(%[p]), 0, 0\n\t"
+                        "ps_res %[f0], %[f0]\n\t"
+                        "ps_res %[f1], %[f1]\n\t"
+                        "psq_st %[f0], 16(%[p]), 0, 0\n\t"
+                        "psq_st %[f1], 24(%[p]), 0, 0"
+                        : [f0]"=&f"(f0), [f1]"=&f"(f1), "+m"(buf)
+                        : [p]"b"(buf)
+                    );
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0,  buf[4]); le_st32(vd + 4,  buf[5]);
+                    le_st32(vd + 8,  buf[6]); le_st32(vd + 12, buf[7]);
+                    return;
+                }
+            } else if (__builtin_expect(((u0 & 0x7FFFFFFFu) - 0x00800000u) < 0x7E000000u &&
+                                        ((u1 & 0x7FFFFFFFu) - 0x00800000u) < 0x7E000000u, 1)) {
+                buf[0] = u0; buf[1] = u1;
+                double f0;
+                __asm__ (
+                    "psq_l  %[f0],  0(%[p]), 0, 0\n\t"
+                    "ps_res %[f0], %[f0]\n\t"
+                    "psq_st %[f0], 16(%[p]), 0, 0"
+                    : [f0]"=&f"(f0), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0, buf[4]); le_st32(vd + 4, buf[5]);
+                ((_hot_u32u *)vd)[2] = 0u;
+                ((_hot_u32u *)vd)[3] = 0u;
+                return;
             }
         } else if (op == VFAUX_RSQRTE) {
-            for (int i = 0; i < ne; i++) {
-                uint32_t x = le_ld32(vn + (i << 2));
-                if (__builtin_expect(x < 0x00800000u || x >= 0x7F800000u, 0))
-                    TAIL_CALL(v_faux_s(c, op, Q, d, n));
-                uint32_t e = x >> 23;
-                uint32_t frac = x & 0x7FFFFFu;
-                uint32_t idx = (e & 1u) ? (frac >> 16) : (128u + (frac >> 15));
-                uint32_t est = (uint32_t)hot0_rsqrt_tab[idx];
-                res[i] = (((380u - e) >> 1) << 23) | (est << 15);
+            uint32_t u0 = le_ld32(vn + 0), u1 = le_ld32(vn + 4);
+            if (Q) {
+                uint32_t u2 = le_ld32(vn + 8), u3 = le_ld32(vn + 12);
+                if (__builtin_expect((u0 - 0x00800000u) < 0x7F000000u &&
+                                     (u1 - 0x00800000u) < 0x7F000000u &&
+                                     (u2 - 0x00800000u) < 0x7F000000u &&
+                                     (u3 - 0x00800000u) < 0x7F000000u, 1)) {
+                    buf[0] = u0; buf[1] = u1; buf[2] = u2; buf[3] = u3;
+                    double f0, f1;
+                    __asm__ (
+                        "psq_l     %[f0],  0(%[p]), 0, 0\n\t"
+                        "psq_l     %[f1],  8(%[p]), 0, 0\n\t"
+                        "ps_rsqrte %[f0], %[f0]\n\t"
+                        "ps_rsqrte %[f1], %[f1]\n\t"
+                        "psq_st    %[f0], 16(%[p]), 0, 0\n\t"
+                        "psq_st    %[f1], 24(%[p]), 0, 0"
+                        : [f0]"=&f"(f0), [f1]"=&f"(f1), "+m"(buf)
+                        : [p]"b"(buf)
+                    );
+                    uint8_t *vd = c->v[d].b;
+                    le_st32(vd + 0,  buf[4]); le_st32(vd + 4,  buf[5]);
+                    le_st32(vd + 8,  buf[6]); le_st32(vd + 12, buf[7]);
+                    return;
+                }
+            } else if (__builtin_expect((u0 - 0x00800000u) < 0x7F000000u &&
+                                        (u1 - 0x00800000u) < 0x7F000000u, 1)) {
+                buf[0] = u0; buf[1] = u1;
+                double f0;
+                __asm__ (
+                    "psq_l     %[f0],  0(%[p]), 0, 0\n\t"
+                    "ps_rsqrte %[f0], %[f0]\n\t"
+                    "psq_st    %[f0], 16(%[p]), 0, 0"
+                    : [f0]"=&f"(f0), "+m"(buf)
+                    : [p]"b"(buf)
+                );
+                uint8_t *vd = c->v[d].b;
+                le_st32(vd + 0, buf[4]); le_st32(vd + 4, buf[5]);
+                ((_hot_u32u *)vd)[2] = 0u;
+                ((_hot_u32u *)vd)[3] = 0u;
+                return;
             }
-        } else {
-            TAIL_CALL(v_faux_s(c, op, Q, d, n));
         }
-        uint8_t *vd = c->v[d].b;
-        le_st32(vd + 0, res[0]); le_st32(vd + 4, res[1]);
-        if (Q) {
-            le_st32(vd + 8, res[2]); le_st32(vd + 12, res[3]);
-        } else {
-            ((acnh_u32u *)vd)[2] = 0u;
-            ((acnh_u32u *)vd)[3] = 0u;
-        }
-        return;
     }
+#endif
     TAIL_CALL(v_faux_s(c, op, Q, d, n));
 }
 
@@ -7538,8 +9430,8 @@ void hot0_sv_tbl(Cpu *c, int Q, int len, int tbx, int d, int n, int m) {
             dst[i] = (k < 16u) ? tab[k] : 0u;
         }
         if (!Q) {
-            ((acnh_u32u *)dst)[2] = 0u;
-            ((acnh_u32u *)dst)[3] = 0u;
+            ((_hot_u32u *)dst)[2] = 0u;
+            ((_hot_u32u *)dst)[3] = 0u;
         }
         return;
     }
@@ -7712,11 +9604,13 @@ float hot0_fast_acosf(float x) {
 '''
 
 
-def emit_hot0_helper_files(outdir, part_name, rtcache_targets):
-    """Emit hot_0_rtcache.h, hot_0_rtcache.c (B1 static call cache + B3 local blr/IC), and hot_0_ps.c (B2)."""
+def emit_hot0_helper_files(outdir, part_name, rtcache_targets, rtcache_got_targets=None):
+    """Emit <part>_rtcache.h, <part>_rtcache.c (B1 static call + GOT-PLT cache & B3 local blr/IC), and <part>_ps.c (B2)."""
     sorted_t = sorted(rtcache_targets)
+    sorted_g = sorted(rtcache_got_targets or ())
+    part_sym = re.sub(r'[^A-Za-z0-9_]', '_', part_name)
 
-    # 1. Header: hot_0_rtcache.h
+    # 1. Header: <part>_rtcache.h (part-prefixed symbols avoid any static-link collision across shards)
     hdr = io.StringIO()
     hdr.write('#pragma once\n')
     hdr.write('#include <stdint.h>\n')
@@ -7725,16 +9619,25 @@ def emit_hot0_helper_files(outdir, part_name, rtcache_targets):
     hdr.write('    uint32_t pc;\n')
     hdr.write('    GuestFn  fn;\n')
     hdr.write('} HotIC;\n\n')
-    hdr.write('void hot0_blr(Cpu *c, uint32_t tgt32);\n')
-    hdr.write('void hot0_blr_ic(Cpu *c, uint32_t tgt32, HotIC *ic);\n\n')
+    hdr.write(f'void {part_sym}_blr(Cpu *c, uint32_t tgt32);\n')
+    hdr.write(f'void {part_sym}_blr_ic(Cpu *c, uint32_t tgt32, HotIC *ic);\n')
+    if part_sym != 'hot0':
+        hdr.write(f'#define hot0_blr    {part_sym}_blr\n')
+        hdr.write(f'#define hot0_blr_ic {part_sym}_blr_ic\n')
+    hdr.write('\n')
     for t in sorted_t:
-        hdr.write(f'void _tc_{t:08x}(Cpu *c);\n')
+        hdr.write(f'void _{part_sym}_tc_{t:08x}(Cpu *c);\n')
+        hdr.write(f'#define _tc_{t:08x} _{part_sym}_tc_{t:08x}\n')
+    for g in sorted_g:
+        hdr.write(f'void _{part_sym}_tc_got_{g:08x}(Cpu *c);\n')
+        hdr.write(f'#define _tc_got_{g:08x} _{part_sym}_tc_got_{g:08x}\n')
     write_if_changed(os.path.join(outdir, f'{part_name}_rtcache.h'), hdr.getvalue())
 
-    # 2. Implementation: hot_0_rtcache.c
+    # 2. Implementation: <part>_rtcache.c
+    no_rtcache_checks = ''.join(f'           tgt32 != 0x{va:x}u &&\n' for va in sorted(NO_RTCACHE_VAS))
     src = io.StringIO()
-    src.write(f'''// Local static rt_call/rt_tail pointer cache (B1) + local 2-way dcache BLR / write-once IC (B3).
-// Eliminates .fimport_acnh_rt trampoline hops & dcache probes for all hot_0 cross-RPL/HLE/indirect calls.
+    src.write(f'''// Local static rt_call/rt_tail pointer cache (B1) + local 2-way dcache BLR / write-once IC (B3) for {part_name}.
+// Eliminates .fimport_<rt_module> trampoline hops & dcache probes for cross-RPL/HLE/indirect calls.
 #include <stddef.h>
 #include <stdint.h>
 #include "cpu.h"
@@ -7746,7 +9649,12 @@ def emit_hot0_helper_files(outdir, part_name, rtcache_targets):
 
 extern GuestFn rt_resolve_fn(Cpu *c, uint32_t pc);
 
-static inline GuestFn hot0_dcache_lookup(Cpu *c, uint32_t a32) {{
+// Sentinel cached in {part_sym}_tc_slots[idx] when rt_resolve_fn(c, pc) returns NULL
+// (Cold bc_vm target or non-fast-cacheable HLE). Avoids repeating cross-RPL rt_resolve_fn()
+// lookups on every subsequent cold call while keeping runtime .def imports unchanged (rt_tail).
+#define BC_COLD_SENTINEL ((GuestFn)(uintptr_t)1u)
+
+static inline GuestFn {part_sym}_dcache_lookup(Cpu *c, uint32_t a32) {{
     if (__builtin_expect(a32 != 0u, 1)) {{
 #if CPU_HAS_INLINE_DCACHE
         CpuDcacheSlot *slot = cpu_dcache_slot(c);
@@ -7787,7 +9695,7 @@ static inline GuestFn hot0_dcache_lookup(Cpu *c, uint32_t a32) {{
     return NULL;
 }}
 
-static inline void hot0_dcache_insert(Cpu *c, uint32_t a32, GuestFn fn) {{
+static inline void {part_sym}_dcache_insert(Cpu *c, uint32_t a32, GuestFn fn) {{
     if (__builtin_expect(a32 == 0u || fn == NULL, 0)) {{
         return;
     }}
@@ -7833,14 +9741,12 @@ static inline void hot0_dcache_insert(Cpu *c, uint32_t a32, GuestFn fn) {{
     }}
 }}
 
-static inline int hot0_ic_cacheable(uint32_t tgt32) {{
+static inline int {part_sym}_ic_cacheable(uint32_t tgt32) {{
     return tgt32 > 1u &&
-           tgt32 != 0x02967710u &&
-           tgt32 != 0x02967940u &&
-           tgt32 < 0x10000000u;
+{no_rtcache_checks}           tgt32 < 0x10000000u;
 }}
 
-static inline int hot0_cas32_0_to_1(volatile uint32_t *ptr) {{
+static inline int {part_sym}_cas32_0_to_1(volatile uint32_t *ptr) {{
 #ifdef __WIIU__
     uint32_t old, ok = 0u, one = 1u;
     __asm__ __volatile__(
@@ -7862,15 +9768,15 @@ static inline int hot0_cas32_0_to_1(volatile uint32_t *ptr) {{
 #endif
 }}
 
-static void __attribute__((noinline, cold)) hot0_ic_slow(Cpu *c, uint32_t tgt32, HotIC *ic, GuestFn f) {{
-    if (!f && hot0_ic_cacheable(tgt32)) {{
+static void __attribute__((noinline, cold)) {part_sym}_ic_slow(Cpu *c, uint32_t tgt32, HotIC *ic, GuestFn f) {{
+    if (!f && {part_sym}_ic_cacheable(tgt32)) {{
         f = rt_resolve_fn(c, tgt32);
         if (f) {{
-            hot0_dcache_insert(c, tgt32, f);
+            {part_sym}_dcache_insert(c, tgt32, f);
         }}
     }}
-    if (f && ic->pc == 0u && hot0_ic_cacheable(tgt32)) {{
-        if (hot0_cas32_0_to_1(&ic->pc)) {{
+    if (f && ic->pc == 0u && {part_sym}_ic_cacheable(tgt32)) {{
+        if ({part_sym}_cas32_0_to_1(&ic->pc)) {{
             ic->fn = f;
 #ifdef __WIIU__
             __asm__ __volatile__("lwsync" ::: "memory");
@@ -7887,56 +9793,79 @@ static void __attribute__((noinline, cold)) hot0_ic_slow(Cpu *c, uint32_t tgt32,
 }}
 
 // Pure 2-way dcache + write-once IC indirect dispatch (zero Bloom / zero switch).
-// rt_resolve_fn() resolves all 18 tiny leaves to compact .text.hot dispatch_leaf_* pointers,
-// so monomorphic tiny-leaf sites cache into ic->pc/ic->fn (inline 5-insn hit) and polymorphic
-// tiny-leaf/normal sites hit per-thread dcache directly with zero out-of-line Bloom/switch storm.
-void hot0_blr(Cpu *c, uint32_t tgt32) {{
-    GuestFn f = hot0_dcache_lookup(c, tgt32);
+void {part_sym}_blr(Cpu *c, uint32_t tgt32) {{
+    GuestFn f = {part_sym}_dcache_lookup(c, tgt32);
     if (__builtin_expect(f != NULL, 1)) {{
         TAIL_CALL(f(c));
     }}
     TAIL_CALL(rt_tail(c, tgt32));
 }}
 
-void hot0_blr_ic(Cpu *c, uint32_t tgt32, HotIC *ic) {{
-    GuestFn f = hot0_dcache_lookup(c, tgt32);
+void {part_sym}_blr_ic(Cpu *c, uint32_t tgt32, HotIC *ic) {{
+    GuestFn f = {part_sym}_dcache_lookup(c, tgt32);
     if (__builtin_expect(f != NULL && ic->pc != 0u, 1)) {{
         TAIL_CALL(f(c));
     }}
-    TAIL_CALL(hot0_ic_slow(c, tgt32, ic, f));
+    TAIL_CALL({part_sym}_ic_slow(c, tgt32, ic, f));
 }}
 
-static GuestFn _tc_slots[{max(1, len(sorted_t))}];
+''')
+    total_slots = len(sorted_t) + len(sorted_g)
+    if total_slots:
+        src.write(f'''static GuestFn {part_sym}_tc_slots[{total_slots}];
 
-static void __attribute__((noinline, cold)) hot0_tc_miss(Cpu *c, uint32_t pc, uint32_t idx) {{
+static void __attribute__((noinline, cold)) {part_sym}_tc_miss(Cpu *c, uint32_t pc, uint32_t idx) {{
+    GuestFn cur = {part_sym}_tc_slots[idx];
+    if (__builtin_expect(cur == BC_COLD_SENTINEL, 1)) {{
+        TAIL_CALL(rt_tail(c, pc));
+    }}
     GuestFn f = rt_resolve_fn(c, pc);
     if (f) {{
-        _tc_slots[idx] = f;
+        {part_sym}_tc_slots[idx] = f;
         TAIL_CALL(f(c));
     }}
+    {part_sym}_tc_slots[idx] = BC_COLD_SENTINEL;
     TAIL_CALL(rt_tail(c, pc));
 }}
 
 ''')
-    if sorted_t:
+        if sorted_g:
+            src.write(f'''static void __attribute__((noinline, cold)) {part_sym}_tc_got_miss(Cpu *c, uint32_t got_va, uint32_t idx) {{
+    uint32_t pc = le_ld32(c->mem + got_va);
+    TAIL_CALL({part_sym}_tc_miss(c, pc, idx));
+}}
+
+''')
         for idx, t in enumerate(sorted_t):
             src.write(
-                f'void _tc_{t:08x}(Cpu *c) {{\n'
-                f'    GuestFn f = _tc_slots[{idx}];\n'
-                f'    if (__builtin_expect(f != NULL, 1)) TAIL_CALL(f(c));\n'
-                f'    TAIL_CALL(hot0_tc_miss(c, 0x{t:08x}u, {idx}u));\n'
+                f'void _{part_sym}_tc_{t:08x}(Cpu *c) {{\n'
+                f'    GuestFn f = {part_sym}_tc_slots[{idx}];\n'
+                f'    if (__builtin_expect((uintptr_t)f > 1u, 1)) TAIL_CALL(f(c));\n'
+                f'    TAIL_CALL({part_sym}_tc_miss(c, 0x{t:08x}u, {idx}u));\n'
+                f'}}\n'
+            )
+        base_g = len(sorted_t)
+        for gidx, g in enumerate(sorted_g):
+            idx = base_g + gidx
+            src.write(
+                f'void _{part_sym}_tc_got_{g:08x}(Cpu *c) {{\n'
+                f'    GuestFn f = {part_sym}_tc_slots[{idx}];\n'
+                f'    if (__builtin_expect((uintptr_t)f > 1u, 1)) TAIL_CALL(f(c));\n'
+                f'    TAIL_CALL({part_sym}_tc_got_miss(c, 0x{g:08x}u, {idx}u));\n'
                 f'}}\n'
             )
     write_if_changed(os.path.join(outdir, f'{part_name}_rtcache.c'), src.getvalue())
 
-    # 3. Local paired-single fast-path helpers: hot_0_ps.c
+    # 3. Local paired-single fast-path helpers: <part>_ps.c (local to this RPL; only EXPORT_SYM_NAME is exported)
     write_if_changed(os.path.join(outdir, f'{part_name}_ps.c'), HOT_0_PS_C)
     return [f'{part_name}_rtcache.c', f'{part_name}_ps.c']
 
 
 def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk_bytes, big_fn,
-              restrict_direct=False, inline_addrs=None, tiered_hot=False):
+              restrict_direct=False, inline_addrs=None, tiered_hot=False,
+              hot_o2_count=None, f32_fast_max_insns=800):
     os.makedirs(outdir, exist_ok=True)
+    part_sym = re.sub(r'[^A-Za-z0-9_]', '_', part_name)
     part_set = set(part_order) if restrict_direct else None
     inline_set = (inline_addrs & set(part_order)) if inline_addrs else set()
     cold_o2_set = (COLD_O2_PROMOTE & set(part_order)) if (not tiered_hot and m.name == 'main') else set()
@@ -7948,7 +9877,7 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
     arm_bytes = 0
 
     def emit_group(group_order, file_prefix, is_inline, g_chunk_limit, g_chunk_bytes, g_big_fn,
-                   f32_fast_max_insns=None, rtcache_targets=None, hot0_blr_mode=None):
+                   f32_fast_max_insns=None, rtcache_targets=None, hot0_blr_mode=None, rtcache_got_targets=None):
         nonlocal arm_bytes
         nchunks = 0
         ci = 0
@@ -7967,7 +9896,9 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
                     allow_f32 = (f32_fast_max_insns is None) or ((span // 4) <= f32_fast_max_insns)
                     lines = m.emit_function(a, end, labels, tables, hle, part_funcs=part_set,
                                             inline_mode=is_inline, allow_f32_fast=allow_f32,
-                                            rtcache_targets=rtcache_targets, hot0_blr_mode=hot0_blr_mode)
+                                            rtcache_targets=rtcache_targets, hot0_blr_mode=hot0_blr_mode,
+                                            rtcache_got_targets=rtcache_got_targets)
+                    _assert_no_low_const_loads(a, lines)
                     r = getattr(m, '_refs', set())
                     m._refs = set()
                 n = sum(len(l) + 1 for l in lines)
@@ -7983,14 +9914,13 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
                     break
             cfile = f'{file_prefix}_{nchunks:03d}.c'
             path = os.path.join(outdir, cfile)
-            no_mult = '#ifdef __WIIU__\n#pragma GCC target("no-multiple")\n#endif\n' if file_prefix.endswith('_t1') else ''
             rtcache_inc = f'#include "{part_name}_rtcache.h"\n' if rtcache_targets is not None else ''
             extra_cold_decl = (
                 'void rt_fast_sqrtf(Cpu *c);\nvoid rt_fast_sinf(Cpu *c);\n'
                 'void rt_fast_cosf(Cpu *c);\nvoid rt_fast_acosf(Cpu *c);\n'
                 'void rt_sead_cs_lock(Cpu *c);\nvoid rt_sead_cs_unlock(Cpu *c);\n'
             ) if (is_inline and rtcache_targets is None) else ''
-            hdr_inc = (no_mult + '#include "cpu.h"\n#include "simd.h"\n#include "simd_hot.h"\n' + rtcache_inc + extra_cold_decl + HOT_STEP_HDR) if is_inline else ('#include "cpu.h"\n#include "simd.h"\n' + COLD_BYPASS_HDR)
+            hdr_inc = ('#include "cpu.h"\n#include "simd.h"\n#include "simd_hot.h"\n' + rtcache_inc + extra_cold_decl + HOT_STEP_HDR) if is_inline else ('#include "cpu.h"\n#include "simd.h"\n' + COLD_BYPASS_HDR)
             text = [hdr_inc]
             text += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs)]
             text += [f'void {sanitize(hle[a])}(Cpu *c);\n' for a in sorted(set(hle) & set(fns))]
@@ -8001,52 +9931,79 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
         for fn in os.listdir(outdir):
             mm = re.fullmatch(re.escape(file_prefix) + r'_(\d{3})\.c', fn)
             if mm and int(mm.group(1)) >= nchunks:
-                os.remove(os.path.join(outdir, fn))
+                _remove_file(os.path.join(outdir, fn))
 
     emit_group(cold_order, part_name, False, chunk_limit, chunk_bytes, big_fn)
     m._slow_sink = []
     if tiered_hot:
-        # Remove any stale legacy hot_0_hot_*.c / hot_0_slow_*.c / hot_0_t2_cold_*.c files
+        # Remove any stale legacy <part>_hot_*.c / <part>_slow_*.c / <part>_t2_cold_*.c files
         for fn in os.listdir(outdir):
             if re.fullmatch(re.escape(part_name) + r'_(?:hot|slow|t2_cold)_(\d{3})\.c', fn):
-                os.remove(os.path.join(outdir, fn))
-        # Tiered L2 cache layout (ZERO compact t2_cold — every hot_0 function runs full turbo!):
-        #   t0 (-O2): top <= 450 hottest functions with <= 300 ARM64 insns (pinned in Core 1's 2 MiB L2)
-        #   t1 (-O2 turbo): large hottest functions (> 300 insns) + next 100 hot functions + large RESCUED
-        #   t2 (-Os turbo): all remaining hot_0 functions (zero g_ld*/g_st* compact demotion!)
-        top_prof = hot_order[:250]
-        t0_cand = [a for a in top_prof if (entries[a][0] - a) // 4 <= 300]
-        t0_large = [a for a in top_prof if (entries[a][0] - a) // 4 > 300]
-        t1_mid = hot_order[250:350]
-        t2_tail = hot_order[350:]
-        t0_cand_set = set(t0_cand)
-        rescued_mid_small = [a for a in t1_mid if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_cand_set and (entries[a][0] - a) // 4 <= 300]
-        rescued_small = [a for a in t2_tail if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_cand_set and (entries[a][0] - a) // 4 <= 300]
-        t0_full = t0_cand + rescued_mid_small + rescued_small
-        t0_order = t0_full[:450]
-        t0_overflow = t0_full[450:]
-        t0_taken = set(t0_order) | set(t0_overflow)
-        t1_mid_rem = [a for a in t1_mid if a not in t0_taken]
-        rescued_large = [a for a in t2_tail if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_taken]
-        t1_order = t0_large + t0_overflow + t1_mid_rem + rescued_large
-        t1_taken = set(t0_order) | set(t1_order)
-        t2_order = [a for a in t2_tail if a not in t1_taken]
+                _remove_file(os.path.join(outdir, fn))
+        # Tiered L2 cache layout (ZERO compact t2_cold — every function runs full turbo!):
+        #   - hot_o2_count is None: legacy hot_0 split (top 250 + next 100 -O2, rest -Os turbo)
+        #   - hot_o2_count == 0:    100% -Os turbo t2 (ideal for secondary VA-disjoint shards hot_1..3 / main_0 / sdk_0)
+        #   - hot_o2_count > 0:     top N in -O2 (small <=300 insns -> t0, large -> t1), remaining -> t2 (-Os turbo)
+        if hot_o2_count is None:
+            top_prof = hot_order[:250]
+            t0_cand = [a for a in top_prof if (entries[a][0] - a) // 4 <= 300]
+            t0_large = [a for a in top_prof if (entries[a][0] - a) // 4 > 300]
+            t1_mid = hot_order[250:350]
+            t2_tail = hot_order[350:]
+            t0_cand_set = set(t0_cand)
+            rescued_mid_small = [a for a in t1_mid if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_cand_set and (entries[a][0] - a) // 4 <= 300]
+            rescued_small = [a for a in t2_tail if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_cand_set and (entries[a][0] - a) // 4 <= 300]
+            t0_full = t0_cand + rescued_mid_small + rescued_small
+            t0_order = t0_full[:450]
+            t0_overflow = t0_full[450:]
+            t0_taken = set(t0_order) | set(t0_overflow)
+            t1_mid_rem = [a for a in t1_mid if a not in t0_taken]
+            rescued_large = [a for a in t2_tail if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_taken]
+            t1_order = t0_large + t0_overflow + t1_mid_rem + rescued_large
+            t1_taken = set(t0_order) | set(t1_order)
+            t2_order = [a for a in t2_tail if a not in t1_taken]
+        elif hot_o2_count <= 0:
+            t0_order = []
+            t1_order = []
+            t2_order = list(hot_order)
+        else:
+            top_o2 = hot_order[:hot_o2_count]
+            t2_tail = hot_order[hot_o2_count:]
+            t0_cand = [a for a in top_o2 if (entries[a][0] - a) // 4 <= 300]
+            t0_large = [a for a in top_o2 if (entries[a][0] - a) // 4 > 300]
+            t0_cand_set = set(t0_cand)
+            rescued_small = [a for a in t2_tail if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_cand_set and (entries[a][0] - a) // 4 <= 300]
+            t0_full = t0_cand + rescued_small
+            t0_order = t0_full[:hot_o2_count]
+            t0_overflow = t0_full[hot_o2_count:]
+            t0_taken = set(t0_order) | set(t0_overflow)
+            rescued_large = [a for a in t2_tail if a in RESCUED_HOT_T0_T1_ADDRS and a not in t0_taken]
+            t1_order = t0_large + t0_overflow + rescued_large
+            t1_taken = set(t0_order) | set(t1_order)
+            t2_order = [a for a in t2_tail if a not in t1_taken]
         assert len(t0_order) + len(t1_order) + len(t2_order) == len(hot_order)
         assert len(set(t0_order) | set(t1_order) | set(t2_order)) == len(hot_order)
-        print(f'  hot_0 tiers: t0={len(t0_order)} (-O2), t1={len(t1_order)} (-O2 turbo), t2={len(t2_order)} (-Os turbo), t2_cold=0', file=sys.stderr)
+        print(f'  {part_name} tiers: t0={len(t0_order)} (-O2), t1={len(t1_order)} (-O2 turbo), t2={len(t2_order)} (-Os turbo), t2_cold=0', file=sys.stderr)
+        st_before = {
+            k: m.stats.get(k, 0)
+            for k in ('hot0_tc_calls', 'hot0_tc_tails', 'hot0_tc_got_calls', 'hot0_tc_got_tails', 'hot0_blr_ic', 'hot0_blr_local', 'hot0_br_ic', 'hot0_br_local')
+        }
         rtcache_targets = set()
+        rtcache_got_targets = set()
         emit_group(t0_order, f'{part_name}_t0', True, 48, 300000, 100000, f32_fast_max_insns=None,
-                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic')
+                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic', rtcache_got_targets=rtcache_got_targets)
         emit_group(t1_order, f'{part_name}_t1', True, 64, 400000, 100000, f32_fast_max_insns=None,
-                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic')
-        emit_group(t2_order, f'{part_name}_t2', True, 64, 400000, 100000, f32_fast_max_insns=800,
-                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic')
-        helper_files = emit_hot0_helper_files(outdir, part_name, rtcache_targets)
+                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic', rtcache_got_targets=rtcache_got_targets)
+        emit_group(t2_order, f'{part_name}_t2', True, 64, 400000, 100000, f32_fast_max_insns=f32_fast_max_insns,
+                   rtcache_targets=rtcache_targets, hot0_blr_mode='ic', rtcache_got_targets=rtcache_got_targets)
+        helper_files = emit_hot0_helper_files(outdir, part_name, rtcache_targets, rtcache_got_targets)
         chunk_files = helper_files + chunk_files
-        print(f'  hot_0 rtcache: {len(rtcache_targets)} unique _tc_ thunks '
-              f'(calls={m.stats.get("hot0_tc_calls", 0)}, tails={m.stats.get("hot0_tc_tails", 0)}), '
-              f'blr_ic={m.stats.get("hot0_blr_ic", 0)}, blr_local={m.stats.get("hot0_blr_local", 0)}, '
-              f'br_ic={m.stats.get("hot0_br_ic", 0)}, br_local={m.stats.get("hot0_br_local", 0)}',
+        st_delta = {k: m.stats.get(k, 0) - v for k, v in st_before.items()}
+        print(f'  {part_name} rtcache: {len(rtcache_targets)} _tc_ + {len(rtcache_got_targets)} _tc_got_ thunks '
+              f'(calls={st_delta["hot0_tc_calls"]}, tails={st_delta["hot0_tc_tails"]}, '
+              f'got_calls={st_delta["hot0_tc_got_calls"]}, got_tails={st_delta["hot0_tc_got_tails"]}), '
+              f'blr_ic={st_delta["hot0_blr_ic"]}, blr_local={st_delta["hot0_blr_local"]}, '
+              f'br_ic={st_delta["hot0_br_ic"]}, br_local={st_delta["hot0_br_local"]}',
               file=sys.stderr)
         slow_prefix = f'{part_name}_zzz_slow'
     else:
@@ -8087,7 +10044,7 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
     for fn in os.listdir(outdir):
         mm = re.fullmatch(re.escape(slow_prefix) + r'_(\d{3})\.c', fn)
         if mm and int(mm.group(1)) >= nslow:
-            os.remove(os.path.join(outdir, fn))
+            _remove_file(os.path.join(outdir, fn))
 
     # CRITICAL: dispatch_lookup() binary-searches fn_addrs[], so table_order MUST be ascending-sorted!
     table_order = sorted(part_order)
@@ -8097,25 +10054,28 @@ def emit_part(m, part_name, part_order, entries, hle, outdir, chunk_limit, chunk
         f.write('#include "rt.h"\n')
         for a in table_order:
             f.write(f'void {fname(a)}(Cpu *c);\n')
-        f.write(f'const uint32_t {part_name}_fn_addrs[] = {{\n')
+        f.write(f'const uint32_t {part_sym}_fn_addrs[] = {{\n')
         f.write(',\n'.join(f'0x{a:x}u' for a in table_order))
         f.write('\n};\n')
-        f.write(f'const GuestFn {part_name}_fn_ptrs[] = {{\n')
+        f.write(f'const GuestFn {part_sym}_fn_ptrs[] = {{\n')
         f.write(',\n'.join(fname(a) for a in table_order))
         f.write('\n};\n')
-        f.write(f'const uint32_t {part_name}_fn_count = {len(table_order)}u;\n')
-        f.write(f'const GameLibModule {part_name}_module = {{\n')
+        f.write(f'const uint32_t {part_sym}_fn_count = {len(table_order)}u;\n')
+        f.write(f'const GameLibModule {part_sym}_module = {{\n')
         f.write(f'    "{part_name}", 0x{m.base:x}ull, 0x{m.nso.size:x}ull,\n')
-        f.write(f'    {part_name}_fn_addrs, {part_name}_fn_ptrs, {len(table_order)}u\n')
+        f.write(f'    {part_sym}_fn_addrs, {part_sym}_fn_ptrs, {len(table_order)}u\n')
         f.write('};\n')
-        f.write(f'const GameLibModule *acnh_rpl_get_module(void) {{ return &{part_name}_module; }}\n')
+        f.write(f'const GameLibModule *{EXPORT_SYM_NAME}(void) {{ return &{part_sym}_module; }}\n')
         write_if_changed(os.path.join(outdir, table_file), f.getvalue())
 
+    m.clear_caches()
     return {
         'part': part_name,
         'base': m.base,
         'size': m.nso.size,
         'fn_count': len(table_order),
+        'va_lo': table_order[0] if table_order else 0,
+        'va_hi': table_order[-1] if table_order else 0,
         'arm_bytes': arm_bytes,
         'chunks': chunk_files,
         'table': table_file,
@@ -8321,7 +10281,15 @@ def compute_callee_arg_reads(m, entries, hot_set):
                 return {0}, {0}
             if sym in SYS_TICK_SYMS or sym in CORE_NUM_SYMS:
                 return set(), {0}
+            if sym in NN_OS_NOARG_SYMS:
+                return set(), ALL_ARGS
+            if sym in NN_OS_ARG0_SYMS:
+                return {0}, ALL_ARGS
             if sym in DIRECT_LIBC_HLE:
+                if sym == 'strlen':
+                    return {0}, ALL_ARGS
+                if sym == 'strcmp':
+                    return {0, 1}, ALL_ARGS
                 return {0, 1, 2}, ALL_ARGS
             if sym in DIRECT_MATH_F1 or sym in DIRECT_MATH_F2 or sym in DIRECT_MATH_D1 or sym in DIRECT_MATH_D2:
                 return set(), set()
@@ -8414,11 +10382,12 @@ def compute_callee_arg_reads(m, entries, hot_set):
 
 
 def compute_tiny_leaves(m, entries, hot_set):
-    """Identify safe pure-integer tiny leaf functions (<= 12 insns, <= 2 BBs, 0 calls, 0 indirect branches,
-    forward internal branches only, no V-regs) inside hot_set for zero-overhead intra-hot_0 BL inlining."""
+    """Identify safe pure-integer tiny leaf functions (<= 14 insns, <= 2 BBs, 0 calls, 0 indirect branches,
+    forward internal branches only, no V-regs) for zero-overhead cross-shard BL inlining.
+    Strictly excludes EXCLUDE_FROM_HOT_EMIT / NO_DIRECT_CALL / HOOKS so HLE overrides are NEVER inlined!"""
     leaves = {}
     for a in hot_set:
-        if a not in entries or a in NO_DIRECT_CALL or a in HOOKS or a in m.setjmp:
+        if a not in entries or a in NO_DIRECT_CALL or a in EXCLUDE_FROM_HOT_EMIT or a in HOOKS or a in m.setjmp:
             continue
         if a in m.ret_flush_all_set or a in m.nzcv_in_targets or a in m.scratch_in_targets:
             continue
@@ -8555,13 +10524,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('name')
     ap.add_argument('nso')
-    ap.add_argument('base', help='hex load address or "auto" (reads MAIN_BASE/SDK_BASE from rt.h)')
+    ap.add_argument('base', help='hex load address or "auto" (reads RTLD/MAIN/SUBSDK0/SDK_BASE from rt.h)')
     ap.add_argument('outdir')
     ap.add_argument('--hle', help='HLE symbol list file (default: hle_symbols_wiiu.txt for sdk)')
     ap.add_argument('--only-addrs', help='File with hex guest addresses (one per line) to emit')
     ap.add_argument('--inline-addrs', help='File with hex guest addresses to emit in fast full-inline mode (order preserved!)')
     ap.add_argument('--hot-rpl', action='store_true',
-                    help='Route all --inline-addrs functions into ONE unified hot_0 part and exclude them from main_p0..N')
+                    help='Route all --inline-addrs functions into ONE unified hot part (--hot-part-name) and exclude them from main_p0..N')
+    ap.add_argument('--hot-part-name', default='hot_0',
+                    help='Part name emitted by --hot-rpl (default: hot_0; e.g. hot_1, hot_2, hot_3, main_0, sdk_0)')
+    ap.add_argument('--hot-o2-count', type=int, default=None,
+                    help='Override -O2 (t0+t1) function count in tiered hot mode (0=all -Os turbo t2; default: legacy 250+100 split)')
+    ap.add_argument('--hot-shards-spec', default=None,
+                    help='JSON spec file describing multiple hot/turbo shards to emit in ONE discover_entries() pass')
     ap.add_argument('--hot-max-fns', type=int, default=0,
                     help='Cap total hot_0 functions for Espresso 2 MiB L2 residency (0=unlimited; preserves all RESCUED_HOT_T0_T1_ADDRS; requires rebuilding main_p0..N)')
     ap.add_argument('--hot-max-insns', type=int, default=0,
@@ -8576,27 +10551,69 @@ def main():
     ap.add_argument('--chunk-bytes', type=int, default=1200000, help='Approx max C bytes per .c file')
     ap.add_argument('--big-fn', type=int, default=100000, help='C bytes above which a function gets its own file')
     ap.add_argument('--limit', type=int, default=0, help='Emit only first N functions (benchmarking)')
+    ap.add_argument('--profile', default=None,
+                    help='Optional JSON profile with game-specific VA tables (default: all empty)')
+    ap.add_argument('--exclude-addrs', default=None,
+                    help='Optional file of hex VAs (e.g. HLE overrides) strictly excluded from emission & inlining')
+    ap.add_argument('--export-sym', default='acnh_rpl_get_module',
+                    help='RPL module table getter symbol (default: acnh_rpl_get_module)')
+    ap.add_argument('--rt-module', default='acnh_rt',
+                    help='Runtime RPL module name (default: acnh_rt)')
+    ap.add_argument('--rt-h', default=None,
+                    help='Path to runtime/include/rt.h for base="auto" (default: $RECOMP_RT_H or repo runtime/include/rt.h)')
     args = ap.parse_args()
 
+    global EXPORT_SYM_NAME, RT_MODULE_NAME, HLE_VA_RANGE, GUEST_LO_VA
+    global EXCLUDE_FROM_HOT_EMIT, NO_DIRECT_CALL
+    EXPORT_SYM_NAME = args.export_sym
+    RT_MODULE_NAME = args.rt_module
+    load_profile(args.profile)
+    if args.exclude_addrs and os.path.exists(args.exclude_addrs):
+        with open(args.exclude_addrs, 'r', encoding='utf-8') as f_ex:
+            ex_vas = {int(l.strip().split()[0], 0) for l in f_ex if l.strip() and not l.strip().startswith('#')}
+        EXCLUDE_FROM_HOT_EMIT |= ex_vas
+        NO_DIRECT_CALL |= ex_vas
+    try:
+        _hle_lo = rt_const('HLE_BASE', args.rt_h)
+        _hle_sz = rt_const('HLE_SIZE', args.rt_h)
+        HLE_VA_RANGE = (_hle_lo, _hle_lo + _hle_sz)
+    except Exception:
+        HLE_VA_RANGE = (0, 0)
+    try:
+        GUEST_LO_VA = rt_const('GUEST_LO', args.rt_h)
+    except Exception:
+        GUEST_LO_VA = 0
+
     if args.base == 'auto':
-        base = rt_const('MAIN_BASE' if args.name == 'main' else 'SDK_BASE')
+        base_sym = {
+            'rtld': 'RTLD_BASE',
+            'main': 'MAIN_BASE',
+            'subsdk0': 'SUBSDK0_BASE',
+            'sdk': 'SDK_BASE',
+        }.get(args.name, f'{args.name.upper()}_BASE')
+        base = rt_const(base_sym, args.rt_h)
     else:
         base = int(args.base, 0)
 
     t0 = time.time()
     m = Module(args.name, args.nso, base)
     entries, nbounds, nfde, rounds = discover_entries(m)
+    m.clear_caches()
+    m.mu = None
+    gc.collect()
 
     hle = {}
     if args.hle and os.path.exists(args.hle):
-        want = {l.strip() for l in open(args.hle) if l.strip() and not l.startswith('#')}
+        with open(args.hle, 'r', encoding='utf-8') as f_hle:
+            want = {l.strip() for l in f_hle if l.strip() and not l.startswith('#')}
         for name, info, shndx, value, size in m.nso.syms:
             if shndx and name in want:
                 hle[base + value] = name
 
     order = sorted(entries)
     if args.only_addrs and os.path.exists(args.only_addrs):
-        keep = {int(l.strip(), 0) for l in open(args.only_addrs) if l.strip() and not l.startswith('#')}
+        with open(args.only_addrs, 'r', encoding='utf-8') as f_only:
+            keep = {int(l.strip(), 0) for l in f_only if l.strip() and not l.startswith('#')}
         order = [a for a in order if a in keep]
     if args.limit:
         order = order[:args.limit]
@@ -8615,14 +10632,15 @@ def main():
     if args.inline_addrs and os.path.exists(args.inline_addrs):
         raw_inline_order = []
         raw_inline_set = set()
-        for l in open(args.inline_addrs):
-            ls = l.strip()
-            if not ls or ls.startswith('#'):
-                continue
-            a = int(ls.split()[0], 0)
-            if a in entries and a not in EXCLUDE_FROM_HOT_EMIT and a not in raw_inline_set:
-                raw_inline_set.add(a)
-                raw_inline_order.append(a)
+        with open(args.inline_addrs, 'r', encoding='utf-8') as f_inl:
+            for l in f_inl:
+                ls = l.strip()
+                if not ls or ls.startswith('#'):
+                    continue
+                a = int(ls.split()[0], 0)
+                if a in entries and a not in EXCLUDE_FROM_HOT_EMIT and a not in raw_inline_set:
+                    raw_inline_set.add(a)
+                    raw_inline_order.append(a)
         rescued_elig = (
             [a for a in sorted(RESCUED_HOT_T0_T1_ADDRS) if a in entries and a not in EXCLUDE_FROM_HOT_EMIT]
             if args.name == 'main' else []
@@ -8665,7 +10683,7 @@ def main():
                 op_toks = {x.strip() for x in args.only_parts.split(',') if x.strip()}
                 if 'hot' in op_toks and not all(str(i) in op_toks for i in range(nparts)):
                     print(f'  [WARN] hot_0 L2 filter changed the hot_0/main_p* partition! '
-                          f'hot_0 and main_p0..{nparts - 1} are DISJOINT — rebuild ALL main_p0..{nparts - 1} '
+                          f'hot_0 and main_p0..{nparts - 1} are DISJOINT -- rebuild ALL main_p0..{nparts - 1} '
                           f'alongside hot_0 to preserve 100.000% vtable & dispatch coverage!', file=sys.stderr)
         else:
             inline_order = raw_inline_order
@@ -8678,9 +10696,11 @@ def main():
     if inline_addrs or cold_o2_addrs:
         m.ret_flush_all_set = compute_ret_flush_all(m, inline_addrs | cold_o2_addrs)
         m.nzcv_in_targets, m.scratch_in_targets, m.indirect_nzcv_safe = compute_callee_entry_hazards(m, entries)
+        m.clear_caches()
         if inline_addrs:
             m.callee_arg_reads = compute_callee_arg_reads(m, entries, inline_addrs)
-            m.tiny_leaves = compute_tiny_leaves(m, entries, inline_addrs)
+            leaf_cands = set(entries.keys()) - (EXCLUDE_FROM_HOT_EMIT | NO_DIRECT_CALL | HOOKS)
+            m.tiny_leaves = compute_tiny_leaves(m, entries, leaf_cands)
         no_x8 = sum(1 for v in m.callee_arg_reads.values() if 8 not in v)
         print(f'{args.name}: hot inline={len(inline_addrs)}, cold_o2={len(cold_o2_addrs)}, outlined ret_flush_all={len(m.ret_flush_all_set)}, '
               f'nzcv_in_targets={len(m.nzcv_in_targets)} (indirect_safe={m.indirect_nzcv_safe}), '
@@ -8695,17 +10715,162 @@ def main():
     os.makedirs(args.outdir, exist_ok=True)
     parts_meta = []
 
+    if args.hot_shards_spec:
+        spec_path = Path(args.hot_shards_spec).resolve()
+        spec_raw = json.loads(spec_path.read_text(encoding='utf-8'))
+        if isinstance(spec_raw, dict) and spec_raw.get('exclude_addrs'):
+            spec_ex = _parse_va_set(spec_raw.get('exclude_addrs'))
+            EXCLUDE_FROM_HOT_EMIT |= spec_ex
+            NO_DIRECT_CALL |= spec_ex
+        shard_defs = spec_raw.get('shards', spec_raw) if isinstance(spec_raw, dict) else spec_raw
+        if not isinstance(shard_defs, list) or not shard_defs:
+            sys.exit(f'{spec_path}: --hot-shards-spec must contain a non-empty "shards" list')
+
+        seen_global = set()
+        resolved_shards = []
+        all_inline_addrs = set()
+        for sd in shard_defs:
+            sname = str(sd['name']).strip()
+            if not sname:
+                sys.exit(f'{spec_path}: shard entry missing non-empty "name"')
+            raw_addrs = []
+            if 'addrs' in sd and sd['addrs'] is not None:
+                for v in sd['addrs']:
+                    raw_addrs.append(int(v, 0) if isinstance(v, str) else int(v))
+            elif sd.get('addrs_file'):
+                af = Path(sd['addrs_file'])
+                if not af.is_absolute():
+                    af = (spec_path.parent / af).resolve()
+                for l in af.read_text(encoding='utf-8').splitlines():
+                    ls = l.strip()
+                    if not ls or ls.startswith('#'):
+                        continue
+                    raw_addrs.append(int(ls.split()[0], 0))
+            else:
+                sys.exit(f'{spec_path}: shard "{sname}" must define "addrs" or "addrs_file"')
+
+            s_order = []
+            skipped_not_entry = 0
+            skipped_excl = 0
+            skipped_dup = 0
+            for a in raw_addrs:
+                if a in EXCLUDE_FROM_HOT_EMIT:
+                    skipped_excl += 1
+                    continue
+                if a not in entries:
+                    skipped_not_entry += 1
+                    continue
+                if a in seen_global:
+                    skipped_dup += 1
+                    continue
+                seen_global.add(a)
+                s_order.append(a)
+            if skipped_dup or skipped_excl or skipped_not_entry:
+                print(f'  {sname}: filtered {len(s_order)}/{len(raw_addrs)} addrs '
+                      f'(not_entry={skipped_not_entry}, excl={skipped_excl}, dup={skipped_dup})',
+                      file=sys.stderr)
+
+            is_tiered = bool(sd.get('tiered_hot', True))
+            is_inline = bool(sd.get('inline', True)) or is_tiered
+            o2_cnt = sd.get('o2_count', args.hot_o2_count)
+            if o2_cnt is not None:
+                o2_cnt = int(o2_cnt)
+            f32_max = sd.get('f32_fast_max_insns', None)
+            if f32_max is not None:
+                f32_max = int(f32_max)
+            sout_rel = sd.get('outdir', sname)
+            sdir = sout_rel if os.path.isabs(sout_rel) else os.path.join(args.outdir, sout_rel)
+            if is_inline:
+                all_inline_addrs.update(s_order)
+            resolved_shards.append({
+                'name': sname,
+                'rpl_name': sd.get('rpl_name'),
+                'order': s_order,
+                'tiered_hot': is_tiered,
+                'inline': is_inline,
+                'o2_count': o2_cnt,
+                'f32_fast_max_insns': f32_max,
+                'dir_rel': sout_rel,
+                'dir_abs': sdir,
+            })
+
+        if all_inline_addrs:
+            t_ana = time.time()
+            m.ret_flush_all_set = compute_ret_flush_all(m, all_inline_addrs)
+            m.nzcv_in_targets, m.scratch_in_targets, m.indirect_nzcv_safe = compute_callee_entry_hazards(m, entries)
+            m.clear_caches()
+            m.callee_arg_reads = compute_callee_arg_reads(m, entries, all_inline_addrs)
+            leaf_cands = set(entries.keys()) - (EXCLUDE_FROM_HOT_EMIT | NO_DIRECT_CALL | HOOKS)
+            m.tiny_leaves = compute_tiny_leaves(m, entries, leaf_cands)
+            no_x8 = sum(1 for v in m.callee_arg_reads.values() if 8 not in v)
+            print(f'{args.name}: shards-spec analysis ({len(resolved_shards)} shards, {len(all_inline_addrs)} inline fns): '
+                  f'outlined ret_flush_all={len(m.ret_flush_all_set)}, '
+                  f'nzcv_in_targets={len(m.nzcv_in_targets)} (indirect_safe={m.indirect_nzcv_safe}), '
+                  f'scratch_in_targets={len(m.scratch_in_targets)}, no_x8_callees={no_x8}/{len(m.callee_arg_reads)}, '
+                  f'tiny_leaves={len(m.tiny_leaves)}, {time.time() - t_ana:.1f}s',
+                  file=sys.stderr)
+
+        for sd in resolved_shards:
+            sname = sd['name']
+            sorder = sd['order']
+            if not sorder:
+                print(f'  {sname}: 0 functions, skipping', file=sys.stderr)
+                continue
+            if only_parts_raw is not None and sname not in only_parts_raw and 'hot' not in only_parts_raw:
+                continue
+            print(f'  emitting {sname}: {len(sorder)} funcs '
+                  f'(tiered={sd["tiered_hot"]}, o2={sd["o2_count"]}, '
+                  f'VA 0x{min(sorder):08x}..0x{max(sorder):08x})', file=sys.stderr)
+            meta = emit_part(
+                m, sname, sorder, entries, hle, sd['dir_abs'],
+                args.chunk, args.chunk_bytes, args.big_fn,
+                restrict_direct=True,
+                inline_addrs=set(sorder) if sd['inline'] else None,
+                tiered_hot=sd['tiered_hot'],
+                hot_o2_count=sd['o2_count'],
+                f32_fast_max_insns=sd['f32_fast_max_insns'],
+            )
+            meta['dir'] = sd['dir_rel']
+            if sd['rpl_name']:
+                meta['rpl_name'] = sd['rpl_name']
+            parts_meta.append(meta)
+
+        manifest = {
+            'module': args.name,
+            'base': base,
+            'nso_size': m.nso.size,
+            'text_size': m.nso.text[1],
+            'build_id': m.nso.build_id,
+            'unsupported': m.stats.get('unsupported', 0),
+            'total_funcs_discovered': len(entries),
+            'total_funcs_emitted': sum(p['fn_count'] for p in parts_meta),
+            'total_arm_bytes_emitted': sum(p['arm_bytes'] for p in parts_meta),
+            'parts': parts_meta,
+        }
+        write_if_changed(os.path.join(args.outdir, f'{args.name}_rpl_manifest.json'),
+                         json.dumps(manifest, indent=2) + '\n')
+        cold_stats = {k: v for k, v in sorted(m.stats.items()) if k.startswith('cold_')}
+        print(f'{args.name}: wrote {len(parts_meta)} shard(s), {manifest["total_funcs_emitted"]} fns, '
+              f'{sum(len(p["chunks"]) for p in parts_meta)} chunks, '
+              f'arm_bytes={manifest["total_arm_bytes_emitted"]}, cold_bypass={cold_stats}, {time.time() - t0:.1f}s total',
+              file=sys.stderr)
+        return
+
     if args.hot_rpl and inline_addrs:
+        hot_part = args.hot_part_name or 'hot_0'
         order_set = set(order)
         hot_order = [a for a in inline_order if a in order_set]
         cold_order = [a for a in order if a not in inline_addrs]
-        if hot_order and (only_parts_raw is None or 'hot' in only_parts_raw):
-            hdir = os.path.join(args.outdir, 'hot_0')
-            print(f'  emitting hot_0: {len(hot_order)} profile-sorted tiered hot turbo funcs (t0<=450 -O2, zero t2_cold)', file=sys.stderr)
-            meta = emit_part(m, 'hot_0', hot_order, entries, hle, hdir,
+        if hot_order and (only_parts_raw is None or 'hot' in only_parts_raw or hot_part in only_parts_raw):
+            hdir = os.path.join(args.outdir, hot_part)
+            print(f'  emitting {hot_part}: {len(hot_order)} tiered hot turbo funcs '
+                  f'(o2={args.hot_o2_count if args.hot_o2_count is not None else "legacy"}, zero t2_cold)',
+                  file=sys.stderr)
+            meta = emit_part(m, hot_part, hot_order, entries, hle, hdir,
                              args.chunk, args.chunk_bytes, args.big_fn, restrict_direct=True,
-                             inline_addrs=inline_addrs, tiered_hot=True)
-            meta['dir'] = 'hot_0'
+                             inline_addrs=inline_addrs, tiered_hot=True,
+                             hot_o2_count=args.hot_o2_count)
+            meta['dir'] = hot_part
             parts_meta.append(meta)
         order = cold_order
         inline_addrs = set()
@@ -8758,7 +10923,7 @@ def main():
         'build_id': m.nso.build_id,
         'unsupported': m.stats.get('unsupported', 0),
         'total_funcs_discovered': len(entries),
-        'total_funcs_emitted': len(order),
+        'total_funcs_emitted': sum(p['fn_count'] for p in parts_meta),
         'total_arm_bytes_emitted': sum(p['arm_bytes'] for p in parts_meta),
         'parts': parts_meta,
     }

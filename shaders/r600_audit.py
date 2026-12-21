@@ -23,6 +23,21 @@ UNSAFE_VFETCH_RE = re.compile(r"\bVFETCH\b.*\bRID:(?:12[89]|1[345]\d)\b")
 ELSE_RE = re.compile(r"\bELSE\b")
 PUSH_RE = re.compile(r"\bALU_PUSH_BEFORE\b")
 
+# Exact R600/R700 ALU OP2 opcodes that hit Cemu 2.6 LatteDecompiler's unsupported path
+# (`_emitALUOP2InstructionCode` jump table at VA 0x100c42cac -> default 0x100c3fd82 ->
+# `shader->hasError = 1` -> "Unable to compile shader" -> draws silently dropped).
+# Note: 0x1A (NOP) and 0x50/0x51/0x52 (DOT4/DOT4_IEEE/CUBE) are handled directly inside
+# `_emitALUClauseCode` before calling `_emitALUOP2InstructionCode`, so they are supported.
+# Any OP2 opcode > 0x79 is also rejected (`cmpq $0x79, %rax; ja 0x100c3fd82`).
+CEMU_UNSUPPORTED_OP2 = frozenset({
+    0x07, 0x12, 0x15, 0x17, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+    0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2F,
+    0x40, 0x41, 0x48, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+    0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B,
+    0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x64, 0x74, 0x76, 0x77, 0x78,
+})
+CEMU_OP2_MAX_VALID = 0x79
+
 
 def expand_r600_exp_burst(code: bytes) -> tuple[bytes, int]:
     """Expand R600/R700 EXP/EXP_DONE instructions with BURST_COUNT > 0 into individual burst=0 EXPs.
@@ -125,8 +140,10 @@ def expand_r600_exp_burst(code: bytes) -> tuple[bytes, int]:
     return bytes(out), expanded_count
 
 
-def sanitize_r600_tex_masks(code: bytes) -> tuple[bytes, int, list[tuple[int, int, int]]]:
-    """Sanitize TEX_SAMPLE* SRC_SEL==7 -> 0 and report active CF_ALU KCache banks."""
+def sanitize_r600_tex_masks(code: bytes, allow_gather4: bool = False) -> tuple[bytes, int, list[tuple[int, int, int]]]:
+    """Sanitize TEX_SAMPLE* SRC_SEL==7 -> 0 and report active CF_ALU KCache banks.
+    When allow_gather4=True (for native Wii U hardware shaders such as SGSR v1),
+    preserve TEX_GATHER4 (op=31) intact while still sanitizing unused src_sel==7/W hazards."""
     buf = bytearray(code)
     n_qwords = len(buf) // 8
     clause_limit = n_qwords
@@ -207,20 +224,25 @@ def sanitize_r600_tex_masks(code: bytes) -> tuple[bytes, int, list[tuple[int, in
                 if op == 16:
                     unused_4_shifts = (29,)
                 elif op == 31:
-                    # Replace TEX_GATHER4 (op=31, only 3 hits in all 4299 shaders) with
-                    # bilinear TEX_SAMPLE (op=16) reading channel 0 across active dst lanes.
-                    # Fixes Cemu 2.6 Vulkan/glslang compile failure ('Unable to compile shader').
-                    new_tw0 = (new_tw0 & ~0x1F) | 16
-                    new_tw1 = tw1
-                    for dsh in (9, 12, 15, 18):
-                        dsel = (new_tw1 >> dsh) & 7
-                        if dsel in (1, 2, 3):
-                            new_tw1 = (new_tw1 & ~(7 << dsh)) | (0 << dsh)
-                    if new_tw1 != tw1:
-                        struct.pack_into("<I", buf, off + 4, new_tw1)
-                        cur_tw1 = new_tw1
-                        fixes += 1
-                    unused_4_shifts = (29,)
+                    if allow_gather4:
+                        # Native Wii U Latte R700 hardware path (e.g. SGSR v1): preserve TEX_GATHER4 (op=31)
+                        # intact while still sanitizing unused W (shift 29) and masked src_sel==7 lanes.
+                        unused_4_shifts = (29,)
+                    else:
+                        # Replace TEX_GATHER4 (op=31, only 3 hits in all 4299 shaders) with
+                        # bilinear TEX_SAMPLE (op=16) reading channel 0 across active dst lanes.
+                        # Fixes Cemu 2.6 Vulkan/glslang compile failure ('Unable to compile shader').
+                        new_tw0 = (new_tw0 & ~0x1F) | 16
+                        new_tw1 = tw1
+                        for dsh in (9, 12, 15, 18):
+                            dsel = (new_tw1 >> dsh) & 7
+                            if dsel in (1, 2, 3):
+                                new_tw1 = (new_tw1 & ~(7 << dsh)) | (0 << dsh)
+                        if new_tw1 != tw1:
+                            struct.pack_into("<I", buf, off + 4, new_tw1)
+                            cur_tw1 = new_tw1
+                            fixes += 1
+                        unused_4_shifts = (29,)
                 elif op == 25 and ((new_tw2 >> 29) & 7) == 4:
                     # Bug A3 fix: TEX_SAMPLE_C_L (op=25) passes Dref in Z (shift 26) and LOD in W (shift 29).
                     # When LOD == 0.0 (W == 4 / SQ_SEL_0), rewrite to TEX_SAMPLE_C_LZ (op=27), which reads
@@ -671,9 +693,10 @@ def fix_r600_push_before_alu_split(code: bytes, sq_res: int, patch: bool = True)
 
 
 def scan_r600_stage_ops(code: bytes) -> dict:
-    """Scan an R600/R700 shader stage for KCache banks, EXP bursts, TEX_LD (op=3), and TEX_GATHER4 (op=31)."""
+    """Scan an R600/R700 shader stage for KCache banks, EXP bursts, ALU dst_rel, and TEX ops."""
     n_qwords = len(code) // 8
     clause_limit = n_qwords
+    alu_clauses = []
     tex_clauses = []
     kcache_banks = set()
     exp_burst_count = 0
@@ -684,12 +707,14 @@ def scan_r600_stage_ops(code: bytes) -> dict:
         is_alu = bool((w1 >> 29) & 1)
         if is_alu:
             addr = w0 & 0x3FFFFF
+            cnt = ((w1 >> 18) & 0x7F) + 1
             b0 = (w0 >> 22) & 0xF
             b1 = (w0 >> 26) & 0xF
             m0 = (w0 >> 30) & 0x3
             m1 = w1 & 0x3
             if addr > i:
                 clause_limit = min(clause_limit, addr)
+            alu_clauses.append((addr, cnt))
             if m0:
                 kcache_banks.add(b0)
             if m1:
@@ -711,7 +736,51 @@ def scan_r600_stage_ops(code: bytes) -> dict:
                 break
         i += 1
 
+    alu_dst_rel_count = 0
+    cemu_unsupported_op2_count = 0
+    cemu_unsupported_op2_ops: set[int] = set()
+    visited_alu = set()
+    for addr, cnt in alu_clauses:
+        if addr in visited_alu:
+            continue
+        visited_alu.add(addr)
+        q = addr
+        end = min(addr + cnt, n_qwords)
+        while q < end:
+            max_lit = -1
+            while q < end:
+                aw0, aw1 = struct.unpack_from("<II", code, q * 8)
+                s0 = aw0 & 0x1FF
+                s0_ch = (aw0 >> 10) & 3
+                s1 = (aw0 >> 13) & 0x1FF
+                s1_ch = (aw0 >> 23) & 3
+                last = (aw0 >> 31) & 1
+                is_op3 = ((aw1 >> 15) & 7) != 0
+                if s0 == 253:
+                    max_lit = max(max_lit, s0_ch)
+                if s1 == 253:
+                    max_lit = max(max_lit, s1_ch)
+                if is_op3:
+                    s2 = aw1 & 0x1FF
+                    s2_ch = (aw1 >> 10) & 3
+                    if s2 == 253:
+                        max_lit = max(max_lit, s2_ch)
+                else:
+                    op2 = (aw1 >> 7) & 0x7FF
+                    if op2 in CEMU_UNSUPPORTED_OP2 or op2 > CEMU_OP2_MAX_VALID:
+                        cemu_unsupported_op2_count += 1
+                        cemu_unsupported_op2_ops.add(op2)
+                if (aw1 >> 28) & 1:
+                    alu_dst_rel_count += 1
+                q += 1
+                if last:
+                    break
+            if max_lit >= 0:
+                q += (max_lit // 2) + 1
+
     tex_ld_count = 0
+    tex_resinfo_count = 0
+    tex_set_cubemap_idx_count = 0
     gather4_count = 0
     broken_sample_c_dref_count = 0
     visited_tex = set()
@@ -727,6 +796,10 @@ def scan_r600_stage_ops(code: bytes) -> dict:
             op = tw0 & 0x1F
             if op == 3:
                 tex_ld_count += 1
+            elif op == 4:
+                tex_resinfo_count += 1
+            elif op == 14:
+                tex_set_cubemap_idx_count += 1
             elif op == 31:
                 gather4_count += 1
             elif op in (24, 27):
@@ -744,7 +817,12 @@ def scan_r600_stage_ops(code: bytes) -> dict:
     return {
         "kcache_banks": sorted(kcache_banks),
         "exp_burst_count": exp_burst_count,
+        "alu_dst_rel_count": alu_dst_rel_count,
+        "cemu_unsupported_op2_count": cemu_unsupported_op2_count,
+        "cemu_unsupported_op2_ops": sorted(cemu_unsupported_op2_ops),
         "tex_ld_count": tex_ld_count,
+        "tex_resinfo_count": tex_resinfo_count,
+        "tex_set_cubemap_idx_count": tex_set_cubemap_idx_count,
         "gather4_count": gather4_count,
         "broken_sample_c_dref_count": broken_sample_c_dref_count,
     }
@@ -771,7 +849,12 @@ def scan_vs_exports(vs_prog: bytes) -> tuple[int, list[int]]:
     return pos_exps, param_exps
 
 
-def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) -> tuple[bytes, dict]:
+def audit_and_patch_gsh(
+    payload: bytes,
+    disasm: str = "",
+    patch: bool = True,
+    allow_gather4: bool = False,
+) -> tuple[bytes, dict]:
     """Audit a CafeGLSL GFD (.gsh) binary and optionally apply R600/Latte hardware patches."""
     errors = []
     warnings = []
@@ -930,8 +1013,8 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
                     break
         if ps_pix_fixes:
             patches.append(f"ps_exp_pix_unmask:{ps_pix_fixes}")
-    new_vs, vs_tex_fixes, vs_kc = sanitize_r600_tex_masks(bytes(vs_code))
-    new_ps, ps_tex_fixes, ps_kc = sanitize_r600_tex_masks(bytes(ps_code))
+    new_vs, vs_tex_fixes, vs_kc = sanitize_r600_tex_masks(bytes(vs_code), allow_gather4=allow_gather4)
+    new_ps, ps_tex_fixes, ps_kc = sanitize_r600_tex_masks(bytes(ps_code), allow_gather4=allow_gather4)
     vs_burst_fixes = 0
     ps_burst_fixes = 0
     vs_r123_fixes = 0
@@ -1083,6 +1166,38 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
             f"broken TEX_SAMPLE_C/LZ Dref channel (vs={vs_ops['broken_sample_c_dref_count']}, "
             f"ps={ps_ops['broken_sample_c_dref_count']})"
         )
+    vs_dst_rel_tex_hazard = (
+        vs_ops["alu_dst_rel_count"] > 0
+        and (vs_ops["tex_resinfo_count"] > 0 or vs_ops["tex_set_cubemap_idx_count"] > 0)
+    )
+    ps_dst_rel_tex_hazard = (
+        ps_ops["alu_dst_rel_count"] > 0
+        and (ps_ops["tex_resinfo_count"] > 0 or ps_ops["tex_set_cubemap_idx_count"] > 0)
+    )
+    if vs_dst_rel_tex_hazard:
+        errors.append(
+            f"VS ALU dst_rel ({vs_ops['alu_dst_rel_count']}) with TEX resinfo/cubemap_idx "
+            f"(op4={vs_ops['tex_resinfo_count']}, op14={vs_ops['tex_set_cubemap_idx_count']}) "
+            f"(Cemu 2.6 LatteDecompiler Ri/R1i/R2i GLSL compile failure)"
+        )
+    if ps_dst_rel_tex_hazard:
+        errors.append(
+            f"PS ALU dst_rel ({ps_ops['alu_dst_rel_count']}) with TEX resinfo/cubemap_idx "
+            f"(op4={ps_ops['tex_resinfo_count']}, op14={ps_ops['tex_set_cubemap_idx_count']}) "
+            f"(Cemu 2.6 LatteDecompiler Ri/R1i/R2i GLSL compile failure)"
+        )
+    if vs_ops["cemu_unsupported_op2_count"] > 0:
+        ops_hex = ",".join(f"0x{op:02x}" for op in vs_ops["cemu_unsupported_op2_ops"])
+        errors.append(
+            f"VS Cemu-unsupported R600 ALU OP2 ({vs_ops['cemu_unsupported_op2_count']} insts: {ops_hex}) "
+            f"(Cemu 2.6 'Unable to compile shader')"
+        )
+    if ps_ops["cemu_unsupported_op2_count"] > 0:
+        ops_hex = ",".join(f"0x{op:02x}" for op in ps_ops["cemu_unsupported_op2_ops"])
+        errors.append(
+            f"PS Cemu-unsupported R600 ALU OP2 ({ps_ops['cemu_unsupported_op2_count']} insts: {ops_hex}) "
+            f"(Cemu 2.6 'Unable to compile shader')"
+        )
 
     unsafe_vfetch = UNSAFE_VFETCH_RE.findall(disasm) if disasm else []
     if unsafe_vfetch:
@@ -1131,6 +1246,7 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
         "ps_exp_burst_count": ps_ops["exp_burst_count"],
         "vs_gather4_count": vs_ops["gather4_count"],
         "ps_gather4_count": ps_ops["gather4_count"],
+        "allow_gather4": allow_gather4,
         "vs_tex_raw_hazards": len(vs_tex_hazards),
         "ps_tex_raw_hazards": len(ps_tex_hazards),
         "vs_r123_collisions": vs_r123_rem,
@@ -1139,6 +1255,18 @@ def audit_and_patch_gsh(payload: bytes, disasm: str = "", patch: bool = True) ->
         "ps_push_before_alu_splits": ps_pb_rem,
         "vs_broken_sample_c_dref": vs_ops["broken_sample_c_dref_count"],
         "ps_broken_sample_c_dref": ps_ops["broken_sample_c_dref_count"],
+        "vs_alu_dst_rel_count": vs_ops["alu_dst_rel_count"],
+        "ps_alu_dst_rel_count": ps_ops["alu_dst_rel_count"],
+        "vs_tex_resinfo_count": vs_ops["tex_resinfo_count"],
+        "ps_tex_resinfo_count": ps_ops["tex_resinfo_count"],
+        "vs_tex_set_cubemap_idx_count": vs_ops["tex_set_cubemap_idx_count"],
+        "ps_tex_set_cubemap_idx_count": ps_ops["tex_set_cubemap_idx_count"],
+        "vs_dst_rel_tex_hazard": vs_dst_rel_tex_hazard,
+        "ps_dst_rel_tex_hazard": ps_dst_rel_tex_hazard,
+        "vs_cemu_unsupported_op2": vs_ops["cemu_unsupported_op2_count"],
+        "ps_cemu_unsupported_op2": ps_ops["cemu_unsupported_op2_count"],
+        "vs_cemu_unsupported_op2_ops": [f"0x{op:02x}" for op in vs_ops["cemu_unsupported_op2_ops"]],
+        "ps_cemu_unsupported_op2_ops": [f"0x{op:02x}" for op in ps_ops["cemu_unsupported_op2_ops"]],
     }
     return bytes(buf), report
 
@@ -1162,6 +1290,8 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
     push_before_alu_splits = 0
     tex_raw_hazards = 0
     broken_sample_c_dref = 0
+    dst_rel_tex_hazards = 0
+    cemu_unsupported_op2 = 0
     gpr_partition_violations = 0
     patched_pairs = 0
     size_changed = False
@@ -1231,6 +1361,26 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
             )
             if fs_rscale_bind != exp_rscale:
                 meta_errs.append(f"fs_rscale_bind={fs_rscale_bind} != expected {exp_rscale}")
+        # Verify fs_cbuf_map[17] (fs_gmem_bind: 0..13 static KCache UBO or 0x80|tb fallback usampler2D)
+        fs_gmem_bind = fs_cbuf_map[17]
+        if fs_gmem_bind != 0xFF:
+            if fs_gmem_bind & 0x80:
+                fg_tb = fs_gmem_bind & 0x7F
+                used_fs_tex = {x for x in fs_tex_map if x != 0xFF} | {
+                    (x & 0x7F) for x in fs_cbuf_map[:17] if x != 0xFF and (x & 0x80)
+                }
+                if fg_tb >= 16:
+                    meta_errs.append(f"fs_gmem_bind=0x{fs_gmem_bind:02x} tex unit out of range (>=16)")
+                elif fg_tb in used_fs_tex:
+                    meta_errs.append(f"fs_gmem_bind=0x{fs_gmem_bind:02x} collides with FS tex units {sorted(used_fs_tex)}")
+            else:
+                used_fs_ubos = {x for x in fs_cbuf_map[:17] if x != 0xFF and not (x & 0x80)}
+                if fs_rscale_bind != 0xFF:
+                    used_fs_ubos.add(fs_rscale_bind)
+                if fs_gmem_bind >= 14:
+                    meta_errs.append(f"fs_gmem_bind={fs_gmem_bind} UBO binding out of range (>=14)")
+                elif fs_gmem_bind in used_fs_ubos:
+                    meta_errs.append(f"fs_gmem_bind={fs_gmem_bind} collides with FS UBOs {sorted(used_fs_ubos)}")
         if rep["ok"]:
             if ent_vs_gprs != min(rep["vs_gprs"], 255):
                 meta_errs.append(f"entry vs_gprs={ent_vs_gprs} != gsh vs_gprs={rep['vs_gprs']}")
@@ -1269,6 +1419,10 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
             tex_raw_hazards += 1
         if rep.get("vs_broken_sample_c_dref", 0) > 0 or rep.get("ps_broken_sample_c_dref", 0) > 0:
             broken_sample_c_dref += 1
+        if rep.get("vs_dst_rel_tex_hazard", False) or rep.get("ps_dst_rel_tex_hazard", False):
+            dst_rel_tex_hazards += 1
+        if rep.get("vs_cemu_unsupported_op2", 0) > 0 or rep.get("ps_cemu_unsupported_op2", 0) > 0:
+            cemu_unsupported_op2 += 1
         if not rep.get("gpr_partition_ok", True):
             gpr_partition_violations += 1
 
@@ -1307,6 +1461,8 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
         and push_before_alu_splits == 0
         and tex_raw_hazards == 0
         and broken_sample_c_dref == 0
+        and dst_rel_tex_hazards == 0
+        and cemu_unsupported_op2 == 0
         and gpr_partition_violations == 0
     )
     return {
@@ -1324,6 +1480,8 @@ def audit_pak(pak_path: Path, patch_inplace: bool = False) -> dict:
         "push_before_alu_splits": push_before_alu_splits,
         "tex_raw_hazards": tex_raw_hazards,
         "broken_sample_c_dref": broken_sample_c_dref,
+        "dst_rel_tex_hazards": dst_rel_tex_hazards,
+        "cemu_unsupported_op2": cemu_unsupported_op2,
         "gpr_partition_violations": gpr_partition_violations,
         "zero_ubo_tex_ld_vs_unique": sorted(zero_ubo_vs_hashes),
         "error_samples": error_samples,
@@ -1334,13 +1492,18 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("gsh", type=Path, help="Path to a .gsh binary or wiiu_shaders.pak archive")
     ap.add_argument("--patch-inplace", "--patch", dest="patch_inplace", action="store_true")
+    ap.add_argument(
+        "--allow-gather4",
+        action="store_true",
+        help="Preserve TEX_GATHER4 (op=31) intact for native Wii U Latte hardware shaders (e.g. SGSR v1)",
+    )
     args = ap.parse_args()
     data = args.gsh.read_bytes()
     if data[:4] == b"WSPK":
         rep = audit_pak(args.gsh, patch_inplace=args.patch_inplace)
         print(json.dumps(rep, indent=2))
         sys.exit(0 if rep["ok"] else 1)
-    patched, rep = audit_and_patch_gsh(data, patch=args.patch_inplace)
+    patched, rep = audit_and_patch_gsh(data, patch=args.patch_inplace, allow_gather4=args.allow_gather4)
     if args.patch_inplace and patched != data:
         args.gsh.write_bytes(patched)
     print(json.dumps(rep, indent=2))

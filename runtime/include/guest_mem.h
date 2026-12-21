@@ -18,9 +18,45 @@ extern size_t   g_guest_arena_size;
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
-#define ACNH_ALWAYS_INLINE static inline __attribute__((always_inline))
+#define ACNH_ALWAYS_INLINE static __inline__ __attribute__((always_inline))
 #else
 #define ACNH_ALWAYS_INLINE static inline
+#endif
+
+// Dedicated non-character, non-integer TBAA tag for indexed guest-memory inline asm.
+// Disjoint from Cpu (x/x32/sp/sp32/mem/v) under GCC strict aliasing, while still aliasing
+// itself, all may_alias guest types (acnh_u8a/acnh_u16u/acnh_u32u/acnh_u64u), and memcpy/memset.
+#ifdef __cplusplus
+typedef struct { bool _g; } acnh_gmem_t;
+#else
+typedef struct { _Bool _g; } acnh_gmem_t;
+#endif
+
+// Optional guest VA bounds guard for bisection/debugging (zero overhead when undefined).
+#if defined(RECOMP_CHECK_GUEST_VA) || defined(TOTK_CHECK_GUEST_VA)
+#ifndef RECOMP_CHECK_VA_LO
+#ifdef HLE_BASE
+#define RECOMP_CHECK_VA_LO ((uint32_t)(HLE_BASE))
+#else
+#define RECOMP_CHECK_VA_LO 0x00400000u
+#endif
+#endif
+#ifndef RECOMP_CHECK_VA_HI
+#ifdef GUEST_HI
+#define RECOMP_CHECK_VA_HI ((uint32_t)(GUEST_HI))
+#else
+#define RECOMP_CHECK_VA_HI 0x38000000u
+#endif
+#endif
+void rt_mem_trap(uint32_t ea);
+static __inline__ __attribute__((always_inline)) void recomp_check_guest_va(uint32_t ea) {
+    if (__builtin_expect((uint32_t)(ea - RECOMP_CHECK_VA_LO) >= (uint32_t)(RECOMP_CHECK_VA_HI - RECOMP_CHECK_VA_LO), 0)) {
+        rt_mem_trap(ea);
+    }
+}
+#define RECOMP_GUARD_GUEST_VA(ea) recomp_check_guest_va((uint32_t)(ea))
+#else
+#define RECOMP_GUARD_GUEST_VA(ea) ((void)0)
 #endif
 
 ACNH_ALWAYS_INLINE void *g_ptr(uint64_t ga) {
@@ -50,20 +86,6 @@ ACNH_ALWAYS_INLINE uint32_t le_ld32(const void *p) {
     uint32_t v = *(const acnh_u32u *)p;
     return ACNH_HOST_BE ? __builtin_bswap32(v) : v;
 }
-// Indexed base+offset 32-bit LE load: emits `lwbrx %val, %mem, %ea` directly (avoids `add` + rA=0 overhead).
-ACNH_ALWAYS_INLINE uint32_t le_ld32_off(const uint8_t *mem, uint32_t ea) {
-#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
-    uint32_t val;
-    __asm__ (
-        "lwbrx %[val], %[mem], %[ea]"
-        : [val]"=r"(val)
-        : [mem]"b"(mem), [ea]"b"(ea), "m"(*(const char (*)[])mem)
-    );
-    return val;
-#else
-    return le_ld32(mem + ea);
-#endif
-}
 ACNH_ALWAYS_INLINE uint64_t le_ld64(const void *p) {
 #if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
     const uint8_t *src = (const uint8_t *)p;
@@ -79,23 +101,6 @@ ACNH_ALWAYS_INLINE uint64_t le_ld64(const void *p) {
 #else
     uint64_t v = *(const acnh_u64u *)p;
     return ACNH_HOST_BE ? __builtin_bswap64(v) : v;
-#endif
-}
-// Indexed base+offset 64-bit LE load: uses `lwbrx` directly on (mem, ea) so GCC never hoists
-// dozens of `mem + reg + off` pointers to the function prologue and spills GPRs!
-ACNH_ALWAYS_INLINE uint64_t le_ld64_off(const uint8_t *mem, uint32_t ea) {
-#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
-    uint32_t lo, hi, ea4;
-    __asm__ (
-        "lwbrx %[lo], %[mem], %[ea]\n\t"
-        "addi  %[ea4], %[ea], 4\n\t"
-        "lwbrx %[hi], %[mem], %[ea4]"
-        : [lo]"=&r"(lo), [hi]"=r"(hi), [ea4]"=&r"(ea4)
-        : [mem]"b"(mem), [ea]"b"(ea), "m"(*(const char (*)[])mem)
-    );
-    return ((uint64_t)hi << 32) | (uint64_t)lo;
-#else
-    return le_ld64(mem + ea);
 #endif
 }
 ACNH_ALWAYS_INLINE float le_ldf32(const void *p) {
@@ -114,18 +119,6 @@ ACNH_ALWAYS_INLINE double le_ldf64(const void *p) {
 ACNH_ALWAYS_INLINE void le_st8(void *p, uint8_t v)   { *(acnh_u8a *)p = v; }
 ACNH_ALWAYS_INLINE void le_st16(void *p, uint16_t v) { *(acnh_u16u *)p = ACNH_HOST_BE ? __builtin_bswap16(v) : v; }
 ACNH_ALWAYS_INLINE void le_st32(void *p, uint32_t v) { *(acnh_u32u *)p = ACNH_HOST_BE ? __builtin_bswap32(v) : v; }
-// Indexed base+offset 32-bit LE store: emits `stwbrx %val, %mem, %ea` directly (avoids `add` + rA=0 overhead).
-ACNH_ALWAYS_INLINE void le_st32_off(uint8_t *mem, uint32_t ea, uint32_t v) {
-#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
-    __asm__ (
-        "stwbrx %[val], %[mem], %[ea]"
-        : "+m"(*(char (*)[])mem)
-        : [mem]"b"(mem), [ea]"b"(ea), [val]"r"(v)
-    );
-#else
-    le_st32(mem + ea, v);
-#endif
-}
 ACNH_ALWAYS_INLINE void le_st64(void *p, uint64_t v) {
 #if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
     uint8_t *dst = (uint8_t *)p;
@@ -142,23 +135,6 @@ ACNH_ALWAYS_INLINE void le_st64(void *p, uint64_t v) {
     *(acnh_u64u *)p = ACNH_HOST_BE ? __builtin_bswap64(v) : v;
 #endif
 }
-// Indexed base+offset 64-bit LE store: avoids hoisting `mem + reg + off` pointers and spilling GPRs!
-ACNH_ALWAYS_INLINE void le_st64_off(uint8_t *mem, uint32_t ea, uint64_t v) {
-#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
-    uint32_t lo = (uint32_t)v;
-    uint32_t hi = (uint32_t)(v >> 32);
-    uint32_t ea4;
-    __asm__ (
-        "stwbrx %[lo], %[mem], %[ea]\n\t"
-        "addi   %[ea4], %[ea], 4\n\t"
-        "stwbrx %[hi], %[mem], %[ea4]"
-        : [ea4]"=&r"(ea4), "+m"(*(char (*)[])mem)
-        : [mem]"b"(mem), [ea]"b"(ea), [lo]"r"(lo), [hi]"r"(hi)
-    );
-#else
-    le_st64(mem + ea, v);
-#endif
-}
 ACNH_ALWAYS_INLINE void le_stf32(void *p, float f) {
     uint32_t u;
     memcpy(&u, &f, sizeof u);
@@ -168,6 +144,184 @@ ACNH_ALWAYS_INLINE void le_stf64(void *p, double d) {
     uint64_t u;
     memcpy(&u, &d, sizeof u);
     le_st64(p, u);
+}
+
+// ============================================================================
+// Indexed base+offset Little-Endian guest memory helpers (TBAA-disjoint from Cpu)
+// ============================================================================
+// - Mandatory `always_inline` prevents `-Os` outlining into `bl` calls.
+// - `__builtin_constant_p(ea)` fast path folds constant VAs (GOT/globals).
+// - `acnh_gmem_t` keeps Cpu loads/stores TBAA-disjoint while aliasing may_alias guest types + memcpy.
+// - `"b"` on `mem` always (forbids r0 as rA); `"b"` on BOTH `mem` and `ea` for all 64-bit helpers
+//   so `addi %[ea4], %[ea], 4` NEVER emits `addi rX, r0, 4`.
+
+static __inline__ __attribute__((always_inline)) uint16_t le_ld16_off(const uint8_t *mem, uint32_t ea) {
+    RECOMP_GUARD_GUEST_VA(ea);
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    if (__builtin_constant_p(ea)) {
+        return le_ld16(mem + ea);
+    }
+    uint32_t val;
+    __asm__ (
+        "lhbrx %[val], %[mem], %[ea]"
+        : [val]"=r"(val)
+        : [mem]"b"(mem), [ea]"r"(ea), "m"(*(const acnh_gmem_t (*)[])mem)
+    );
+    return (uint16_t)val;
+#else
+    return le_ld16(mem + ea);
+#endif
+}
+
+static __inline__ __attribute__((always_inline)) void le_st16_off(uint8_t *mem, uint32_t ea, uint16_t v) {
+    RECOMP_GUARD_GUEST_VA(ea);
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    if (__builtin_constant_p(ea)) {
+        le_st16(mem + ea, v);
+        return;
+    }
+    __asm__ (
+        "sthbrx %[val], %[mem], %[ea]"
+        : "+m"(*(acnh_gmem_t (*)[])mem)
+        : [mem]"b"(mem), [ea]"r"(ea), [val]"r"(v)
+    );
+#else
+    le_st16(mem + ea, v);
+#endif
+}
+
+static __inline__ __attribute__((always_inline)) uint32_t le_ld32_off(const uint8_t *mem, uint32_t ea) {
+    RECOMP_GUARD_GUEST_VA(ea);
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    if (__builtin_constant_p(ea)) {
+        return le_ld32(mem + ea);
+    }
+    uint32_t val;
+    __asm__ (
+        "lwbrx %[val], %[mem], %[ea]"
+        : [val]"=r"(val)
+        : [mem]"b"(mem), [ea]"r"(ea), "m"(*(const acnh_gmem_t (*)[])mem)
+    );
+    return val;
+#else
+    return le_ld32(mem + ea);
+#endif
+}
+
+static __inline__ __attribute__((always_inline)) void le_st32_off(uint8_t *mem, uint32_t ea, uint32_t v) {
+    RECOMP_GUARD_GUEST_VA(ea);
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    if (__builtin_constant_p(ea)) {
+        le_st32(mem + ea, v);
+        return;
+    }
+    __asm__ (
+        "stwbrx %[val], %[mem], %[ea]"
+        : "+m"(*(acnh_gmem_t (*)[])mem)
+        : [mem]"b"(mem), [ea]"r"(ea), [val]"r"(v)
+    );
+#else
+    le_st32(mem + ea, v);
+#endif
+}
+
+static __inline__ __attribute__((always_inline)) float le_ldf32_off(const uint8_t *mem, uint32_t ea) {
+    uint32_t u = le_ld32_off(mem, ea);
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static __inline__ __attribute__((always_inline)) void le_stf32_off(uint8_t *mem, uint32_t ea, float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    le_st32_off(mem, ea, u);
+}
+
+static __inline__ __attribute__((always_inline)) uint64_t le_ld64_off(const uint8_t *mem, uint32_t ea) {
+    RECOMP_GUARD_GUEST_VA(ea);
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    if (__builtin_constant_p(ea)) {
+        return le_ld64(mem + ea);
+    }
+    uint32_t lo, hi, ea4;
+    __asm__ (
+        "lwbrx %[lo], %[mem], %[ea]\n\t"
+        "addi  %[ea4], %[ea], 4\n\t"
+        "lwbrx %[hi], %[mem], %[ea4]"
+        : [lo]"=&r"(lo), [hi]"=r"(hi), [ea4]"=&r"(ea4)
+        : [mem]"b"(mem), [ea]"b"(ea), "m"(*(const acnh_gmem_t (*)[])mem)
+    );
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+#else
+    return le_ld64(mem + ea);
+#endif
+}
+
+static __inline__ __attribute__((always_inline)) void le_st64_off(uint8_t *mem, uint32_t ea, uint64_t v) {
+    RECOMP_GUARD_GUEST_VA(ea);
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    if (__builtin_constant_p(ea)) {
+        le_st64(mem + ea, v);
+        return;
+    }
+    uint32_t lo = (uint32_t)v;
+    uint32_t hi = (uint32_t)(v >> 32);
+    uint32_t ea4;
+    __asm__ (
+        "stwbrx %[lo], %[mem], %[ea]\n\t"
+        "addi   %[ea4], %[ea], 4\n\t"
+        "stwbrx %[hi], %[mem], %[ea4]"
+        : [ea4]"=&r"(ea4), "+m"(*(acnh_gmem_t (*)[])mem)
+        : [mem]"b"(mem), [ea]"b"(ea), [lo]"r"(lo), [hi]"r"(hi)
+    );
+#else
+    le_st64(mem + ea, v);
+#endif
+}
+
+static __inline__ __attribute__((always_inline)) void le_st64_lo32_off(uint8_t *mem, uint32_t ea, uint32_t lo) {
+    RECOMP_GUARD_GUEST_VA(ea);
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    if (__builtin_constant_p(ea)) {
+        le_st32(mem + ea, lo);
+        *(acnh_u32u *)(mem + ea + 4u) = 0u;
+        return;
+    }
+    uint32_t ea4;
+    uint32_t z = 0u;
+    __asm__ (
+        "stwbrx %[lo], %[mem], %[ea]\n\t"
+        "addi   %[ea4], %[ea], 4\n\t"
+        "stwx   %[z], %[mem], %[ea4]"
+        : [ea4]"=&r"(ea4), "+m"(*(acnh_gmem_t (*)[])mem)
+        : [mem]"b"(mem), [ea]"b"(ea), [lo]"r"(lo), [z]"r"(z)
+    );
+#else
+    le_st64(mem + ea, (uint64_t)lo);
+#endif
+}
+
+static __inline__ __attribute__((always_inline)) void le_st64_zero_off(uint8_t *mem, uint32_t ea) {
+    RECOMP_GUARD_GUEST_VA(ea);
+#if defined(__PPC__) && !defined(__PPC64__) && ACNH_HOST_BE
+    if (__builtin_constant_p(ea)) {
+        *(acnh_u32u *)(mem + ea)      = 0u;
+        *(acnh_u32u *)(mem + ea + 4u) = 0u;
+        return;
+    }
+    uint32_t ea4;
+    uint32_t z = 0u;
+    __asm__ (
+        "stwx %[z], %[mem], %[ea]\n\t"
+        "addi %[ea4], %[ea], 4\n\t"
+        "stwx %[z], %[mem], %[ea4]"
+        : [ea4]"=&r"(ea4), "+m"(*(acnh_gmem_t (*)[])mem)
+        : [mem]"b"(mem), [ea]"b"(ea), [z]"r"(z)
+    );
+#else
+    le_st64(mem + ea, 0ull);
+#endif
 }
 
 // Guest-address load/store helpers (for runtime C code).

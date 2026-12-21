@@ -5,7 +5,7 @@ runtime/include/simd.h and implemented in runtime/core/simd_ops.c.
 Zero __uint128_t, zero Clang-only builtins, 100% canonical-LE V128 safe on Big-Endian and Little-Endian.
 Covers ARMv8.0-A + Crypto + CRC32 (Switch Cortex-A57).
 """
-from lifter import COND_NAMES, Unsupported, W, X, XS, bits, extend_expr, hx, set_reg, sext
+from lifter import COND_NAMES, Unsupported, W, WS, X, XS, bits, extend_expr, hx, set_reg, sext
 
 
 def lop(name, u=0):
@@ -252,10 +252,14 @@ class SimdC:
         if imm4 == 1:  # DUP (general)
             if sz == 3 and not Q:
                 raise Unsupported('dup 1d')
+            if self.inline_mode and sz == 2:
+                return f'turbo_v_copy_dup_gen_s(&c->v[{d}], {W(n)}, {Q});'
             return f'v_copy_dup_gen(c, {Q}, {sz}, {d}, {X(n)});'
         if imm4 == 3:  # INS (general)
             if not Q:
                 raise Unsupported('ins Q')
+            if self.inline_mode and sz == 2:
+                return f'turbo_v_copy_ins_gen_s(&c->v[{d}], {W(n)}, {idx});'
             return f'v_copy_ins_gen(c, {sz}, {d}, {idx}, {X(n)});'
         if imm4 == 5:  # SMOV
             if sz >= 2 + Q:
@@ -478,6 +482,8 @@ class SimdC:
             rev = {(0, 0): (3, 'VUN_REV64'), (1, 0): (2, 'VUN_REV32'), (0, 1): (1, 'VUN_REV16')}.get((U, opc))
             if rev is None or sz >= rev[0]:
                 raise Unsupported('rev')
+            if self.inline_mode and rev[1] == 'VUN_REV64' and sz == 2:
+                return f'turbo_v_un_rev64_32(&c->v[{d}], &c->v[{n}], {Q});'
             return f'v_un(c, {rev[1]}, {Q}, {sz}, {d}, {n});'
         if sz == 3 and not Q and opc not in (0b10010, 0b10100, 0b10011):
             raise Unsupported('misc 1d')
@@ -497,6 +503,8 @@ class SimdC:
                     raise Unsupported('cnt size')
                 return same(lop('CNT'), 0, ne, d, n)
             if sz == 0:
+                if self.inline_mode:
+                    return f'turbo_v_un_not(&c->v[{d}], &c->v[{n}], {Q});'
                 return f'v_un(c, VUN_NOT, {Q}, 3, {d}, {n});'
             if sz == 1:
                 return same(lop('RBIT'), 0, lanes(Q, 0), d, n)
@@ -591,6 +599,8 @@ class SimdC:
             if U:
                 if scalar:
                     raise Unsupported('scalar fsqrt')
+                if self.inline_mode and not sz:
+                    return f'hot_v_fsqrt_s(c, {Q}, {d}, {n});'
                 return f'v_fop_{F}(c, FOP_SQRT, {Q}, {d}, {n}, {n});'
             if not scalar:
                 raise Unsupported('vector frecpx')
@@ -606,6 +616,8 @@ class SimdC:
         if opc in (0b11010, 0b11011) or (opc == 0b11100 and not a_):  # FCVT[NPMZA][SU]
             rm = {(0b11010, 0): 0, (0b11010, 1): 1, (0b11011, 0): 2, (0b11011, 1): 3, (0b11100, 0): 4}[(opc, a_)]
             if scalar:
+                if self.inline_mode and not sz and rm == 3:
+                    return f'v_set32(&c->v[{d}], (uint32_t)turbo_f32_toint_fast(v_getf32(&c->v[{n}], 0), 3, 32, {U}));'
                 return f'fp_scalar_toint_{F}(c, {rm}, 0, {U}, {d}, {n});'
             return f'v_ftoint_{F}(c, {rm}, 0, {U}, {Q}, {d}, {n});'
         if opc == 0b11100:  # URECPE / URSQRTE
@@ -946,6 +958,8 @@ class SimdC:
             rm = 4
         else:
             rm = (0, 1, 2, 3)[rmode]
+        if self.inline_mode and not t and rm == 3:
+            return set_reg(sf, d, f'turbo_f32_toint_fast(v_getf32(&c->v[{n}], 0), 3, {ib}, {opc & 1})')
         return set_reg(sf, d, f'fp_toint_{F}(c, {rm}, 0, {ib}, {opc & 1}, {n})')
 
     # ------------------------------------------------------------ loads / stores
@@ -1041,8 +1055,10 @@ class SimdC:
                 rm, option, S = bits(w, 16, 5), bits(w, 13, 3), bits(w, 12, 1)
                 if option not in (2, 3, 6, 7):
                     raise Unsupported('ldst simd reg option')
-                ea = f'(uint32_t)({XS(rn)} + {extend_expr(rm, option, scale if S else 0)})'
                 if self.inline_mode:
+                    sh = scale if S else 0
+                    idx_e = f'({W(rm)} << {sh})' if sh else W(rm)
+                    ea = f'({WS(rn)} + {idx_e})'
                     return (self._vld if L else self._vst)(scale, rt, ea)
                 ea64 = f'{XS(rn)} + {extend_expr(rm, option, scale if S else 0)}'
                 return f'v_{"ld" if L else "st"}(c, {scale}, {rt}, {ea64});'
@@ -1100,6 +1116,10 @@ class SimdC:
                 else:
                     fn = 'v_ld' if L else 'v_st'
                     acc = ' '.join(f'{fn}(c, {scale}, {r}, ea + {i * step});' for i, r in enumerate(regs))
+            elif self.inline_mode and selem == 2 and rpt == 1 and Q == 0 and sz == 2:
+                mem_e = 'mem' if self.turbo_mem else 'c->mem'
+                rt2 = (rt + 1) & 31
+                acc = f'turbo_v_{"ld" if L else "st"}2_2s({mem_e}, (uint32_t)ea, &c->v[{rt}], &c->v[{rt2}]);'
             else:
                 acc = f'sl_{"ldm" if L else "stm"}(c, {Q}, {sz}, {selem}, {rpt}, {rt}, ea);'
         else:  # single structure
@@ -1110,7 +1130,11 @@ class SimdC:
                 if not L or S:
                     raise Unsupported('ldnr')
                 total = selem << sz
-                acc = f'sl_ldr(c, {Q}, {sz}, {selem}, {rt}, ea);'
+                if self.inline_mode and selem == 1 and sz == 2:
+                    mem_e = 'mem' if self.turbo_mem else 'c->mem'
+                    acc = f'turbo_v_ld1r_s({mem_e}, (uint32_t)ea, &c->v[{rt}], {Q});'
+                else:
+                    acc = f'sl_ldr(c, {Q}, {sz}, {selem}, {rt}, ea);'
             else:
                 if scale == 0:
                     idx = (Q << 3) | (S << 2) | sz
@@ -1135,7 +1159,10 @@ class SimdC:
                         acc = f'hot_v_{"ld" if L else "st"}1(c, {scale}, {idx}, {rt}, (uint32_t)ea);'
                 else:
                     acc = f'sl_{"lds" if L else "sts"}(c, {scale}, {selem}, {idx}, {rt}, ea);'
-        parts = [f'uint64_t ea = {base};', acc]
+        if self.turbo_mem and not post:
+            parts = [f'uint32_t ea = (uint32_t){base};', acc]
+        else:
+            parts = [f'uint64_t ea = {base};', acc]
         if post:
             dst = 'c->sp' if rn == 31 else f'c->x[{rn}]'
             parts.append(f'{dst} = ea + {total};' if rm == 31 else f'{dst} = ea + {X(rm)};')

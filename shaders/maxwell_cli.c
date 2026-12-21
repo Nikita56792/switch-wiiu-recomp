@@ -11,6 +11,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 #include "shader.h"
 #include "yaz0.h"
@@ -437,14 +440,39 @@ static bool mark_seen(uint64_t hash, int stage) {
 static void mkdir_p(const char *path) {
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+    size_t len = strlen(tmp);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+        if (len == 3 && tmp[1] == ':') break;
+        tmp[--len] = 0;
+    }
+    char *start = tmp;
+    if (isalpha((unsigned char)start[0]) && start[1] == ':') {
+        start += 2;
+    }
+    if (*start == '/' || *start == '\\') {
+        start++;
+    }
+    for (char *p = start; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
             *p = 0;
-            mkdir(tmp, 0755);
-            *p = '/';
+            if (tmp[0]) {
+#ifdef _WIN32
+                _mkdir(tmp);
+#else
+                mkdir(tmp, 0755);
+#endif
+            }
+            *p = saved;
         }
     }
-    mkdir(tmp, 0755);
+    if (tmp[0]) {
+#ifdef _WIN32
+        _mkdir(tmp);
+#else
+        mkdir(tmp, 0755);
+#endif
+    }
 }
 
 static const char *g_scan_outdir = NULL;
@@ -523,16 +551,18 @@ static void scan_bnsh_at(const uint8_t *d, size_t n, size_t b, const char *rel_f
 
 static void scan_bahs_at(const uint8_t *d, size_t n, size_t b, const char *rel_file) {
     // Nintendo agl BAHS v9 (.sharcb) archive:
-    //   +0x00: "BAHS", +0x04: ver (9), +0x08: fileSize, +0x18: gpuPoolSize, +0x1C: gpuPoolOffset
-    //   +0x1150: binary section header (sec_sz, sec_cnt), entries starting at +0x1158
-    if (b + 0x1158 > n || rd32(d, b + 4) != 9u) return;
+    //   +0x00: "BAHS", +0x04: ver (9), +0x08: fileSize, +0x14: binBase, +0x18: gpuPoolSize, +0x1C: gpuPoolOffset
+    //   +(binBase + 0x150): binary section header (sec_sz, sec_cnt), entries starting at +(binBase + 0x158)
+    if (b + 0x20 > n || rd32(d, b + 4) != 9u) return;
     size_t fsz = rd32(d, b + 8);
+    size_t bin_base = rd32(d, b + 0x14);
     size_t gpu_sz = rd32(d, b + 0x18);
     size_t gpu_off = rd32(d, b + 0x1C);
-    if (fsz < 0x1158 || b + fsz > n) return;
-    if (gpu_off < 0x1158 || gpu_off > fsz || gpu_sz > fsz - gpu_off) return;
+    if (fsz < 0x100 || b + fsz > n) return;
+    if (bin_base > fsz || fsz - bin_base < 0x158) return;
+    size_t sec_off = bin_base + 0x150;
+    if (gpu_off < sec_off + 8 || gpu_off > fsz || gpu_sz > fsz - gpu_off) return;
 
-    size_t sec_off = 0x1150;
     size_t sec_sz = rd32(d, b + sec_off);
     uint32_t sec_cnt = rd32(d, b + sec_off + 4);
     if (sec_sz < 8 || sec_off + sec_sz > gpu_off) return;
@@ -711,7 +741,9 @@ static int cmd_scan(int argc, char **argv) {
         }
     }
     fclose(g_scan_index);
-    fprintf(stdout, "{\"extracted_unique\":%zu,\"index\":\"%s\"}\n", g_seen_n, idx_path);
+    fprintf(stdout, "{\"extracted_unique\":%zu,\"index\":", g_seen_n);
+    json_escape(stdout, idx_path);
+    fprintf(stdout, "}\n");
     return 0;
 }
 

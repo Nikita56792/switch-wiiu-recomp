@@ -1,4 +1,4 @@
-// Guest AArch64 CPU state and PPC32-BE / GCC 15.2 portable helpers for statically recompiled ACNH v1.0.0.
+// Guest AArch64 CPU state and PPC32-BE / GCC 15.2 portable helpers for switch-wiiu-recomp.
 // Zero __uint128_t, zero Clang-only builtins, 100% Big-Endian safe V128 canonical-LE representation.
 #pragma once
 #include <setjmp.h>
@@ -14,9 +14,21 @@ typedef struct __attribute__((aligned(16))) V128 {
     uint8_t b[16];
 } V128;
 
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+typedef struct { uint32_t hi, lo; } CpuReg32;
+#else
+typedef struct { uint32_t lo, hi; } CpuReg32;
+#endif
+
 typedef struct __attribute__((aligned(16))) Cpu {
-    uint64_t x[32];          // x0-x30 (x[31] unused; sp is separate)
-    uint64_t sp;             // 256
+    __extension__ union {
+        uint64_t x[32];      // x0-x30 (x[31] unused; sp is separate)
+        CpuReg32 x32[32];    // 32-bit half-word views (zero-UB union access)
+    };
+    __extension__ union {
+        uint64_t sp;         // 256
+        CpuReg32 sp32;       // 256: 32-bit half-word view of sp
+    };
     uint64_t pc;             // 264: target for indirect dispatch
     uint64_t nzcv;           // 272: flags in bits 31..28
     uint64_t tpidr;          // 280
@@ -28,7 +40,38 @@ typedef struct __attribute__((aligned(16))) Cpu {
     uint64_t fpcr;
     uint64_t fpsr;
     V128     v[32];          // 512 bytes
+    uint64_t excl_val_hi;    // 848 (PPC32) / 864 (64-bit): per-CPU LDXP/STXP upper word (appended to preserve hot_0 ABI)
 } Cpu;
+
+#if !defined(__cplusplus)
+_Static_assert(sizeof(CpuReg32)         == 8u,   "CpuReg32 size mismatch");
+_Static_assert(offsetof(Cpu, x)         == 0u,   "Cpu.x offset changed");
+_Static_assert(offsetof(Cpu, x32)       == 0u,   "Cpu.x32 offset changed");
+_Static_assert(offsetof(Cpu, sp)        == 256u, "Cpu.sp offset changed");
+_Static_assert(offsetof(Cpu, sp32)      == 256u, "Cpu.sp32 offset changed");
+_Static_assert(offsetof(Cpu, pc)        == 264u, "Cpu.pc offset changed");
+_Static_assert(offsetof(Cpu, nzcv)      == 272u, "Cpu.nzcv offset changed");
+_Static_assert(offsetof(Cpu, tpidr)     == 280u, "Cpu.tpidr offset changed");
+_Static_assert(offsetof(Cpu, tpidrro)   == 288u, "Cpu.tpidrro offset changed");
+_Static_assert(offsetof(Cpu, excl_addr) == 296u, "Cpu.excl_addr offset changed");
+_Static_assert(offsetof(Cpu, excl_val)  == 304u, "Cpu.excl_val offset changed");
+_Static_assert(offsetof(Cpu, mem)       == 312u, "Cpu.mem offset changed");
+#if defined(UINTPTR_MAX) && (UINTPTR_MAX == 0xFFFFFFFFu)
+_Static_assert(offsetof(Cpu, thread)      == 316u, "Cpu.thread PPC32 offset changed");
+_Static_assert(offsetof(Cpu, fpcr)        == 320u, "Cpu.fpcr PPC32 offset changed");
+_Static_assert(offsetof(Cpu, fpsr)        == 328u, "Cpu.fpsr PPC32 offset changed");
+_Static_assert(offsetof(Cpu, v)           == 336u, "Cpu.v PPC32 offset changed");
+_Static_assert(offsetof(Cpu, excl_val_hi) == 848u, "Cpu.excl_val_hi PPC32 offset mismatch");
+_Static_assert(sizeof(Cpu)                == 864u, "sizeof(Cpu) PPC32 mismatch");
+#elif defined(UINTPTR_MAX) && (UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFull)
+_Static_assert(offsetof(Cpu, thread)      == 320u, "Cpu.thread 64-bit offset changed");
+_Static_assert(offsetof(Cpu, fpcr)        == 328u, "Cpu.fpcr 64-bit offset changed");
+_Static_assert(offsetof(Cpu, fpsr)        == 336u, "Cpu.fpsr 64-bit offset changed");
+_Static_assert(offsetof(Cpu, v)           == 352u, "Cpu.v 64-bit offset changed");
+_Static_assert(offsetof(Cpu, excl_val_hi) == 864u, "Cpu.excl_val_hi 64-bit offset mismatch");
+_Static_assert(sizeof(Cpu)                == 880u, "sizeof(Cpu) 64-bit mismatch");
+#endif
+#endif
 
 typedef void (*GuestFn)(Cpu *);
 
@@ -45,7 +88,7 @@ void     rt_udf(Cpu *c, uint64_t pc) __attribute__((noreturn));
 uint64_t rt_ticks(void);
 
 // No-op profiler hook in release builds (keeps PPC code compact)
-#ifdef ACNH_ENABLE_FNPROF
+#if defined(RECOMP_ENABLE_FNPROF) || defined(TOTK_ENABLE_FNPROF) || defined(ACNH_ENABLE_FNPROF)
 extern volatile int g_fnprof;
 void fnprof_hit(uint64_t addr, Cpu *c);
 #define FN_ENTER(a) do { if (__builtin_expect(g_fnprof, 0)) fnprof_hit((a), c); } while (0)
@@ -54,14 +97,13 @@ void fnprof_hit(uint64_t addr, Cpu *c);
 #endif
 
 // ---- fast indexed Little-Endian guest memory loads/stores using c->mem
-// On PPC32-BE, __builtin_bswap32(*(const acnh_u32u *)(c->mem + (uint32_t)(a))) compiles to a single `lwbrx`!
 #define LD8(a)     (*(const acnh_u8a *)(c->mem + (uint32_t)(a)))
-#define LD16(a)    le_ld16(c->mem + (uint32_t)(a))
-#define LD32(a)    le_ld32(c->mem + (uint32_t)(a))
+#define LD16(a)    le_ld16_off(c->mem, (uint32_t)(a))
+#define LD32(a)    le_ld32_off(c->mem, (uint32_t)(a))
 #define LD64(a)    le_ld64_off(c->mem, (uint32_t)(a))
 #define ST8(a, v)  (*(acnh_u8a *)(c->mem + (uint32_t)(a)) = (uint8_t)(v))
-#define ST16(a, v) le_st16(c->mem + (uint32_t)(a), (uint16_t)(v))
-#define ST32(a, v) le_st32(c->mem + (uint32_t)(a), (uint32_t)(v))
+#define ST16(a, v) le_st16_off(c->mem, (uint32_t)(a), (uint16_t)(v))
+#define ST32(a, v) le_st32_off(c->mem, (uint32_t)(a), (uint32_t)(v))
 #define ST64(a, v) le_st64_off(c->mem, (uint32_t)(a), (uint64_t)(v))
 
 static inline V128 ld128_c(const Cpu *c, uint64_t a) {

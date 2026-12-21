@@ -1,6 +1,6 @@
 # Translating Nintendo Switch NVN (Maxwell) to Wii U GX2 (Latte / R700)
 
-This guide is a production engineering reference distilled from `acnh-wiiu-recomp` (**`Wave W.10.5-safe`**) and `totk-wiiu-recomp` (**Active WIP**) for translating a modern Nintendo Switch **NVN** (NVIDIA Tegra X1 / Maxwell GM20B) graphics workload onto Nintendo Wii U **GX2** (AMD Latte / TeraScale 2 R700) running on a Big-Endian 3-core Espresso PowerPC 750CL CPU.
+This guide is a production engineering reference distilled from `acnh-wiiu-recomp` (**`Wave W.10.5-safe`**) and `totk-wiiu-recomp` (**Active WIP — Retail `856 MiB` `10/10` Twin Gates PASS**, **22,430 / 22,430 audited 3D shaders**) for translating a modern Nintendo Switch **NVN** (NVIDIA Tegra X1 / Maxwell GM20B) graphics workload onto Nintendo Wii U **GX2** (AMD Latte / TeraScale 2 R700) running on a Big-Endian 3-core Espresso PowerPC 750CL CPU.
 
 Every architectural choice, invariant, and workaround documented here reflects real hardware failures encountered and resolved on retail Wii U silicon and Cemu 2.6.
 
@@ -63,7 +63,7 @@ Asynchronous replay introduces two subtle use-after-free (UAF) and ordering haza
 Guest Switch vertex and index buffers reside in Little-Endian guest memory. Naively byte-swapping every vertex stream on Espresso's CPU per draw call burns milliseconds of Core 0 time and thrashes DDR3 bandwidth. Instead, exploit Latte's hardware vertex/index endianness conversion together with a Foreground Bucket (`MEM_BASE_HEAP_FG`) cache:
 
 - **Hardware-Assisted Raw-LE Streaming**:
-  - When generating a `GX2FetchShader` (`gx2_fetch_shader_get_ex`), precompute per-stream `StreamSwapInfo` (`VboSwapField` runs) once per `FetchCacheEntry`. Formats supported directly by Latte's hardware endian swap (`ENDIAN_SWAP_8_IN_16`, `ENDIAN_SWAP_8_IN_32`, or 8-bit `ENDIAN_SWAP_NONE`) can be uploaded as raw LE bytes without CPU byte-swapping.
+  - When generating a `GX2FetchShader` (`gx2_fetch_shader_get_ex`), precompute per-stream `StreamSwapInfo` (`VboSwapField` runs, sized with **`VBO_SWAP_FIELDS_MAX = 16`** to cover complex open-world multi-attribute vertex declarations without overflow) once per `FetchCacheEntry`. Formats supported directly by Latte's hardware endian swap (`ENDIAN_SWAP_8_IN_16`, `ENDIAN_SWAP_8_IN_32`, or 8-bit `ENDIAN_SWAP_NONE`) can be uploaded as raw LE bytes without CPU byte-swapping.
   - Only mixed-width or non-native packed formats fall back to precomputed field-level swap passes.
 - **Foreground Bucket (`~29.7 MiB`) Placement & Pressure Scaling**:
   - Static and semi-static vertex/index buffers (`>= 1024 B`) are cached in the Foreground Bucket (keeping MEM2 free for textures, shaders, and audio) with dynamic budget scaling:
@@ -103,26 +103,34 @@ Wii U has no JIT shader compiler suitable for translating thousands of Maxwell b
        └──► 4b. pack_cb1.py → wiiu_shader_cb1.bin ('WCB1', sorted compiler-constant sidecar)
 ```
 
-In production on `acnh-wiiu-recomp`, this pipeline compiles, audits, and packs **7,459 VS/FS shader pairs** and **5,106 CB1 constant blocks** with **0 audit errors**.
+In production across `acnh-wiiu-recomp` (**7,459 VS/FS shader pairs**, 5,106 CB1 blocks) and `totk-wiiu-recomp` (**22,430 / 22,430 audited 3D shaders**, **0 `r600_audit.py` errors across 22,740 packed entries**), this pipeline achieves 100% static audit compliance.
 
-### 2.2 Static R600/R700 Verification & Auto-Patching Rules (`r600_audit.py`)
+### 2.2 Static R600/R700 Verification, Shader Correctness & Auto-Patching Rules (`maxwell_to_latte.py` & `r600_audit.py`)
 
-CafeGLSL targets the official Wii U GPU compiler, but translated Maxwell GLSL routinely triggers subtle TeraScale 2 microcode hazards that execute fine in emulators yet hard-hang real Latte silicon (or vice versa). `r600_audit.py` enforces the following build-time gates on every `.gsh` binary:
+CafeGLSL targets the official Wii U GPU compiler, but translated Maxwell GLSL routinely triggers subtle TeraScale 2 microcode hazards and HDR/MRT semantic bugs that execute fine in emulators yet corrupt visuals or hard-hang real Latte silicon (or vice versa). `maxwell_to_latte.py` and `r600_audit.py` enforce the following build-time transformations and gates on every `.gsh` binary:
 
 1. **Zero Constant-Buffer `VFETCH` on `RID:128..159` (Real Latte Hang Prevention)**:
    - Regex check: `\bVFETCH\b.*\bRID:(?:12[89]|1[345]\d)\b`.
    - When a GLSL uniform block is dynamically indexed (or exceeds R700 KCache limits), CafeGLSL emits vertex-fetch instructions targeting constant-buffer resource IDs `128..159`, which reliably hangs retail Wii U hardware.
-   - **Fix**: `maxwell_to_latte.py` detects dynamic-indexed cbufs and Maxwell Global Memory (`GMem`) buffers and promotes them to `GX2_SURFACE_FORMAT_UINT_R32_G32_B32_A32` 2D textures (`256×16` for cbufs, `256×256` for GMem) fetched via `texelFetch()`. In `ShaderPakEntry`, bit 7 (`SHADER_PAK_BIND_TEX_FLAG = 0x80`) in `vs_cbuf_map`, `fs_cbuf_map`, or `vs_gmem_bind` instructs the runtime to bind the buffer as a 2D texture at slot `val & 0x7F` instead of a GX2 UBO.
-2. **Zero `ELSE` Opcodes & Control-Flow Stack Limits**:
-   - `r600_audit.py` audits `\bELSE\b` opcodes and `ALU_PUSH_BEFORE` nesting. Structured lowering in `maxwell_to_latte.py` avoids hazardous nested `ELSE` emissions that corrupt R700 active-mask stacks on Latte.
-   - Hard limits enforced both offline and at runtime (`L7`):
-     - Combined `VS GPR + PS GPR <= 248` (recorded per shader in `vs_gprs` / `ps_gprs`).
-     - Control-flow stack depth `<= 256` (recorded in `vs_stack` / `ps_stack`).
-     - Active `CF_ALU` KCache bank telemetry verified against bound UBO slots.
-3. **GFD (`Gfx2` / `BLK{`) Register & Microcode Auto-Patches**:
+   - **Fix**: `maxwell_to_latte.py` detects dynamic-indexed cbufs and Maxwell Global Memory (`GMem`) buffers and lowers provably static FS `GMem` loads directly to a compile-time KCache `FsGMem` UBO (`fs_cbuf_map[17]`, consuming **0 texture units**), while promoting remaining dynamic cbufs/GMem to `GX2_SURFACE_FORMAT_UINT_R32_G32_B32_A32` 2D textures (`256×16` for cbufs, `256×256` for GMem) fetched via `texelFetch()`. In `ShaderPakEntry`, bit 7 (`SHADER_PAK_BIND_TEX_FLAG = 0x80`) in `vs_cbuf_map`, `fs_cbuf_map`, or `vs_gmem_bind` instructs the runtime to bind the buffer as a 2D texture at slot `val & 0x7F` instead of a GX2 UBO.
+2. **HDR Output Sanitization (`NEW_CLAMP`) & Static Integer Provenance (`int_regs`)**:
+   - **`NEW_CLAMP` (`_latte_sanitize_c0`):** Always sanitize floating-point HDR/G-buffer outputs with `(x == x) ? clamp(x, -65000.0, 65000.0) : 0.0` rather than a `SETGT_DX10`-style threshold test that zeroes any channel with `|x| > 65000`. Zeroing overflowing channels causes severe single-channel color blowouts (for example, bright orange torchlight turning neon cyan `#50FFFF` when `R` exceeds `65000` and collapses to `0` while `G`/`B` survive). Clamping preserves bright hues while scrubbing `NaN` (`x != x`) cleanly to `0.0`.
+   - **Static Integer `as_f(rN)` Provenance Bypass (`int_regs`) + Tightened `has_color_write`/`has_mrt_write`:** Fragment shaders writing MRT outputs (`c0..c7`) often pack integer IDs, masks, or half-float bit patterns through `as_f(rN)` registers. Running `_latte_sanitize_c0` on integer/bit-packed channels flushes small integers (`1..0x007FFFFF`) to `0` under FTZ and clamps bitmasks `>= 0x477DE800`. `prune_latte_nan_guards_in_body()` tracks MAY-be-integer provenance (`int_regs`) across CFG joins (joining by union on `if`/`else` and preserving updates across lowered `if (pc == N)` cases) and skips `_latte_sanitize_c0` on proven integer/bit-packed outputs while tightening `has_color_write` (`c[0-7][0-3]`) and `has_mrt_write` (`c[1-7][0-3]`) so 3D MRT passes are never misclassified as 2D UI shaders.
+3. **Latte Sampler Dimension Lowerings & 16-TMU Overflow Protection (`_lower_latte_sampler_dims`)**:
+   - Latte GX2 lacks native hardware equivalents for several Maxwell sampler dimensions. `maxwell_to_latte.py` lowers them 1:1 with `gx2_textures.c` (after DRS `uvs()` analysis so promoted textures are never mistaken for DRS-scaled 2D RTs):
+     - `samplerCubeArray[Shadow]` → `samplerCube[Shadow]` (drops 4th array-layer component, synthesizes `ivec3(textureSize(...), 1)`).
+     - `sampler2DMS` / `isampler2DMS` / `usampler2DMS` → `sampler2D` / `isampler2D` / `usampler2D` (resolved 1× LOD 0 `texelFetch`).
+     - `sampler1D[Shadow]` → `sampler2D[Shadow]` (promoted to `N×1` 2D texture sampled at `v = 0.5`).
+   - Enforces GX2's 16-TMU ceiling (`SHADER_PAK_MAX_TEX == 16`), reserving slots for dynamic-cbuf textures first and prioritizing cubemaps and deferred lighting prepass samplers over secondary `sampler2D` slots if a shader exceeds 16 samplers.
+4. **Zero `ELSE`, CF Stack Scalarization, `CEMU_UNSUPPORTED_OP2` & Control-Flow Limits**:
+   - `scalarize_cf_stacks()` rewrites Maxwell `ssy`/`pbk`/`pcnt` arrays into branchless `uvec4` shift registers, eliminating R600 ALU `dst_rel == 1` (`MOVA_INT` + relative GPR writes) that crash Cemu 2.6 when combined with `TEX_RESINFO`/`TEX_SET_CUBEMAP_INDEX`.
+   - `_sanitize_cemu_uint_pred_cmps()` rewrites unsigned `<`/`<=`/`>`/`>=` predicate comparisons via the exact bijection `int(u ^ 0x80000000u)` so CafeGLSL never emits Cemu-unsupported R600 ALU OP2 `PRED_SETGT_UINT` (`0x1E`) or `PRED_SETGE_UINT` (`0x1F`), verified statically by `r600_audit.py`'s `CEMU_UNSUPPORTED_OP2` scanner.
+   - `_transform_lmem_for_r600()` packs `uint lmem[256]` into 4-wide `uvec4 lmem[64..16]` on register-allocation / `MEM_SCRATCH` pressure.
+   - Hard limits enforced both offline and at runtime (`L7`): combined `VS GPR + PS GPR <= 248`, CF stack depth `<= 256`, and verified active `CF_ALU` KCache banks.
+5. **GFD (`Gfx2` / `BLK{`) Register & Microcode Auto-Patches**:
    - **MRT `cb_shader_control` (`0x2823C`) vs `cb_shader_mask`**: Auto-patched whenever a fragment shader writes `>= 2` render targets so every exported color target bit is enabled in the Latte Color Block.
-   - **SPI VS/PS Interface Alignment**: Enforces `num_spi_vs_out_id <= 10` matching `ceil(n_exports / 4)`, matches `num_spi_ps_input_cntl` to `spi_ps_in_control_0 & 0x3F`, and patches `FRONT_FACE_ENA` interpolation control slots to `0x780`.
-   - **TEX Clause Mask Sanitization**: Patches `TEX_SAMPLE*` instructions with `SRC_SEL == 7` (`SQ_SEL_MASK`) to `0` (`SQ_SEL_X`) and repairs `TEX_SAMPLE_C_L` coordinate swizzles that corrupt shadow sampling on real hardware.
+   - **SPI VS/PS Interface Alignment**: Enforces `num_spi_vs_out_id <= 10` matching `ceil(n_exports / 4)`, matches `num_spi_ps_input_cntl` to `spi_ps_in_control_0 & 0x3F`, aligns `noperspective` VS/PS varyings, and patches `FRONT_FACE_ENA` interpolation control slots to `0x780`.
+   - **TEX Clause Mask Sanitization**: Patches `TEX_SAMPLE*` instructions with `SRC_SEL == 7` (`SQ_SEL_MASK`) to `0` (`SQ_SEL_X`), preserves `TEX_GATHER4` when `--allow-gather4` is set for native hardware shaders, and repairs `TEX_SAMPLE_C_L` coordinate swizzles that corrupt shadow sampling on real hardware.
    - **`EXP` / `EXP_DONE` Burst Expansion (`expand_r600_exp_burst`)**: Expands R600 export instructions with `BURST_COUNT > 0` into individual `burst=0` exports, inserts a `CF_NOP` after `EOP` if needed to preserve 16-byte (2-qword) clause alignment, and relocates all ALU/TEX/VTX clause addresses and CF branch targets (`0x04..0x12`). This produces 100% identical behavior on real Latte while fixing Cemu's `LatteDecompiler` omitting tail export slots on macOS/MoltenVK.
    - Every patched entry sets `SHADER_PAK_FLAG_R600_PATCHED (1 << 7)` so the runtime validator refuses unverified binaries.
 
@@ -173,6 +181,8 @@ On retail Wii U, Espresso's L1/L2 caches are **not** hardware-snooped by Latte's
 | **Forbidden Primitives** | **Never** use `DCFlushRange` (evicts valid lines from L1/L2 unnecessarily, hurting subsequent reads) or bare `eieio` (does not guarantee store visibility to non-coherent DMA/GPU masters on 750CL). | Skipping `GX2Invalidate` leaves Cemu reading stale GPU textures/UBOs even if guest RAM is up to date. |
 
 > **Rule of Thumb**: Gate the fast `dcbst`/`DCStoreRange` + deferred `sync` path strictly on real Wii U hardware detection (`g_gx2_is_real_wiiu`), while keeping `GX2Invalidate(CPU_*)` active on Cemu.
+>
+> **Real-Wii-U `CB|TEX` & `DB|TEX` Invalidation + ProcUI Foreground-Epoch Tracking:** Whenever a shader samples a texture that was recently rendered as a color or depth target, real Latte silicon requires paired **`GX2Invalidate(COLOR_BUFFER | TEXTURE)` (`CB|TEX`)** or **`GX2Invalidate(DEPTH_BUFFER | TEXTURE)` (`DB|TEX`)** barriers — invalidating `COLOR_BUFFER`/`DEPTH_BUFFER` alone without `TEXTURE` leaves stale L1/L2 texture-cache lines on real hardware. Pair this with a monotonic **ProcUI foreground-epoch counter** stamped onto resident MEM1/FG surface caches so any pending upload or descriptor cached before a HOME suspend/resume cycle is unambiguously detected and re-synced across foreground epochs.
 
 ### 3.2 Mandatory `GX2Invalidate(CB | DB)` Before `GX2Flush` on ProcUI HOME Release
 
@@ -339,11 +349,20 @@ Because Cemu tolerates many violations that hard-lock or corrupt retail Wii U si
 
 ---
 
+### 5.5 Open-World Texture Format & Fallback Parity (`2D_ARRAY`/`CUBE`/`3D`, `BC1_RGB`/`RGB9E5F` `alpha_one`)
+
+Large open-world Switch engines bind heterogeneous sampler arrays, volumetric fog/LUT 3D textures, reflection cubemaps, and RGB-only compressed/HDR formats alongside standard `2D` assets. Two GX2 backend contracts prevent silent GPU hangs and alpha/lighting corruption:
+
+1. **Dimension-Matched Fallback Textures (`2D_ARRAY`, `CUBE`, `3D`, `2D`):** Never bind a `GX2_SURFACE_DIM_TEXTURE_2D` dummy texture to a shader unit declared as `sampler2DArray`, `samplerCube`, or `sampler3D` when a descriptor slot is unbound or evicted. Maintain dedicated dimension-matched `1×1` fallback textures (`2D`, `2D_ARRAY`, `CUBE`, `3D`) in `gx2_textures.c` so Latte's `SQ_TEX_RESOURCE_WORD0` `DIM` field always matches the shader's `TEX` instruction type (`0` `fb-tex` mismatches and zero hardware sampler faults).
+2. **`BC1_RGB` & `RGB9E5F` `alpha_one` CompMap Rule:** Switch `BC1_RGB` (opaque DXT1 without 1-bit alpha) and shared-exponent `RGB9E5F` HDR textures guarantee `alpha == 1.0` on Maxwell. On Latte GX2, force `SQ_SEL_1` (`GX2_COMP_SEL_1`) in the W channel of the texture's `compMap` (`alpha_one`) for `BC1_RGB` and `RGB9E5F` surfaces so punch-through / metallic / sky-radiance shaders never read `0.0` alpha from 3-channel formats.
+
+---
+
 ## 6. Production Checklist for New NVN → GX2 Ports
 
-1. **Pin `gx2.rpl` to Core 0**: Never invoke GX2 from guest render workers; couple a bounded descriptor ring with FIFO `desc_tail` snapshots and verify under host TSan/ASan.
-2. **Audit Every Shader Offline**: Block `VFETCH RID:128..159`, `ELSE`, and GPR/stack overflows in CI (`r600_audit.py`), expand `EXP` bursts for Cemu parity, and stream `.pak` indices in `<= 64 KiB` chunks.
-3. **Respect Real-Silicon Coherency**: Use `dcbz`/`dcbst` or `DCStoreRange` + single `sync` on real Wii U, keep `GX2Invalidate(CPU_*)` on Cemu, and always flush `GX2Invalidate(CB | DB)` **before** `GX2Flush` on ProcUI release.
+1. **Pin `gx2.rpl` to Core 0**: Never invoke GX2 from guest render workers; couple a bounded descriptor ring with FIFO `desc_tail` snapshots, `VBO_SWAP_FIELDS_MAX = 16`, and verify under host TSan/ASan.
+2. **Audit Every Shader Offline**: Block `VFETCH RID:128..159`, `ELSE`, `dst_rel`+`TEX` hazards, `CEMU_UNSUPPORTED_OP2`, and GPR/stack overflows in CI (`r600_audit.py`), enforce `NEW_CLAMP` + static integer `as_f(rN)` provenance + `samplerCubeArray`/`2DMS`/`1D` lowerings (`maxwell_to_latte.py`), expand `EXP` bursts for Cemu parity, and stream `.pak` indices in `<= 64 KiB` chunks.
+3. **Respect Real-Silicon Coherency**: Use `dcbz`/`dcbst` or `DCStoreRange` + single `sync` on real Wii U, emit paired `CB|TEX` / `DB|TEX` invalidations, track ProcUI foreground epochs, keep `GX2Invalidate(CPU_*)` on Cemu, and always flush `GX2Invalidate(CB | DB)` **before** `GX2Flush` on ProcUI release.
 4. **Never Reclaim Shaders Mid-Draw**: Route mid-draw lazy pool allocations through a strictly non-reclaiming allocator (`wiiu_mem2_movie_alloc`), and synchronously free already-retired surfaces during OOM reclamation.
 5. **Pair 3D-Only Tile-Aligned DRS with FXAA & Direct Scanout**: Quantize 3D DRS to `64×36` tiles, gate 1-pass Luma-FXAA on GPU time (never CPU EMA), and normalize `SRGB -> UNORM` before `GX2CopyColorBufferToScanBuffer` with `GX2SetTVScale(1280, 720)`.
-6. **Protect Dynamic & Persistent Canvases**: Use `skip_lin_rt_flag` + full-byte `linear_hash` for CPU-painted linear canvases, persist `was_gpu_owned` across evictions, relocate persistent MEM1/FG surfaces to MEM2 on HOME suspend, and gate regressions with `gx2_latte_strict.c`.
+6. **Protect Dynamic, Persistent & Open-World Surfaces**: Use `skip_lin_rt_flag` + full-byte `linear_hash` for CPU-painted linear canvases, persist `was_gpu_owned` across evictions, bind dimension-matched `2D_ARRAY`/`CUBE`/`3D` fallbacks, force `alpha_one` compMaps on `BC1_RGB`/`RGB9E5F`, relocate persistent MEM1/FG surfaces to MEM2 on HOME suspend, and gate regressions with `gx2_latte_strict.c`.

@@ -12,6 +12,7 @@
 
 #include "cpu.h"
 #include "simd.h"
+#include "rpl_shared.h"
 
 #ifdef __WIIU__
 // Direct IEEE-754 single-precision math from newlib libm (bypasses wf_* errno wrappers!)
@@ -49,16 +50,18 @@ void hle_memchr(Cpu *c);
 // ============================================================================
 // Hoisted-`mem` guest memory accessors (eliminates repeated c->mem reloads)
 // ============================================================================
-#define HLD8(a)      (*(const acnh_u8a *)(mem + (uint32_t)(a)))
-#define HLD16(a)     le_ld16(mem + (uint32_t)(a))
-#define HLD32(a)     le_ld32(mem + (uint32_t)(a))
-#define HLD64(a)     le_ld64(mem + (uint32_t)(a))
-#define HLDF32(a)    le_ldf32(mem + (uint32_t)(a))
-#define HST8(a, v)   (*(acnh_u8a *)(mem + (uint32_t)(a)) = (uint8_t)(v))
-#define HST16(a, v)  le_st16(mem + (uint32_t)(a), (uint16_t)(v))
-#define HST32(a, v)  le_st32(mem + (uint32_t)(a), (uint32_t)(v))
-#define HST64(a, v)  le_st64(mem + (uint32_t)(a), (uint64_t)(v))
-#define HSTF32(a, v) le_stf32(mem + (uint32_t)(a), (float)(v))
+#define HLD8(a)          (*(const acnh_u8a *)(mem + (uint32_t)(a)))
+#define HLD16(a)         le_ld16_off(mem, (uint32_t)(a))
+#define HLD32(a)         le_ld32_off(mem, (uint32_t)(a))
+#define HLD64(a)         le_ld64_off(mem, (uint32_t)(a))
+#define HLDF32(a)        le_ldf32_off(mem, (uint32_t)(a))
+#define HST8(a, v)       (*(acnh_u8a *)(mem + (uint32_t)(a)) = (uint8_t)(v))
+#define HST16(a, v)      le_st16_off(mem, (uint32_t)(a), (uint16_t)(v))
+#define HST32(a, v)      le_st32_off(mem, (uint32_t)(a), (uint32_t)(v))
+#define HST64(a, v)      le_st64_off(mem, (uint32_t)(a), (uint64_t)(v))
+#define HST64_LO32(a, v) le_st64_lo32_off(mem, (uint32_t)(a), (uint32_t)(v))
+#define HST64_ZERO(a)    le_st64_zero_off(mem, (uint32_t)(a))
+#define HSTF32(a, v)     le_stf32_off(mem, (uint32_t)(a), (float)(v))
 
 ACNH_ALWAYS_INLINE void turbo_v_ld_m(Cpu *c, const uint8_t *mem, int sc, int rt, uint32_t ea) {
     acnh_u32u *dst = (acnh_u32u *)c->v[rt].b;
@@ -144,7 +147,7 @@ ACNH_ALWAYS_INLINE uint64_t turbo_lda8_m(const uint8_t *mem, uint64_t a) {
 
 ACNH_ALWAYS_INLINE uint64_t turbo_lda32_m(const uint8_t *mem, uint64_t a) {
     __asm__ volatile("" ::: "memory");
-    uint32_t v = le_ld32(mem + (uint32_t)a);
+    uint32_t v = le_ld32_off(mem, (uint32_t)a);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return (uint64_t)v;
 }
@@ -238,7 +241,9 @@ ACNH_ALWAYS_INLINE uint64_t turbo_f32_cmp(float a, float b) {
 }
 
 ACNH_ALWAYS_INLINE uint64_t turbo_f32_toint_fast(float x, int rm, int ib, int uns) {
-    float r = (rm == 3) ? truncf(x)
+    // When rm == 3 (FCVTZS/FCVTZU), skip truncf(x): direct C cast truncates toward zero
+    // (hardware fctiwz on PPC750CL) after exact NaN & range saturation checks.
+    float r = (rm == 3) ? x
             : (rm == 0) ? rintf(x)
             : (rm == 1) ? ceilf(x)
             : (rm == 2) ? floorf(x)
@@ -490,11 +495,15 @@ ACNH_ALWAYS_INLINE void turbo_fp_ccmp_s(Cpu *c, int cond_true, int n, int m, uin
         c->nzcv = (uint64_t)nzcv_imm;
         return;
     }
-    if (__builtin_expect((c->fpcr & FPCR_FZ) == 0ull, 1)) {
+    if (__builtin_expect((c->fpcr & FPCR_FZ_FAST_GUARD) == 0ull, 1)) {
         uint32_t ua = v_get32(&c->v[n], 0);
         uint32_t ub = v_get32(&c->v[m], 0);
         uint32_t ma = ua & 0x7FFFFFFFu;
         uint32_t mb = ub & 0x7FFFFFFFu;
+        if (__builtin_expect((c->fpcr & FPCR_FZ) != 0ull, 0)) {
+            if (ma < 0x00800000u) { ma = 0u; ua = 0u; }
+            if (mb < 0x00800000u) { mb = 0u; ub = 0u; }
+        }
         if (__builtin_expect(ma > 0x7F800000u || mb > 0x7F800000u, 0)) {
             c->nzcv = 0x30000000ull;
             return;

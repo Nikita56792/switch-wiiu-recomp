@@ -10,7 +10,19 @@
 #define FPCR_DN  (1u << 25)
 #define FPCR_FZ  (1u << 24)
 #define FPCR_RM  (3u << 22)
-#define FPCR_SLOW (FPCR_FZ | FPCR_RM)
+#ifdef __WIIU__
+// Espresso PPC750CL (and Cemu) runs hardware FP with FPSCR[NI]=1 (Flush-to-Zero + Default-NaN).
+// Many Switch titles (e.g. Havok physics/worker threads) permanently set FPCR.FZ=1 or FPCR.DN|FZ=1,
+// so native hardware float & Paired-Singles paths match FPCR.FZ/DN directly; only non-default rounding
+// mode (FPCR_RM) requires slow-path software rounding / bc_vm fallback.
+#define FPCR_SLOW           FPCR_RM
+#define FPCR_FZ_FAST_GUARD  0u
+#define FPCR_HOT_GUARD_MASK FPCR_RM
+#else
+#define FPCR_SLOW           (FPCR_FZ | FPCR_RM)
+#define FPCR_FZ_FAST_GUARD  FPCR_FZ
+#define FPCR_HOT_GUARD_MASK 0x07C00000ull
+#endif
 
 // Floating-point operation codes
 enum {
@@ -432,7 +444,7 @@ ACNH_ALWAYS_INLINE void hot_fp_op_d(Cpu *c, int op, int d, int n, int m) {
 }
 
 ACNH_ALWAYS_INLINE void hot_fp_cmp_s(Cpu *c, int n, int m, int zero) {
-    if (__builtin_expect((c->fpcr & FPCR_FZ) == 0ull, 1)) {
+    if (__builtin_expect((c->fpcr & FPCR_FZ_FAST_GUARD) == 0ull, 1)) {
         float a = v_getf32(&c->v[n], 0);
         float b = zero ? 0.0f : v_getf32(&c->v[m], 0);
         c->nzcv = (a == b) ? 0x60000000ull
@@ -445,7 +457,7 @@ ACNH_ALWAYS_INLINE void hot_fp_cmp_s(Cpu *c, int n, int m, int zero) {
 }
 
 ACNH_ALWAYS_INLINE void hot_fp_cmp_d(Cpu *c, int n, int m, int zero) {
-    if (__builtin_expect((c->fpcr & FPCR_FZ) == 0ull, 1)) {
+    if (__builtin_expect((c->fpcr & FPCR_FZ_FAST_GUARD) == 0ull, 1)) {
         double a = v_getf64(&c->v[n], 0);
         double b = zero ? 0.0 : v_getf64(&c->v[m], 0);
         c->nzcv = (a == b) ? 0x60000000ull

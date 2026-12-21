@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Extract all Maxwell shaders from ACNH v1.0.0 RomFS/ExeFS and audit against shader_variants.txt."""
+"""Extract all Maxwell shaders from Switch RomFS/ExeFS (supporting optional Pack/ZsDic multi-dict Zstd) and audit."""
 import argparse
 from collections import Counter, defaultdict
+import io
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,136 @@ import sys
 import lz4.block
 import zstandard
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
 SWITCH_GAME_DIR = Path(os.environ.get("SWITCH_GAME_DIR", str(REPO_ROOT / "game")))
+
 DEFAULT_ROMFS = Path(os.environ.get("SWITCH_ROMFS_DIR", str(SWITCH_GAME_DIR / "romfs")))
 DEFAULT_EXEFS = Path(os.environ.get("SWITCH_EXEFS_DIR", str(SWITCH_GAME_DIR / "exefs")))
-DEFAULT_VARIANTS = Path(os.environ.get("SHADER_VARIANTS_FILE", str(REPO_ROOT / "build/shaders/shader_variants.txt")))
+DEFAULT_VARIANTS = Path(os.environ.get("SHADER_VARIANTS_FILE", str(REPO_ROOT / "specs/shader_variants.txt")))
 DEFAULT_OUT = REPO_ROOT / "build/shaders"
-DEFAULT_CLI = DEFAULT_OUT / "maxwell_cli"
+DEFAULT_CLI = SCRIPT_DIR / "maxwell_cli"
+
+SHADER_MAGICS = (
+    b"BNSH\x00\x00\x00\x00",
+    b"BAHS\x09\x00\x00\x00",
+    b"\x78\x56\x34\x12",
+    b"\x79\x56\x34\x12",
+)
+
+SHADER_SUBDIRS = (
+    "Shader",
+    "Lib",
+    "UI",
+    "Effect",
+    "Layout",
+    "System",
+    "Swkbd",
+    "Pack",
+    "Font",
+    "Env",
+    "Stage",
+    "BDLI",
+)
+
+
+def _has_shader_magic(buf: bytes) -> bool:
+    return any(m in buf for m in SHADER_MAGICS)
+
+
+def _parse_sarc(data: bytes) -> dict[str, bytes]:
+    """Parse a little-endian Nintendo SARC archive into {name: bytes}."""
+    if len(data) < 0x20 or data[:4] != b"SARC":
+        return {}
+    bom = struct.unpack_from("<H", data, 6)[0]
+    if bom != 0xFEFF:
+        return {}
+    hdr_sz = struct.unpack_from("<H", data, 4)[0]
+    data_off = struct.unpack_from("<I", data, 12)[0]
+    sfat_off = hdr_sz
+    if sfat_off + 12 > len(data) or data[sfat_off : sfat_off + 4] != b"SFAT":
+        return {}
+    sfat_hdr_sz, node_cnt = struct.unpack_from("<HH", data, sfat_off + 4)
+    nodes_off = sfat_off + sfat_hdr_sz
+    sfnt_off = nodes_off + node_cnt * 16
+    if sfnt_off + 8 > len(data) or data[sfnt_off : sfnt_off + 4] != b"SFNT":
+        return {}
+    sfnt_hdr_sz = struct.unpack_from("<H", data, sfnt_off + 4)[0]
+    str_base = sfnt_off + sfnt_hdr_sz
+    out: dict[str, bytes] = {}
+    for i in range(node_cnt):
+        noff = nodes_off + i * 16
+        if noff + 16 > len(data):
+            break
+        _nhash, name_flags, ds, de = struct.unpack_from("<IIII", data, noff)
+        if name_flags & 0x01000000:
+            soff = str_base + (name_flags & 0xFFFFFF) * 4
+            z = data.find(b"\x00", soff)
+            name = data[soff:z].decode("utf-8", "replace") if z >= 0 else f"node_{i}"
+        else:
+            name = f"node_{i}"
+        if data_off + de <= len(data):
+            out[name] = data[data_off + ds : data_off + de]
+    return out
+
+
+class ZsDicDecompressor:
+    """Multi-dictionary Zstd decompressor backed by Pack/ZsDic.pack.zs when present in RomFS."""
+
+    def __init__(self, romfs_dir: Path | None = None):
+        self.plain = zstandard.ZstdDecompressor()
+        self.by_id: dict[int, zstandard.ZstdDecompressor] = {}
+        self.dict_names: dict[int, str] = {}
+        if romfs_dir is not None:
+            self.load_from_romfs(romfs_dir)
+
+    def load_from_romfs(self, romfs_dir: Path) -> None:
+        candidates = [
+            romfs_dir / "Pack" / "ZsDic.pack.zs",
+            romfs_dir / "Pack" / "ZsDic.pack",
+        ]
+        for p in candidates:
+            if not p.is_file():
+                continue
+            try:
+                raw = p.read_bytes()
+                if raw[:4] == b"\x28\xb5\x2f\xfd":
+                    raw = self.plain.decompress(raw, max_output_size=64 * 1024 * 1024)
+                entries = _parse_sarc(raw)
+                for name, blob in entries.items():
+                    if not name.endswith(".zsdic") or not blob:
+                        continue
+                    cdict = zstandard.ZstdCompressionDict(blob)
+                    did = cdict.dict_id()
+                    self.by_id[did] = zstandard.ZstdDecompressor(dict_data=cdict)
+                    self.dict_names[did] = name
+                if self.by_id:
+                    return
+            except Exception:
+                continue
+
+    def decompress(self, raw: bytes, max_output_size: int = 256 * 1024 * 1024) -> bytes:
+        if len(raw) < 4 or raw[:4] != b"\x28\xb5\x2f\xfd":
+            return raw
+        did = 0
+        try:
+            did = zstandard.get_frame_parameters(raw).dict_id
+        except Exception:
+            did = 0
+        dctx = self.by_id.get(did, self.plain)
+        try:
+            return dctx.decompress(raw, max_output_size=max_output_size)
+        except Exception:
+            # Streaming fallback for frames without content_size or mismatched dict ID
+            for cand in ([dctx] + ([self.plain] if dctx is not self.plain else []) + list(self.by_id.values())):
+                try:
+                    with cand.stream_reader(io.BytesIO(raw)) as r:
+                        return r.read()
+                except Exception:
+                    continue
+            raise
 
 # Exact NVN format -> ShaderKey kind (0=float, 1=sint, 2=uint) from nx-main/runtime/nvn/vulkan/exec.c
 ATTR_UINT_FMTS = {0x03, 0x08, 0x0B, 0x0F, 0x14, 0x17, 0x1B, 0x20, 0x23, 0x27, 0x2C, 0x2F, 0x3E}
@@ -45,7 +169,7 @@ def rt_kind(fmt: int) -> int:
 
 def parse_variants(path: Path) -> list[dict]:
     records = []
-    for lineno, raw in enumerate(path.read_text().splitlines(), 1):
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -127,7 +251,7 @@ def extract_exefs_nso_segments(exefs_dir: Path, tmp_dir: Path) -> list[Path]:
                 seg = lz4.block.decompress(raw[foff : foff + csize], uncompressed_size=size)
             else:
                 seg = raw[foff : foff + size]
-            if b"BNSH\x00\x00\x00\x00" in seg or b"\x78\x56\x34\x12" in seg:
+            if _has_shader_magic(seg):
                 out_p = tmp_dir / f"{p.name}_{sname}.bin"
                 out_p.write_bytes(seg)
                 out_files.append(out_p)
@@ -135,22 +259,28 @@ def extract_exefs_nso_segments(exefs_dir: Path, tmp_dir: Path) -> list[Path]:
 
 
 def extract_zs_shader_files(romfs_dir: Path, tmp_dir: Path) -> list[Path]:
-    """Decompress Zstd (.zs) files in shader-bearing RomFS subdirs (e.g. Layout/*.zs) that contain shaders."""
+    """Decompress Zstd (.zs) files in shader-bearing RomFS subdirs (auto-loading Pack/ZsDic.pack.zs if present)."""
     out_files = []
-    dctx = zstandard.ZstdDecompressor()
+    if not romfs_dir.is_dir():
+        return out_files
+    zs_dec = ZsDicDecompressor(romfs_dir)
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    for sub in ("Shader", "Effect", "Layout", "System", "Swkbd", "Pack", "Font", "Env", "Stage"):
+    seen_paths: set[Path] = set()
+    for sub in SHADER_SUBDIRS:
         d = romfs_dir / sub
         if not d.is_dir():
             continue
         for p in sorted(d.rglob("*.zs")):
+            if p in seen_paths or p.name == "ZsDic.pack.zs":
+                continue
+            seen_paths.add(p)
             try:
                 raw = p.read_bytes()
-                dec = dctx.decompress(raw, max_output_size=64 * 1024 * 1024)
+                dec = zs_dec.decompress(raw)
             except Exception:
                 continue
-            if b"BNSH\x00\x00\x00\x00" in dec or b"\x78\x56\x34\x12" in dec:
-                rel_safe = str(p.relative_to(romfs_dir)).replace("/", "__")
+            if _has_shader_magic(dec):
+                rel_safe = p.relative_to(romfs_dir).as_posix().replace("/", "__")
                 out_p = tmp_dir / f"{rel_safe}.bin"
                 out_p.write_bytes(dec)
                 out_files.append(out_p)
@@ -161,13 +291,31 @@ def run_batch_translate(cli_bin: Path, rows: list[list[str]], work_dir: Path, na
     if not rows:
         return []
     tsv_path = work_dir / f"batch_{name}.tsv"
-    tsv_path.write_text("\n".join("\t".join(r) for r in rows) + "\n")
-    res = subprocess.run([str(cli_bin), "batch", str(tsv_path)], capture_output=True, text=True)
+    tsv_path.write_text("\n".join("\t".join(r) for r in rows) + "\n", encoding="utf-8")
+    res = subprocess.run(
+        [str(cli_bin), "batch", str(tsv_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_FLAGS,
+    )
     results = []
     for line in res.stdout.splitlines():
         line = line.strip()
         if line:
             results.append(json.loads(line))
+    if res.returncode != 0:
+        # maxwell_cli batch exits 1 when >=1 individual shader returns {"ok":false} while still
+        # emitting one JSON result per input row; any other exit code, truncated output, or
+        # 100% failure indicates a fatal CLI/launch error.
+        if res.returncode != 1 or len(results) != len(rows) or not any(r.get("ok") for r in results):
+            raise RuntimeError(
+                f"maxwell_cli batch ({name}) failed with exit code {res.returncode} "
+                f"(expected {len(rows)} rows, got {len(results)}): "
+                f"{(res.stderr or res.stdout).strip()[:500]}"
+            )
     return results
 
 
@@ -181,11 +329,11 @@ def main():
     args = ap.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
-    records = parse_variants(args.variants)
+    records = parse_variants(args.variants) if args.variants and args.variants.is_file() else []
     g_recs = [r for r in records if r["kind"] == "G"]
     c_recs = [r for r in records if r["kind"] == "C"]
 
-    # Build target list for raw 0x12345678 scanning in addition to BNSH extraction
+    # Build target list for raw 0x12345678 scanning in addition to BNSH/BAHS extraction
     target_rows = set()
     for r in g_recs:
         if r["vp"] and r["vc"][0]:
@@ -193,15 +341,15 @@ def main():
         if r["fp"] and r["fc"][0]:
             target_rows.add(f"{r['fp']} {r['fs']} {r['fc'][0]:x} {r['fc'][1]:x} fs")
     targets_path = args.out / "targets.tsv"
-    targets_path.write_text("\n".join(sorted(target_rows)) + "\n")
+    targets_path.write_text("\n".join(sorted(target_rows)) + "\n", encoding="utf-8")
 
-    # Decompress ExeFS NSO0 segments and Zstd (.zs) shader-bearing files (Layout/*.zs, etc.)
+    # Decompress ExeFS NSO0 segments and Zstd (.zs) shader-bearing files using Pack/ZsDic.pack.zs
     exefs_bins = extract_exefs_nso_segments(args.exefs, args.out / "tmp_exefs")
     zs_bins = extract_zs_shader_files(args.romfs, args.out / "tmp_zs")
 
     # Scan RomFS shader-bearing directories
     scan_dirs = []
-    for sub in ("Shader", "Effect", "Layout", "System", "Swkbd", "Pack", "Font", "Env", "Stage", "BDLI"):
+    for sub in SHADER_SUBDIRS:
         p = args.romfs / sub
         if p.exists():
             scan_dirs.append(str(p))
@@ -211,8 +359,24 @@ def main():
         scan_dirs.append(str(args.out / "tmp_zs"))
 
     cmd = [str(args.cli), "scan", "--out", str(args.out), "--targets", str(targets_path)] + scan_dirs
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    scan_summary = json.loads(res.stdout.strip().splitlines()[-1])
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        creationflags=_SUBPROCESS_FLAGS,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"maxwell_cli scan failed with exit code {res.returncode}: "
+            f"{(res.stderr or res.stdout).strip()[:500]}"
+        )
+    stdout_lines = [ln for ln in res.stdout.strip().splitlines() if ln.strip()]
+    if not stdout_lines:
+        raise RuntimeError("maxwell_cli scan produced empty output")
+    scan_summary = json.loads(stdout_lines[-1])
 
     # Load extracted index
     idx_path = Path(scan_summary["index"])
@@ -221,7 +385,7 @@ def main():
     by_hash = defaultdict(list)
     stage_counts = Counter()
     source_file_counts = Counter()
-    for line in idx_path.read_text().splitlines():
+    for line in idx_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         ent = json.loads(line)
@@ -288,7 +452,7 @@ def main():
             "uses_switch": tr.get("uses_switch", False),
         })
 
-    # Translate all matched active VS and FS (with representative key) for feature audit
+    # Translate all matched active VS and FS (or all extracted VS/FS when no variants trace exists yet)
     vs_key_map = {}
     fs_key_map = {}
     for r in g_recs:
@@ -297,25 +461,30 @@ def main():
         if r["fs"] not in fs_key_map:
             fs_key_map[r["fs"]] = r
 
+    audit_vs_hashes = matched_vs if g_recs else sorted(e["hash"] for e in extracted if e["stage"] == "vs")
+    audit_fs_hashes = matched_fs if g_recs else sorted(e["hash"] for e in extracted if e["stage"] == "fs")
+
     vs_rows = []
     vs_list = []
-    for h in matched_vs:
+    for h in audit_vs_hashes:
         e = by_hash_stage[(h, "vs")]
-        r = vs_key_map[h]
-        ak = ",".join(str(x) for x in r["attr_kinds"])
-        vs_rows.append([e["blob_path"], "vs", f"{e['const_offset']:x}", f"{r['flags']:x}", "0", ak, "", ""])
+        r = vs_key_map.get(h)
+        ak = ",".join(str(x) for x in r["attr_kinds"]) if r else ""
+        flags = r["flags"] if r else 0x2
+        vs_rows.append([e["blob_path"], "vs", f"{e['const_offset']:x}", f"{flags:x}", "0", ak, "", ""])
         vs_list.append(e)
     vs_trans = run_batch_translate(args.cli, vs_rows, args.out, "active_vs")
     vs_meta = {e["hash"]: tr for e, tr in zip(vs_list, vs_trans)}
 
     fs_rows = []
     fs_list = []
-    for h in matched_fs:
+    for h in audit_fs_hashes:
         e = by_hash_stage[(h, "fs")]
-        r = fs_key_map[h]
-        rk = ",".join(str(x) for x in r["rt_kinds"])
-        vout = vs_meta.get(r["vs"], {}).get("out_attr_mask", 0xFFFFFFFF)
-        fs_rows.append([e["blob_path"], "fs", f"{e['const_offset']:x}", f"{r['flags']:x}", f"{vout:x}", "", rk, ""])
+        r = fs_key_map.get(h)
+        rk = ",".join(str(x) for x in r["rt_kinds"]) if r else ""
+        flags = r["flags"] if r else 0x2
+        vout = vs_meta.get(r["vs"], {}).get("out_attr_mask", 0xFFFFFFFF) if r else 0xFFFFFFFF
+        fs_rows.append([e["blob_path"], "fs", f"{e['const_offset']:x}", f"{flags:x}", f"{vout:x}", "", rk, ""])
         fs_list.append(e)
     fs_trans = run_batch_translate(args.cli, fs_rows, args.out, "active_fs")
     fs_meta = {e["hash"]: tr for e, tr in zip(fs_list, fs_trans)}
@@ -406,9 +575,9 @@ def main():
     }
 
     audit_path = args.out / "shader_audit.json"
-    audit_path.write_text(json.dumps(audit, indent=2) + "\n")
+    audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
 
-    print(f"=== ACNH v1.0.0 SHADER EXTRACTION & AUDIT ===")
+    print("=== SWITCH MAXWELL SHADER EXTRACTION & AUDIT ===")
     print(f"Total unique shaders extracted: {len(extracted)} -> {dict(stage_counts)}")
     print(f"Variant records: {len(records)} total ({len(g_recs)} G, {len(c_recs)} C)")
     print(f"  Matched G records: {matched_g_recs}/{len(g_recs)}  (VS: {len(matched_vs)}/{len(active_vs_hashes)}, FS: {len(matched_fs)}/{len(active_fs_hashes)})")

@@ -141,14 +141,18 @@ class Insn:
 
 
 class Lifter:
-    def __init__(self, base, simd='c', inline_mode=False, turbo_mem=False):
+    def __init__(self, base, simd='c', inline_mode=False, turbo_mem=False,
+                 text_bytes=None, text_lo=0, text_hi=0):
         self.base = base
         self.inline_mode = inline_mode
         self.turbo_mem = turbo_mem
+        self.text_bytes = text_bytes
+        self.text_lo = text_lo
+        self.text_hi = text_hi
         self._ld = 'HLD' if turbo_mem else 'LD'
         self._st = 'HST' if turbo_mem else 'ST'
         if simd != 'c':
-            raise ValueError(f'acnh-wiiu only supports portable simd=c, got {simd!r}')
+            raise ValueError(f'switch-wiiu-recomp only supports portable simd=c, got {simd!r}')
         from simd_c import SimdC
         self.sc = SimdC(inline_mode=inline_mode, turbo_mem=turbo_mem)
 
@@ -352,16 +356,38 @@ class Lifter:
     def ldst(self, w, pc):
         V = bits(w, 26, 1)
         if V:
+            if bits(w, 27, 3) == 0b011 and bits(w, 24, 2) == 0 and self.text_bytes is not None:
+                opc, rt = bits(w, 30, 2), bits(w, 0, 5)
+                if opc in (0, 1, 2):
+                    addr = (pc + sext(bits(w, 5, 19), 19) * 4) & ones(64)
+                    nbytes = 4 << opc
+                    if self.text_lo <= addr and addr + nbytes <= self.text_hi:
+                        off = addr - self.text_lo
+                        raw = bytes(self.text_bytes[off:off + nbytes]).ljust(16, b'\x00')
+                        lo = int.from_bytes(raw[:8], 'little')
+                        hi = int.from_bytes(raw[8:16], 'little')
+                        return Insn('op', f'{{ uint8_t *_vd = c->v[{rt}].b; le_st64(_vd, {hx(lo)}); le_st64(_vd + 8, {hx(hi)}); }}')
             return Insn('op', self.sc.ldst(w, pc))
         if bits(w, 24, 6) == 0b001000:
             return self.ldst_excl(w, pc)
         if bits(w, 27, 3) == 0b011 and bits(w, 24, 2) == 0:  # literal
             opc, rt = bits(w, 30, 2), bits(w, 0, 5)
-            addr = pc + sext(bits(w, 5, 19), 19) * 4
+            addr = (pc + sext(bits(w, 5, 19), 19) * 4) & ones(64)
+            if opc in (0, 1, 2) and self.text_bytes is not None:
+                nbytes = 8 if opc == 1 else 4
+                if self.text_lo <= addr and addr + nbytes <= self.text_hi:
+                    off = addr - self.text_lo
+                    val = int.from_bytes(self.text_bytes[off:off + nbytes], 'little')
+                    if opc == 0:
+                        return Insn('op', set_reg(0, rt, f'0x{val:x}u'))
+                    if opc == 1:
+                        return Insn('op', set_reg(1, rt, hx(val)))
+                    sval = (val - (1 << 32)) if (val & 0x80000000) else val
+                    return Insn('op', set_reg(1, rt, hx(sval & ones(64))))
             if opc == 0:
                 return Insn('op', set_reg(0, rt, f'{self._ld}32({hx(addr)})'))
             if opc == 1:
-                if self.inline_mode and (addr & 0xFFFFFFFF) != 0x029bc7d0:
+                if self.inline_mode:
                     return Insn('op', set_reg(1, rt, f'{self._ld}64({hx(addr)})'))
                 return Insn('op', f'g_ld64_r(c, {rt}, 0x{addr & 0xFFFFFFFF:x}u);')
             if opc == 2:
@@ -487,7 +513,9 @@ class Lifter:
             if option not in (2, 3, 6, 7):
                 raise Unsupported('ldst reg option')
             if self.inline_mode:
-                ea = f'(uint32_t)({XS(rn)} + {extend_expr(rm, option, size if S else 0)})'
+                sh = size if S else 0
+                idx_e = f'({W(rm)} << {sh})' if sh else W(rm)
+                ea = f'({WS(rn)} + {idx_e})'
                 return Insn('op', self._emit_inline_ldst(rt, size, opc, ea))
             desc = rt | (rn << 5) | (rm << 10) | (size << 15) | (opc << 17) | (option << 19) | (S << 22)
             return Insn('op', f'g_ldst_x(c, 0x{desc:x}u);')

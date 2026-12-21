@@ -61,10 +61,23 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+_SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def _retry_win_io(fn, *args, retries: int = 8, base_delay: float = 0.05):
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except OSError:
+            if sys.platform != "win32" or attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (attempt + 1))
 
 # ELF32-BE / Cafe OS RPL constants
 ELF_MAGIC = b"\x7fELF"
@@ -111,24 +124,41 @@ def align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) & ~(alignment - 1)
 
 
-def find_readrpl(explicit: Optional[str] = None) -> str:
+def _is_exec_file(path: str) -> bool:
+    return os.path.isfile(path) and (sys.platform == "win32" or os.access(path, os.X_OK))
+
+
+def find_readrpl(explicit: Optional[str] = None, devkitpro: Optional[str] = None) -> str:
+    exe_names = ("readrpl.exe", "readrpl") if sys.platform == "win32" else ("readrpl",)
     if explicit:
-        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+        if _is_exec_file(explicit):
             return explicit
+        if (
+            sys.platform == "win32"
+            and not explicit.lower().endswith(".exe")
+            and _is_exec_file(explicit + ".exe")
+        ):
+            return explicit + ".exe"
         raise FileNotFoundError(f"readrpl not executable at {explicit}")
-    dkp = os.environ.get("DEVKITPRO", "/opt/devkitpro")
-    candidates = [
-        f"{dkp}/tools/bin/readrpl",
-        "/opt/devkitpro/tools/bin/readrpl",
-    ]
-    for cand in candidates:
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    found = shutil.which("readrpl")
-    if found:
-        return found
+    dkp_roots: List[Path] = []
+    for raw_dkp in (devkitpro, os.environ.get("DEVKITPRO"), "/opt/devkitpro"):
+        if raw_dkp:
+            p = Path(raw_dkp)
+            if p not in dkp_roots:
+                dkp_roots.append(p)
+    candidates: List[str] = []
+    for root in dkp_roots:
+        for exe in exe_names:
+            cand = str(root / "tools" / "bin" / exe)
+            candidates.append(cand)
+            if _is_exec_file(cand):
+                return cand
+    for exe in exe_names:
+        found = shutil.which(exe)
+        if found:
+            return found
     raise FileNotFoundError(
-        f"readrpl not found in {candidates} or PATH (pass --readrpl or set DEVKITPRO)"
+        f"readrpl not found in {candidates} or PATH (pass --readrpl, --devkitpro, or set DEVKITPRO)"
     )
 
 
@@ -718,6 +748,7 @@ def verify_stripped_rpl(
     out_path: Optional[Path] = None,
     readrpl_bin: Optional[str] = None,
     run_readrpl: bool = True,
+    devkitpro: Optional[str] = None,
 ) -> Dict[str, int]:
     """Independently verify stripped RPL against original bytes + readrpl -a."""
     orig = parse_rpl(orig_bytes, label="<orig>")
@@ -819,7 +850,11 @@ def verify_stripped_rpl(
 
     # 4. External readrpl -a verification
     if run_readrpl:
-        rr = find_readrpl(readrpl_bin)
+        rr = find_readrpl(readrpl_bin, devkitpro=devkitpro)
+        run_env = None
+        if devkitpro:
+            run_env = os.environ.copy()
+            run_env["DEVKITPRO"] = devkitpro
         if out_path is not None:
             target = str(out_path)
             tmp_ctx = None
@@ -831,10 +866,15 @@ def verify_stripped_rpl(
         try:
             proc = subprocess.run(
                 [rr, "-a", target],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
+                env=run_env,
+                creationflags=_SUBPROCESS_FLAGS,
             )
             if proc.returncode != 0:
                 raise AssertionError(
@@ -858,7 +898,7 @@ def verify_stripped_rpl(
         finally:
             if tmp_ctx is not None:
                 try:
-                    os.unlink(tmp_ctx.name)
+                    _retry_win_io(os.unlink, tmp_ctx.name)
                 except OSError:
                     pass
 
@@ -876,6 +916,7 @@ def strip_rpl_file(
     verify: bool = True,
     readrpl_bin: Optional[str] = None,
     allow_nonzero_none: bool = False,
+    devkitpro: Optional[str] = None,
 ) -> StripStats:
     """Strip R_PPC_NONE relocations from `in_path` and write to `out_path` (or in-place)."""
     in_path = Path(in_path)
@@ -905,13 +946,14 @@ def strip_rpl_file(
                 out_path=tmp_path,
                 readrpl_bin=readrpl_bin,
                 run_readrpl=True,
+                devkitpro=devkitpro,
             )
             stats.verified = True
-        os.replace(tmp_path, dst_path)
+        _retry_win_io(os.replace, tmp_path, dst_path)
     except Exception:
         try:
             if tmp_path.exists():
-                tmp_path.unlink()
+                _retry_win_io(tmp_path.unlink)
         except OSError:
             pass
         raise
@@ -945,6 +987,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--check", action="store_true", help="Validate CRC32, tempSize, and elf2rpl layout without modifying files")
     ap.add_argument("--verify", action="store_true", help="Run full self-check + readrpl -a verification")
     ap.add_argument("--readrpl", default=None, help="Explicit path to readrpl binary")
+    ap.add_argument("--devkitpro", default=None, help="Path to devkitPro installation (default: $DEVKITPRO or /opt/devkitpro)")
     ap.add_argument("--allow-nonzero-none", action="store_true", help="Allow stripping R_PPC_NONE entries with non-zero sym/addend")
     args = ap.parse_args(argv)
 
@@ -993,6 +1036,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             verify=args.verify,
             readrpl_bin=args.readrpl,
             allow_nonzero_none=args.allow_nonzero_none,
+            devkitpro=args.devkitpro,
         )
         all_stats.append(st)
         print(format_stats_line(st))
