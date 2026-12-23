@@ -385,6 +385,7 @@ static uint8_t              s_calc_rect_set_rr[FONTLL_CALC_RECT_SETS];
 static inline uint32_t seq_begin_write(uint32_t *seq) {
     uint32_t v = *seq + 1u;
     __atomic_store_n(seq, v, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     return v;
 }
 
@@ -1159,6 +1160,7 @@ static uint32_t fontll_set_font_direct(Cpu *c, uint32_t eng, uint32_t name_ga) {
                               slot->last_font_desc == cur_desc &&
                               slot->last_cmap_pe == cur_cmap &&
                               strcmp(slot->last_name, name_buf) == 0);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 uint32_t s2 = __atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE);
                 if (s1 == s2) {
                     if (match) {
@@ -1250,6 +1252,7 @@ static inline bool lookup_glyph_cached_lockfree(uint32_t ep, uint32_t font_desc,
                 t->font_desc == font_desc && t->cmap_pe == cmap_pe) {
                 uint8_t byte = __atomic_load_n(&t->bits[cp >> 2], __ATOMIC_RELAXED);
                 uint8_t st   = (byte >> ((cp & 3u) << 1)) & 3u;
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 uint32_t s2  = __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE);
                 uint32_t ep2 = __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
                 if (s1 == s2 && ep == ep2) {
@@ -1270,6 +1273,7 @@ static inline bool lookup_glyph_cached_lockfree(uint32_t ep, uint32_t font_desc,
             if (t->epoch == ep && t->font_desc == font_desc && t->cmap_pe == cmap_pe) {
                 uint8_t byte = __atomic_load_n(&t->bits[cp >> 2], __ATOMIC_RELAXED);
                 uint8_t st   = (byte >> ((cp & 3u) << 1)) & 3u;
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 uint32_t s2  = __atomic_load_n(&t->seq, __ATOMIC_ACQUIRE);
                 uint32_t ep2 = __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
                 if (s1 == s2 && ep == ep2) {
@@ -1291,6 +1295,7 @@ static inline bool lookup_glyph_cached_lockfree(uint32_t ep, uint32_t font_desc,
         e->cmap_pe == cmap_pe && e->codepoint == cp) {
         uint16_t sub = e->sub_idx;
         uint8_t  ex  = e->exists;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t s2  = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         uint32_t ep2 = __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
         if (s1 == s2 && ep == ep2) {
@@ -1460,6 +1465,7 @@ static uint32_t fontll_get_kerning_direct(Cpu *c, uint32_t eng,
             int32_t  hit_dx  = e->dx;
             int32_t  hit_dy  = e->dy;
             uint16_t hit_sub = e->sub_idx;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             uint32_t s2  = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
             uint32_t ep2 = __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
             if (s1 == s2 && snap_epoch == ep2) {
@@ -1945,6 +1951,7 @@ static inline bool lookup_tc_fmap_lockfree(uint32_t ep, uint32_t eng, uint32_t n
     if (e->epoch == ep && e->eng == eng && e->name_ga == name_ga) {
         uint32_t fd = e->font_desc;
         uint32_t cm = e->cmap_pe;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t s2 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         uint32_t ep2 = __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
         if (s1 == s2 && ep == ep2 && fd != 0u) {
@@ -2251,6 +2258,7 @@ static int32_t tc_get_kerning_impl(Cpu *c, uint32_t tc, uint32_t c1, uint32_t c2
             e->c1 == c1 &&
             e->c2 == c2) {
             int32_t  res = e->result;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
             uint32_t s2  = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
             uint32_t ep2 = __atomic_load_n(&s_global_font_epoch, __ATOMIC_ACQUIRE);
             if (s1 == s2 && snap_epoch == ep2) {
